@@ -1290,9 +1290,15 @@ bool temporalAaRow(const MenuRowDef& d) {
     return strcmp(d.section, "fix") == 0 && strcmp(d.key, "temporal_aa") == 0;
 }
 
+// Saving the first enabled choice must not require starting Reflex while Off.
+// Adapter/profile eligibility is passive; driver proof is shown separately.
+bool nvidiaLowLatencyChoiceOffered() {
+    return runtimeVrProfile() && g_menuGpu == edvr::TemporalGpu::Nvidia;
+}
+
 std::vector<ChoiceItem> choicesOf(const MenuRowDef& d) {
     std::vector<ChoiceItem> out;
-    const bool unavailableNvidiaLowLatency = isNvidiaLowLatencyRow(d) && !native_reflex::availableForUser();
+    const bool unavailableNvidiaLowLatency = isNvidiaLowLatencyRow(d) && !nvidiaLowLatencyChoiceOffered();
     const bool requiresReflex = frameGenerationRequiresReflex(d);
     const unsigned fgMaximum = isNativeFgRow(d) ? nativeFgMaximumMultiplier() : 0;
     std::string packed(d.choices);
@@ -3010,13 +3016,23 @@ void buildContent(MenuContent& c) {
             const bool noteOnThis = hotkeyRow && s.noteDef == e.def && s.noteUntilMs > s.tickMs;
             const bool dlssRow = isDlssPresetRow(d);
             const bool nvidiaLowLatencyRow = isNvidiaLowLatencyRow(d);
-            const bool unavailableNvidiaLowLatency = nvidiaLowLatencyRow && !native_reflex::availableForUser();
-            const auto nvidiaStatus = nvidiaLowLatencyRow ? native_reflex::modeStatusForUser()
-                                                         : native_reflex::ModeStatus::Unavailable;
-            const char* nvidiaHint = hi && nvidiaLowLatencyRow
-                ? native_reflex::modeStatusHint(nvidiaStatus, !unavailableNvidiaLowLatency) : nullptr;
-            const std::string fgHint = hi && isNativeFgRow(d)
-                ? nativeFgCapabilityHint(nativeFgMaximumMultiplier(), r.value) : std::string{};
+            const bool unavailableNvidiaLowLatency = nvidiaLowLatencyRow && !nvidiaLowLatencyChoiceOffered();
+            const auto nvidiaStatus = nvidiaLowLatencyRow
+                ? native_reflex::modeStatusForUser() : native_reflex::ModeStatus::Unavailable;
+            const bool nvidiaSourceReady = hi && nvidiaLowLatencyRow && native_reflex::availableForUser();
+            const char* nvidiaStatusHint = hi && nvidiaLowLatencyRow
+                ? native_reflex::modeStatusHint(nvidiaStatus, nvidiaSourceReady) : nullptr;
+            const std::string nvidiaHint = hi && nvidiaLowLatencyRow
+                ? native_reflex::modeTooltipHint(nvidiaStatus, nvidiaSourceReady) : std::string();
+            std::string fgHint;
+            bool fgAwaitingReflex = false;
+            if (hi && isNativeFgRow(d)) {
+                fgHint = nativeFgCapabilityHint(nativeFgMaximumMultiplier(), r.value);
+                fgAwaitingReflex = nativeFgSelection(r.value).enabled() &&
+                    native_reflex::modeStatusForUser() == native_reflex::ModeStatus::RestartRequired;
+                if (fgAwaitingReflex)
+                    fgHint += std::string(" ") + native_reflex::modeStatusHint(native_reflex::ModeStatus::RestartRequired, false);
+            }
             const bool sharpenRow = isSharpenRow(d);
             const bool hudAaRow = isHudAntiAliasingRow(d);
             const bool glassDirtRow = isCockpitGlassDirtRow(d);
@@ -3115,8 +3131,8 @@ void buildContent(MenuContent& c) {
                       : hi        ? kMenuRowHi
                       : dim       ? kMenuDim
                                   : kMenuRow;
-            if (nvidiaHint)
-                snprintf(c.hint, sizeof(c.hint), "%s", nvidiaHint);
+            if (nvidiaStatusHint)
+                snprintf(c.hint, sizeof(c.hint), "%s", nvidiaStatusHint);
             else if (!fgHint.empty())
                 snprintf(c.hint, sizeof(c.hint), "%s", fgHint.c_str());
             else if (hi && dim && hudAaRow)
@@ -3199,13 +3215,13 @@ void buildContent(MenuContent& c) {
                 }
                 if (!openxrScaleRow) {
                     body += std::string("Shipped ") + displayValue(d, d.shipped) + ".  " +
-                            (nvidiaLowLatencyRow ? "Requests a live driver change."
+                            ((nvidiaLowLatencyRow || fgAwaitingReflex) ? ""
                              : d.applies == 1   ? "Applies at once."
                              : d.applies == 2 ? "Takes effect at the next launch."
                                               : "When it applies is not documented.");
                 }
                 if (openxrScaleRow) body += "\n" + openxrResolutionTooltip(res);
-                if (nvidiaHint) body += std::string("\n") + nvidiaHint;
+                if (!nvidiaHint.empty()) body += std::string("\n") + nvidiaHint;
                 if (!fgHint.empty()) body += std::string("\n") + fgHint;
                 if (editingThis) {
                     body += s.editBad ? "\nThat is not a value this key accepts."
@@ -3533,7 +3549,7 @@ void applyChange(int defIndex, const std::string& fileValue, bool held = false) 
         g_s.contentDirty = true;
         return;
     }
-    const bool unavailable = isNvidiaLowLatencyRow(d) && fileValue != "off" && !native_reflex::availableForUser();
+    const bool unavailable = isNvidiaLowLatencyRow(d) && fileValue != "off" && !nvidiaLowLatencyChoiceOffered();
     const bool required = fileValue == "off" && frameGenerationRequiresReflex(d);
     if (unavailable || required) {
         g_s.lastWrite = unavailable ? native_reflex::kModeUnavailableHint

@@ -406,16 +406,17 @@ int runMain(const std::wstring& dllArg) {
     }
 
     // The log: the switch lines in order, the menu's flat configure once per flip to flat, and no freeze line. The lines may trail the
-    // frames by the flusher's interval, so the wait is for the last expected line.
+    // frames by the flusher's interval. The last switch line precedes its menu configure line, so wait for both before taking the snapshot.
     const std::wstring logs = mainRoot + L"\\logs";
+    size_t flips = 0;
+    for (const std::string& t : expected) flips += t == "vr -> flat";
     std::string text;
     waitFor([&] {
         text = readLogs(logs);
-        return switchTokens(text).size() >= expected.size();
+        return switchTokens(text).size() >= expected.size() &&
+               countOf(text, "menu: flat graphics panel configured") >= flips;
     }, 20000);
     const std::vector<std::string> got = switchTokens(text);
-    size_t flips = 0;
-    for (const std::string& t : expected) flips += t == "vr -> flat";
     std::string diff;
     if (got != expected) {
         size_t at = 0;

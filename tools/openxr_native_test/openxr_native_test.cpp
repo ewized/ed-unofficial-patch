@@ -10,6 +10,7 @@
 #include "launch_centre_cases.h"
 #include "treatment_cases.h"
 #include "fg_bootstrap_cases.h"
+#include "reflex_frame_cases.h"
 #include "frame_end_overlap_cases.h"
 #include "frame_cycle_cases.h"
 #include "owner_invoke_cases.h"
@@ -668,11 +669,100 @@ int runWithPresent(const Options& options) {
   std::puts(passed?"native_present: PASS":"native_present: INCOMPLETE_OR_FAILED");
   return passed?0:4;
 }
+template<class Check> void runFgReflexReceiptCases(Check check) {
+  using namespace edvr::openxr;
+  using namespace edvr::openxr::test;
+  using Microsoft::WRL::ComPtr;
+  reflex_fixture::processing=true;reflex_fixture::wrongActiveOwner=false;
+  reflex_fixture::refuseSource=reflex_fixture::malformedSource=false;
+  reflex_fixture::answerSize=sizeof(EdupNativeReflexFrameTable);
+  OwnerBuiltFixture fixture;fixture.fake.shouldRender=true;
+  check(fixture.route.bind()&&fixture.owner.start(),"FG Reflex receipt owner/render route");
+  check(fixture.owner.invoke([&]{fixture.build();})&&fixture.initialized,"FG Reflex host built on actual owner");
+  if(!fixture.initialized||!fixture.hostPtr){fixture.owner.stop();return;}
+  auto& host=*fixture.hostPtr;
+  ComPtr<ID3D11Device> device;ComPtr<ID3D11Texture2D> image;
+  const auto create=edvr::systemD3D11CreateDevice();
+  check(create&&SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,nullptr)),
+    "FG Reflex receipt WARP device");
+  if(!device){fixture.owner.stop();return;}
+  D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=4;desc.ArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
+  desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+  check(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&image))&&SUCCEEDED(host.captured.initialize(device.Get())),
+    "FG Reflex capture image");
+  if(!image){fixture.owner.stop();return;}
+  treatment_fixture::state={};treatment_fixture::state.thread=GetCurrentThreadId();treatment_fixture::state.passthrough=true;
+  host.frameViews[0]=host.frameGeometry.views[0];host.frameViews[1]=host.frameGeometry.views[1];
+  host.frameContentViews[0]=host.frameViews[0];host.frameContentViews[1]=host.frameViews[1];
+  const auto provider=GetModuleHandleW(nullptr);
+  check(host.temporal.acquire(provider,device.Get(),1)==S_OK&&host.sharpen.acquire(provider,device.Get(),1)==S_OK&&
+    host.menu.acquire(provider,device.Get(),1)==S_OK&&host.reflexFrames.acquire(provider,device.Get(),host.runtimeGeneration)==S_OK,
+    "FG Reflex production clients acquired");
+  const vr::Texture_t texture{image.Get(),vr::API_DirectX,vr::ColorSpace_Gamma};
+  const auto open=[&](uint64_t sequence,bool cameraFallback) {
+    check(fixture.owner.invoke([&]{
+      host.clearReflexFinalEyes(0,true);
+      check(host.boundary.waitAndBegin()==XR_SUCCESS,"FG Reflex owner opens native credit slot");
+      host.boundary.setGeometryReady(true);host.activeFrameSequence=sequence;host.frameSpace=host.seated.frame().space;
+      auto pose=host.poses.read();pose.sequence=sequence;pose.posesAvailable=true;
+      check(host.poses.publish(pose),"FG Reflex caller pose publication");
+      host.fgEnabled=true;host.fgNativeOutstanding=true;host.fgNativePixels=true;host.fgAcceptedEyes=0;
+      host.fgConfig=7;host.fgHistory=3;host.fgMultiplier=2;
+      host.fgBootstrap.sync({host.runtimeGeneration,7,pose.originGeneration,3});
+      if(cameraFallback) {
+        EdvrFgStatus refusal{sizeof(refusal),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
+        refusal.generation=host.runtimeGeneration;refusal.configGeneration=7;refusal.historyGeneration=4;
+        refusal.requestedMultiplier=2;refusal.state=EDVR_FG_UNAVAILABLE;refusal.lastFailure=EDVR_FG_CAMERA_REFUSAL;
+        check(host.fgCameraWithdrawal(refusal),"FG Reflex camera eligibility refusal is current");
+        auto operation=host.gate.tryEnter(host.runtimeGeneration);
+        host.fgDisable(3,operation,true,false,&refusal);
+        check(!host.fgEnabled&&host.fgResumedNative,"FG Reflex camera refusal resumes ordinary native stereo credit");
+      }
+    }),"FG Reflex source credit prepared on owner");
+  };
+  const auto submit=[&] {
+    check(host.submitEye(host.compositorGeneration,vr::Eye_Left,&texture,nullptr,vr::Submit_Default)==vr::VRCompositorError_None,
+      "FG Reflex actual caller Submit preserves native pixels");
+  };
+  open(17,false);host.reflexEyeSource(vr::Eye_Left,&texture,17);submit();
+  check(edvr::native_reflex::validSource(host.reflexFinalEyes[0].source)&&host.reflexFinalEyes[0].source.poseSequence==17,
+    "FG direct native capture carries this caller's acknowledged pose receipt");
+  const auto calls=reflex_fixture::sourceCalls;
+  const auto nativeSource=host.reflexFinalEyes[0].source;
+  check(fixture.owner.invoke([&]{
+    XrCompositionLayerProjectionView views[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};layer.space=host.frameSpace;layer.viewCount=2;layer.views=views;
+    check(host.fgEndPrepared(&layer,edvr::NativePresentationKind::Generated)==XR_SUCCESS,"FG Reflex generated display ends normally");
+  })&&reflex_fixture::sourceCalls==calls&&
+    (edvr::native_reflex::validSource(nativeSource)?edvr::native_reflex::sameSource(nativeSource,host.reflexFinalEyes[0].source):
+      !edvr::native_reflex::validSource(host.reflexFinalEyes[0].source)),
+    "generated display tick cannot mint another native Reflex source receipt");
+  open(18,false);host.reflexEyeSource(vr::Eye_Left,&texture,17);submit();
+  check(!edvr::native_reflex::validSource(host.reflexFinalEyes[0].source)&&host.reflexPoseFrameMismatches==1,
+    "FG direct capture refuses a caller pose from the retired native frame");
+  open(19,false);host.reflexEyeSource(vr::Eye_Left,&texture,19);
+  const EdupNativeReflexSource reused{sizeof(reused),EDUP_NATIVE_REFLEX_FRAME_VERSION_1,host.runtimeGeneration,9999,19};
+  check(edvr::native_reflex::writeSource(image.Get(),reused),"FG Reflex another worker reuses the raw image");submit();
+  EdupNativeReflexSource inspected{};
+  check(!edvr::native_reflex::validSource(host.reflexFinalEyes[0].source)&&
+    edvr::native_reflex::readSource(image.Get(),inspected)&&edvr::native_reflex::sameSource(inspected,reused),
+    "FG direct capture refuses replaced raw receipt without erasing the replacement");
+  open(20,true);host.reflexEyeSource(vr::Eye_Left,&texture,20);submit();
+  check(host.fgResumedNative&&edvr::native_reflex::validSource(host.reflexFinalEyes[0].source)&&host.reflexFinalEyes[0].source.poseSequence==20,
+    "camera-refused native-stereo fallback keeps the actual caller's receipt");
+  check(fixture.owner.invoke([&]{host.fgEnabled=false;host.fgNativeOutstanding=false;host.boundary.clear();host.clearReflexFinalEyes(0);}),
+    "FG Reflex fixture retires only owner-held outputs");
+  check(fixture.owner.stop(),"FG Reflex owner stops");fixture.dispatcher.close();host.reflexFrames.close();
+  host.temporal.close();host.sharpen.close();host.menu.close();host.captured.shutdown();treatment_fixture::state={};reflex_fixture::processing=false;
+}
+
 int selfTest() {
   unsigned checks=0,failures=0;auto check=[&](bool yes,const char* msg){++checks;if(!yes){++failures;std::printf("FAIL: %s\n",msg);}};
   edvr::openxr::test::runLaunchCentreCases(check);
   edvr::openxr::test::runFeatureHostCases(check);
   edvr::openxr::test::runTreatmentCases(check);
+  edvr::openxr::test::runReflexFrameCases(check);
+  runFgReflexReceiptCases(check);
   edvr::openxr::test::runDeferredTreatmentCases(check);
   edvr::openxr::test::runFgBootstrapCases(check);
   edvr::openxr::test::runFrameEndOverlapCases(check);

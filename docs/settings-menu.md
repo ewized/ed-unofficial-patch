@@ -17,11 +17,11 @@
     `advanced.ui_replay` (retired 48ad7689), the Foveation centre row
     (`experimental.foveation_centre`) and the three `Trim view` rows (ini-only
     since 2026-09-29). Its `Settlement detail` row: removed 2026-10-08 (claude/remove-settlement-detail).
-  - **NVIDIA low latency:** native Windows validation and simulated-HMD measurements. Physical headset flight remains separate evidence.
+  - **NVIDIA low latency:** [Reflex frame timing](input-latency.md#reflex-frame-timing) describes how the native VR session qualifies its source.
   - Monitor page: no rows the compositor's frame timing filled (frame_flag v34).
-  - Single-line overlay: fits its text, keeps its font size across OpenXR
-    resolutions, shows application GPU/CPU timings. Full desktop gates
-    passed; headset checks: [combined test guide](native-render-benchmark-2026-09-15.md).
+  - Single-line overlay: fits text, keeps font size across OpenXR resolutions,
+    and shows application GPU/CPU timings. Full desktop gates passed;
+    headset checks: [combined test guide](native-render-benchmark-2026-09-15.md).
 - **State:** Supersedes and extends Feature 4 of performance.md
   (2026-09-05), which now points here. Written 2026-09-07 on branch
   `claude/ingame-settings-menu-78317d` off main `5e2d545`; claims are
@@ -290,15 +290,19 @@ window, VR view, still lists the row.
 ### NVIDIA low latency
 
 The VR Performance page offers **NVIDIA low latency** (`fix.nvidia_reflex`).
-**Off** is the default and withdraws a request ED-UP owns while keeping frame
-instrumentation active. A missing setting or a legacy **Auto** value uses
-**Off**. **On** enables per-frame low latency for an eligible native VR
-session. **On + Boost** also requests higher GPU clocks. The row dims when
-unavailable. **Off** remains selectable for recovery when Reflex is
-unavailable or the frame session faults. Saved **On** and **On + Boost**
-choices wait until the paired runtime, SDK and actual rendered-frame source
-are available. Select an ED-UP eye image in `Mirror window` > `Image` to
-supply that source. [NVIDIA Reflex programming guide](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideReflex.md#80-nvidia-reflex-qa-checklist)
+**Off** is the default. Starting with low latency and frame generation both Off
+leaves Reflex hooks, PCL statistics and NVAPI mode control inactive. Older
+profiles saved with Auto use Off. **On** enables per-frame low latency in
+eligible native VR sessions. **On + Boost** also requests higher GPU clocks.
+After starting with both settings Off or turning Reflex off, save an enabled
+mode and restart Elite to start Reflex. An enabled session can switch On and
+On + Boost live. Off withdraws an ED-UP-owned request and remains available
+for recovery when Reflex is unavailable.
+A saved On choice waits until the paired runtime and actual rendered-frame
+source are available. The statistics SDK is optional. The original game
+mirror (`Mirror window` > `Image` > `Game`) cannot supply that source; select
+an ED-UP eye image to make it eligible. [NVIDIA Reflex programming
+guide](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideReflex.md#80-nvidia-reflex-qa-checklist)
 
 Native **Frame generation** requires effective NVIDIA low latency. While
 frame generation is selected and the VR session is eligible for Reflex, F8
@@ -371,7 +375,9 @@ The runtime keeps presenting native frames when it lacks a complete pair or
 the GPU cannot generate the selected number of frames. Generated frames also
 require the driver to confirm effective NVIDIA low latency. **Auto** starts at
 native cadence and switches between native and 2x using recent CPU and GPU
-application timing. These settings can be changed during a session.
+application timing. You can change the multiplier during a session. If both
+frame generation and NVIDIA low latency were Off at launch, select frame
+generation and restart Elite to start Reflex.
 
 Once the GPU's supported multiplier is known, the menu disables choices above
 that limit. An unsupported saved value remains visible until you change it;

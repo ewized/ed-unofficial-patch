@@ -5,7 +5,7 @@
     python tools\\sdk_paths.py --self-test
 
 The fetch tools (fetch_ngx.py, fetch_xess.py, fetch_edhm_2dmigoto.py,
-fetch_fsr4.py, fetch_ffx_dx11.py) write to %LOCALAPPDATA%\\EDUP\\<sdk> by
+fetch_fsr4.py, fetch_ffx_dx11.py, fetch_reflex.py) write to %LOCALAPPDATA%\\EDUP\\<sdk> by
 default: default_dest() is the one owner of that folder. Before the rename to
 ED-UP they wrote to %LOCALAPPDATA%\\EDVR\\<sdk>. No tool writes there now, but
 build.bat still reads an SDK from there, so a machine that fetched earlier
@@ -37,7 +37,7 @@ LEGACY_DIR_NAME = "EDVR"    # the fallback build.bat still reads
 # leaf: the folder name under EDUP and EDVR. tool: what fetches it. env: the variable that names a copy.
 # vendored: the folder under third_party. marker: the file build.bat looks for.
 # var, end: the batch variable the lookup sets, and the line after the lookup.
-# none: the batch variable that the value "none" sets, for the two SDKs that take it.
+# none: the batch variable that the value "none" sets, for SDKs that take it.
 Sdk = namedtuple("Sdk", "leaf tool env vendored marker var end none")
 SDKS = (
     Sdk("ngx-sdk", "fetch_ngx.py", "EDUP_NGX_SDK", "ngx", "include/nvsdk_ngx.h", "NGX", "set NGXFLAGS=", None),
@@ -49,6 +49,8 @@ SDKS = (
         "include/FidelityFX/upscalers/include/ffx_upscale.h", "FSR4", "set FSR4FLAGS=/DEDVR_HAVE_FSR4=0", "FSR4_NONE"),
     Sdk("ffx-dx11", "fetch_ffx_dx11.py", "EDUP_FFX_DX11", "ffx-dx11",
         "include/FidelityFX/host/ffx_fsr3upscaler.h", "FFX", "set FSRFLAGS=", "FSR_NONE"),
+    Sdk("reflex-sdk", "fetch_reflex.py", "EDUP_REFLEX_SDK", "reflex", "Reflex_Stats/pclstats.h",
+        "REFLEX", "set REFLEXFLAGS=/DEDUP_HAVE_REFLEX_PCL=0", "REFLEX_NONE"),
 )
 
 
@@ -125,26 +127,30 @@ def check_fetch_default(tool_default_dest, leaf, expect, tool_main=None):
 def _run_lookup(lines, sdk, root, local, env, scratch):
     """Run build.bat's lookup lines under cmd; returns (the found folder, the none flag)."""
     script = os.path.join(scratch, "lookup.cmd")
-    body = ["@echo off", 'set "ROOT=%s"' % root] + lines + ["call echo found=[%%%s%%]" % sdk.var]
+    body = ["@echo off", 'set "ROOT=%s"' % root] + lines + [
+        'set "EDUP_LOOKUP_FOUND=[%%%s%%]"' % sdk.var, "set EDUP_LOOKUP_FOUND"]
     if sdk.none:
-        body.append("call echo none=[%%%s%%]" % sdk.none)
+        body.extend(['set "EDUP_LOOKUP_NONE=[%%%s%%]"' % sdk.none, "set EDUP_LOOKUP_NONE"])
     with open(script, "w", encoding="mbcs", newline="\r\n") as f:
         f.write("\n".join(body) + "\n")
-    run_env = {k: v for k, v in os.environ.items() if k.upper() not in {s.env for s in SDKS}}
+    run_env = {k: v for k, v in os.environ.items() if k.upper() not in {s.env for s in SDKS} | {"EDUP_LOOKUP_FOUND", "EDUP_LOOKUP_NONE"}}
     run_env["LOCALAPPDATA"] = local
     if env:
         run_env[sdk.env] = env
     out = subprocess.run(["cmd.exe", "/d", "/c", script], env=run_env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, check=True).stdout
     said = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    return said.get("found", "[?]")[1:-1], said.get("none", "[]")[1:-1]
+    return said.get("EDUP_LOOKUP_FOUND", "[?]")[1:-1], said.get("EDUP_LOOKUP_NONE", "[]")[1:-1]
 
 
-def _check_lookup(lines, sdk, expect):
+def _check_lookup(lines, sdk, expect, ampersand_paths=False):
     """build.bat's lookup of one SDK, with every copy laid down that can win or lose.
-    Every folder has a space in its name, as a user name can."""
+    Every folder has a space in its name, as a user name can. The Reflex
+    regression matrix also puts an ampersand in each possible SDK root."""
     with tempfile.TemporaryDirectory(prefix="edup sdk lookup ") as base:
-        root, local, named = (os.path.join(base, name) for name in ("the root", "the local", "the named copy"))
+        suffix = " & edup-path-fixture" if ampersand_paths else ""
+        label = "-ampersand" if ampersand_paths else ""
+        root, local, named = (os.path.join(base, name + suffix) for name in ("the root", "the local", "the named copy"))
         places = {
             "env": named,
             "third_party": os.path.join(root, "third_party", sdk.vendored),
@@ -172,12 +178,12 @@ def _check_lookup(lines, sdk, expect):
                 (("third_party", "EDUP", "EDVR"), named, "env")):
             lay(present)
             found, _none = _run_lookup(lines, sdk, root, local, env, base)
-            expect("lookup-%s-%s%s" % (sdk.leaf, "+".join(present) or "nothing", "-env" if env else ""),
+            expect("lookup-%s-%s%s%s" % (sdk.leaf, "+".join(present) or "nothing", "-env" if env else "", label),
                    found == (places[want] if want else ""), "found %r, wanted the %s copy" % (found, want))
         if sdk.none:
             lay(("third_party", "EDUP", "EDVR"))
             found, none = _run_lookup(lines, sdk, root, local, "none", base)
-            expect("lookup-%s-none" % sdk.leaf, (found, none) == ("", "1"), "found %r, flag %r" % (found, none))
+            expect("lookup-%s-none%s" % (sdk.leaf, label), (found, none) == ("", "1"), "found %r, flag %r" % (found, none))
 
 
 def _check_dry_run(sdk, expect):
@@ -222,6 +228,8 @@ def self_test():
         expect("lookup-" + sdk.leaf, lines is not None, "build.bat's lookup lines were not found")
         if lines is not None and os.name == "nt":    # cmd runs the lookup, so only Windows can
             _check_lookup(lines, sdk, expect)
+            if sdk.var == "REFLEX":
+                _check_lookup(lines, sdk, expect, ampersand_paths=True)
 
     if failures:
         print("sdk_paths: self-test FAILED")
