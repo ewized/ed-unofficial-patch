@@ -41,6 +41,9 @@ using UnhandledEventSink = void (*)(const XrEventDataBuffer&, void*) noexcept;
 // is not told whether the policy then acts on it. The buffer is borrowed for this call only; the observer must not
 // re-enter us.
 using EventObserver = void (*)(const XrEventDataBuffer&, void*) noexcept;
+// Final, sanitized arguments immediately before the runtime call. Borrowed
+// for this synchronous observation only; the observer must not re-enter us.
+using EndFrameObserver = void (*)(const XrFrameEndInfo&, void*) noexcept;
 
 class SessionState {
  public:
@@ -74,6 +77,7 @@ class SessionState {
   void abandonAfterOwnerDestruction() { clear(); dispatch_ = {}; instance_ = XR_NULL_HANDLE; session_ = XR_NULL_HANDLE; }
   void setUnhandledEventSink(UnhandledEventSink sink, void* context) { eventSink_ = sink; eventContext_ = context; }
   void setEventObserver(EventObserver observer, void* context) { observer_ = observer; observerContext_ = context; }
+  void setEndFrameObserver(EndFrameObserver observer, void* context) { endObserver_ = observer; endObserverContext_ = context; }
 
   XrResult pollEvents(std::uint32_t budget = 8) {
     if (terminal_) return lastResult_;
@@ -288,6 +292,7 @@ class SessionState {
     lifecycle_ = Lifecycle::Uninitialized; state_ = XR_SESSION_STATE_UNKNOWN; lastResult_ = XR_SUCCESS;
     eventSink_ = nullptr; eventContext_ = nullptr;
     observer_ = nullptr; observerContext_ = nullptr;
+    endObserver_ = nullptr; endObserverContext_ = nullptr;
   }
   XrResult note(XrResult r) {
     if (r == XR_SESSION_LOSS_PENDING) {
@@ -309,6 +314,7 @@ class SessionState {
     XrFrameEndInfo info = supplied;
     info.type = XR_TYPE_FRAME_END_INFO; info.displayTime = frameTime_; info.environmentBlendMode = blend_;
     if (!layers) { info.next = nullptr; info.layerCount = 0; info.layers = nullptr; }
+    if (endObserver_) endObserver_(info, endObserverContext_);
     const XrResult r = dispatch_.endFrame(session_, &info);
     clearFrame(); // An attempted end is never retried with different layers.
     if (XR_FAILED(r)) return fail(r);
@@ -323,6 +329,8 @@ class SessionState {
   void* eventContext_ = nullptr;
   EventObserver observer_ = nullptr;
   void* observerContext_ = nullptr;
+  EndFrameObserver endObserver_ = nullptr;
+  void* endObserverContext_ = nullptr;
   XrInstance instance_ = XR_NULL_HANDLE;
   XrSession session_ = XR_NULL_HANDLE;
   XrEnvironmentBlendMode blend_ = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;

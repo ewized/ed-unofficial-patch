@@ -10,6 +10,7 @@
 #include "launch_centre_cases.h"
 #include "treatment_cases.h"
 #include "fg_bootstrap_cases.h"
+#include "ui_submission_cases.h"
 #include "reflex_frame_cases.h"
 #include "frame_end_overlap_cases.h"
 #include "frame_cycle_cases.h"
@@ -765,6 +766,7 @@ int selfTest() {
   runFgReflexReceiptCases(check);
   edvr::openxr::test::runDeferredTreatmentCases(check);
   edvr::openxr::test::runFgBootstrapCases(check);
+  edvr::openxr::test::runUiSubmissionCases(check);
   edvr::openxr::test::runFrameEndOverlapCases(check);
   edvr::openxr::test::runSubmissionStatsCases(check);
   edvr::openxr::test::runFrameCycleCases(check);

@@ -58,7 +58,9 @@
     // so a two-layer runtime cannot flash FPS only on endpoint frames.
     const auto* fps=pixels&&fgpresentation::fpsFits(fpsLayerCount,
       nativeUi!=nullptr||frameGeneration.independentUiProjection())?fpsOverlay():nullptr;
+    uiSubmissionKind=unsigned(kind)+1;
     const XrResult result=boundary.prepared(layer,nativeUi,fps);
+    uiSubmissionKind=0;
     const bool submitted=result==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended;
     notePresentation(result!=XR_SUCCESS?edvr::NativePresentationKind::Failed:
         submitted?kind:edvr::NativePresentationKind::Empty);
@@ -382,7 +384,7 @@
   XrResult fgRenderPrepared(unsigned phase,XrCompositionLayerProjection& world,bool& hasUi,
       XrCompositionLayerProjection* independentUi=nullptr) {
     auto& images=frameGeneration.images();const auto& batch=images.metadata;
-    hasUi=false;XrView views[2]{};
+    hasUi=false;XrView views[2]{};uiSubmissionSequence=0;uiSubmissionTime=0;
     if(independentUi)*independentUi={XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const float fade=comfortFade();
     const bool whole=fgpresentation::wholeNative(batch.uiFlags,fade>0.f,fgCanUseIndependentUi());
@@ -401,6 +403,7 @@
     if(selected.separateUi&&fgpresentation::independentProjection(batch.uiFlags)) {
       if(!independentUi)return XR_ERROR_VALIDATION_FAILURE;
       const auto drawn=fgRenderProjectionPair(views,pixels,overlay.views,images.nativeUi,world,*independentUi);
+      if(drawn==XR_SUCCESS){uiSubmissionSequence=batch.currentSequence;uiSubmissionTime=batch.currentPoseDisplayTime;}
       hasUi=drawn==XR_SUCCESS;return drawn;
     }
     // Legacy coverage keeps the rotation-only homography and its strict
@@ -410,10 +413,11 @@
   }
   XrResult fgRenderFallback(XrCompositionLayerProjection& world,XrCompositionLayerProjection& ui,bool& hasUi) {
     ui={XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    hasUi=false;
+    hasUi=false;uiSubmissionSequence=0;uiSubmissionTime=0;
     if(fgSplitFallbackValid&&fgFallbackUiFlags==EDVR_FG_UI_NATIVE_ALPHA_PROJECTION&&
        !fgpresentation::wholeNative(fgFallbackUiFlags,comfortFade()>0.f,fgCanUseIndependentUi())) {
       const auto drawn=fgRenderProjectionPair(fgFallbackViews,fgWorldFallback,fgFallbackViews,fgUiFallback,world,ui);
+      if(drawn==XR_SUCCESS){uiSubmissionSequence=fgFallbackSequence;uiSubmissionTime=fgFallbackTime;}
       hasUi=drawn==XR_SUCCESS;return drawn;
     }
     return fgRenderCaptured(fgFallbackViews,fgFallbackTime,fgFallback,world,comfortFade(),nullptr);

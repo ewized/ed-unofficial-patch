@@ -61,6 +61,8 @@
 #include "../../src/d3d11/shader_swap.h"
 #include "../../src/d3d11/ui_depth.h"
 #include "../../src/d3d11/ui_layer.h"
+#include "../../src/d3d11/ui_fg_camera_probe.h"
+#include "../../src/d3d11/native_timing.h"
 #include "../../src/d3d11/ui_layer_math.h"
 #include "../../src/d3d11/ui_maps_math.h"
 #include "../../src/d3d11/ui_panel_scale.h"
@@ -177,6 +179,13 @@ bool nativeTemporalDrawJitter(uint32_t eye, uint64_t* sequence, float* jx, float
     if (w) *w = kEyeW;
     if (h) *h = kEyeH;
     return true;
+}
+// The world/device fixtures have no live runtime or presentation publisher.
+// Missing telemetry must leave the diagnostic idle, with rendering unchanged.
+NativePresentationSnapshot nativePresentationSnapshot() noexcept { return {}; }
+bool nativeTemporalHeadPose(uint64_t* sequence, float[12], float[2][12]) {
+    if (sequence) *sequence = 0;
+    return false;
 }
 // The binding shadow's resolver, from the views themselves.
 bool bindingResolve(void* view, ResourceInfo* out) {
@@ -1837,6 +1846,90 @@ void benchMaps(Rig& r) {
     (void)doorMiss;
 }
 
+static void testFgCameraProbeCpu() {
+    using namespace edvr::ui_fg_camera_probe;
+    static_assert(kViewByteOffset == 3728 && kClipByteOffset == 4320, "owner float/constant units");
+    float scene[1096]{};
+    auto* view = scene + kViewFloatOffset;
+    auto* clip = scene + kClipConstantOffset * 4;
+    view[0] = view[5] = view[10] = 1.f;
+    view[3] = 7.f;
+    clip[0] = clip[5] = clip[10] = clip[15] = 1.f;
+    int identities[18]{};
+    Cache cache;
+    const Binding a{&identities[0], 0, 4096}, b{&identities[1], 0, 4096};
+    cache.note(a.identity, scene, sizeof(scene), 10);
+    view[3] = 99.f; cache.note(b.identity, scene, sizeof(scene), 10);
+    const auto first = cache.read(a, 10);
+    check(first.view == Rows::Known && first.clip == Rows::Known && first.viewRows[3] == 7.f &&
+          cache.read(b, 10).viewRows[3] == 99.f && first.writeOrdinal != cache.read(b, 10).writeOrdinal,
+          "FG camera: exact bound buffer wins over a later different buffer write");
+    scene[kViewFloatOffset + 3] = 123.f;
+    check(cache.read(a, 10).viewRows[3] == 7.f, "FG camera: mapped CPU bytes copied before reuse");
+    check(cache.read({&identities[2], 0, 4096}, 10).view == Rows::UnknownBuffer &&
+          cache.read({}, 10).view == Rows::Unbound, "FG camera: unknown/unbound never take latest write");
+    check(cache.read(a, 11).view == Rows::WrongSequence && cache.read(a, 0).view == Rows::WrongSequence,
+          "FG camera: stale or unavailable draw sequence does not borrow same-looking rows");
+    check(cache.read({a.identity, 256, 4096}, 10).view == Rows::OffsetUnsupported &&
+          cache.read({a.identity, 0, 235}, 10).view == Rows::RangeTooShort &&
+          cache.read({a.identity, 0, 236}, 10).view == Rows::Known &&
+          cache.read({a.identity, 0, 236}, 10).clip == Rows::RangeTooShort,
+          "FG camera: first/count are float4 constants, independent of byte offsets");
+    view[0] = 2.f; cache.note(a.identity, scene, sizeof(scene), 10);
+    check(cache.read(a, 10).view == Rows::InvalidRows && cache.read(a, 10).clip == Rows::Known,
+          "FG camera: invalid overwrite replaces good view evidence without inventing clip failure");
+    cache.note(a.identity, nullptr, 0, 10);
+    check(cache.read(a, 10).view == Rows::ShortWrite && cache.read(a, 10).clip == Rows::ShortWrite,
+          "FG camera: missing CPU write invalidates old constants");
+    view[0] = 1.f; cache.note(a.identity, scene, sizeof(scene), 0);
+    check(cache.read(a, 10).view == Rows::WrongSequence, "FG camera: native sequence zero cannot certify a write");
+    cache.reset(); cache.note(a.identity, scene, sizeof(scene), 10);
+    for (unsigned i = 1; i < 18; ++i) cache.note(&identities[i], scene, sizeof(scene), 10);
+    check(cache.read(a, 10).view == Rows::UnknownBuffer &&
+          cache.read({&identities[17], 0, 4096}, 10).view == Rows::Known,
+          "FG camera: fixed cache eviction reports unavailable, never another buffer's rows");
+
+    Window window;
+    check(window.tick(true, 100, 1, true, 7, true) == Event::None && !window.active(),
+          "FG camera: activation requires a new generated presentation after its baseline");
+    check(window.tick(true, 101, 1, true, 8, true) == Event::Armed && window.deadline() == 60101,
+          "FG camera: first new generated presentation arms explicit 60 second deadline");
+    check(window.take(0, 1, 1) && !window.take(0, 1, 1) && window.take(1, 1, 1) &&
+          window.take(0, 1, 2) && window.take(0, 2, 1) && window.take(0, 3, 3) &&
+          !window.take(0, 4, 1) && !window.take(2, 1, 1),
+          "FG camera: per-eye site/family throttling and eye range are bounded");
+    // Drain the allowance with distinct eyes/families/sites across buckets.
+    uint64_t time = 101;
+    while (window.samples < Window::kSamples) {
+        time += 1000; window.tick(true, time, 1, true, 9, true);
+        for (unsigned eye = 0; eye < 2; ++eye) for (unsigned family = 0; family < 4; ++family)
+            window.take(eye, family, 1);
+    }
+    check(window.samples == 128 && !window.take(1, 9, 9) &&
+          window.tick(true, time + 1, 1, true, 10, true) == Event::Expired &&
+          !std::strcmp(window.expiry, "sample-limit"), "FG camera: exactly 128 samples, then one expiry");
+    check(window.tick(true, time + 2, 1, true, 11, false) == Event::None &&
+          window.tick(true, time + 3, 1, true, 12, true) == Event::None && !window.active(),
+          "FG camera: readiness/history recovery alone cannot rearm an exhausted activation");
+    window.tick(true, time + 4, 1, false, 12, false);
+    window.tick(true, time + 5, 1, true, 12, true);
+    check(window.tick(true, time + 6, 1, true, 13, true) == Event::Armed,
+          "FG camera: real Off/On activation can rearm on its own new generated presentation");
+    check(window.tick(true, time + 7, 0, false, 0, false, false) == Event::None && window.active(),
+          "FG camera: unavailable telemetry cannot manufacture a generation or activation change");
+    check(window.tick(true, time + 60006, 0, false, 0, false, false) == Event::Expired &&
+          !std::strcmp(window.expiry, "time-limit"), "FG camera: telemetry loss still expires the time budget");
+    check(window.tick(true, time + 60007, 1, true, 14, true) == Event::None && !window.active(),
+          "FG camera: telemetry recovery cannot rearm an expired activation");
+    window.tick(true, time + 60008, 2, true, 0, false);
+    check(window.tick(true, time + 60009, 2, true, 1, true) == Event::Armed && window.samples == 0,
+          "FG camera: new runtime generation has independent counters and allowance");
+    check(window.tick(false, time + 60010, 2, true, 2, true) == Event::Expired &&
+          !std::strcmp(window.expiry, "diagnostic-gate-closed") &&
+          window.tick(true, time + 60011, 2, true, 3, true) == Event::None,
+          "FG camera: gate shutdown expires once and gate recovery alone cannot rearm");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--dry-run") == 0) {
         std::puts("ui_layer_world_test: dry-run (no device, no files)");
@@ -1865,6 +1958,7 @@ int main(int argc, char** argv) {
         std::puts("usage: ui_layer_world_test --self-test | --hardware | --dry-run");
         return 2;
     }
+    testFgCameraProbeCpu();
     Rig r;
     if (!setup(r, hardware)) {
         std::puts("FAIL: a device, the textures and the test shaders");

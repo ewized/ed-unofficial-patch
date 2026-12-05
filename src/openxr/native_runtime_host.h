@@ -68,6 +68,7 @@
 #include "render_route.h"
 #include "shutdown_trace.h"
 #include "session_state.h"
+#include "ui_submission_probe.h"
 #include "d3d11_stereo.h"
 #include "projection_math.h"
 #include "geometry_locator.h"
@@ -374,6 +375,10 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
   uint64_t fpsRasterRevision=0,fpsVisibleRevision=0;
   uint32_t fpsLayerCount=0,fpsMaxWidth=0,fpsMaxHeight=0;
   bool fpsLayerUnavailable=false;
+  uisubmission::Probe uiSubmissionProbe;
+  unsigned uiSubmissionKind=0; // 0 ordinary boundary; otherwise NativePresentationKind + 1
+  uint64_t uiSubmissionSequence=0;
+  XrTime uiSubmissionTime=0;
   NativeTemporalClient temporal;
   NativeSharpenClient sharpen;
   NativeDesktopWindowClient desktopWindow;   // visual.desktop_window: each captured eye's finished texture, for Elite's desktop window (optional)
@@ -2826,6 +2831,39 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
     return nullptr;
   }
 
+  static void observeUiSubmission(const XrFrameEndInfo& info,void* context) noexcept {
+    auto& host=*static_cast<NativeRuntimeHost*>(context);
+    if(!host.fgEnabled.load(std::memory_order_acquire)&&host.fgPresentationGeneration!=host.runtimeGeneration)return;
+    uisubmission::Probe::Snapshot sample;
+    auto& probe=host.uiSubmissionProbe;
+    if(!probe.observe(GetTickCount64(),info,sample))return;
+    const auto& fps=sample.fps;
+    const bool separateUi=host.uiSubmissionKind&&sample.projections==2;
+    nativeTracePrintf("native_ui_submit,submit=%llu,time=%lld,kind=%u,phase_hint=%u,source_time_hint=%lld,ui_sequence=%llu,ui_time=%lld,generation=%llu,reference=%llu,fg=%u,layers=%u,projections=%u,quads=%u,fps_index=%u,fps_space=%p,view_space=%p,fps_revision=%llu,fps_chain=%p,fps_flags=%llu,fps_eye=%d,fps_q=%.7f/%.7f/%.7f/%.7f,fps_p=%.7f/%.7f/%.7f,fps_size=%.7f/%.7f,fps_crop=%d/%d/%d/%d,fps_array=%u,fps_frames=%llu,layout_changes=%llu,fps_placement_changes=%llu,fps_image_changes=%llu,invalid=%llu\n",
+      (unsigned long long)probe.frames,(long long)info.displayTime,host.uiSubmissionKind,
+      host.uiSubmissionKind?host.fgLastPhase:0u,(long long)(host.uiSubmissionKind?host.fgLastSourceTime:host.frameGeometry.displayTime),
+      (unsigned long long)(separateUi?host.uiSubmissionSequence:0),(long long)(separateUi?host.uiSubmissionTime:0),
+      (unsigned long long)host.runtimeGeneration,(unsigned long long)host.poses.read().originGeneration,
+      unsigned(host.fgEnabled.load(std::memory_order_acquire)),sample.layers,sample.projections,sample.quads,sample.fpsIndex,
+      static_cast<void*>(fps.space),static_cast<void*>(host.view),(unsigned long long)host.fpsVisibleRevision,
+      static_cast<void*>(fps.subImage.swapchain),(unsigned long long)fps.layerFlags,int(fps.eyeVisibility),
+      fps.pose.orientation.x,fps.pose.orientation.y,fps.pose.orientation.z,fps.pose.orientation.w,
+      fps.pose.position.x,fps.pose.position.y,fps.pose.position.z,fps.size.width,fps.size.height,
+      fps.subImage.imageRect.offset.x,fps.subImage.imageRect.offset.y,fps.subImage.imageRect.extent.width,fps.subImage.imageRect.extent.height,
+      fps.subImage.imageArrayIndex,(unsigned long long)probe.fpsFrames,(unsigned long long)probe.layoutChanges,
+      (unsigned long long)probe.fpsPlacementChanges,(unsigned long long)probe.fpsImageChanges,(unsigned long long)probe.invalid);
+    for(unsigned projection=0;projection<(std::min)(sample.projections,2u);++projection)for(unsigned eye=0;eye<2;++eye) {
+      const auto& view=sample.views[projection][eye];
+      nativeTracePrintf("native_ui_projection,submit=%llu,projection=%u,eye=%u,space=%p,chain=%p,q=%.7f/%.7f/%.7f/%.7f,p=%.7f/%.7f/%.7f,fov=%.7f/%.7f/%.7f/%.7f,crop=%d/%d/%d/%d,array=%u\n",
+        (unsigned long long)probe.frames,projection,eye,static_cast<void*>(sample.projectionSpaces[projection]),static_cast<void*>(view.subImage.swapchain),
+        view.pose.orientation.x,view.pose.orientation.y,view.pose.orientation.z,view.pose.orientation.w,
+        view.pose.position.x,view.pose.position.y,view.pose.position.z,
+        view.fov.angleLeft,view.fov.angleRight,view.fov.angleUp,view.fov.angleDown,
+        view.subImage.imageRect.offset.x,view.subImage.imageRect.offset.y,view.subImage.imageRect.extent.width,view.subImage.imageRect.extent.height,
+        view.subImage.imageArrayIndex);
+    }
+  }
+
   // FrameSink: every xrEndFrame the boundary made, the moment it returned (owner thread). Feeds the episodes and the
   // slow regime with that frame's own figures: the end-frame call, the pose wait, the swapchain calls, our copy and
   // our treatments, each measured where the runtime calls it. A loading frame, or the empty end of a frame the game
@@ -4847,6 +4885,8 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
     traceSeatedBegin();
     state.setUnhandledEventSink(referenceEvent,this);
     state.setEventObserver(vendorEvent,this);
+    uiSubmissionProbe={};uiSubmissionKind=0;uiSubmissionSequence=0;uiSubmissionTime=0;
+    state.setEndFrameObserver(observeUiSubmission,this);
     runtimeGeneration=gate.beginGeneration();
     compositorGeneration=poses.begin();
     if(runtimeGeneration&&compositorGeneration&&options.graphicsProvider&&externalDevice) {

@@ -14,6 +14,10 @@
 // lock, through nativeTemporalDrawJitter.
 #include "ui_layer.h"
 #include "ui_layer_fg_adapter.h"
+#include "ui_fg_camera_probe.h"
+#include "flat_projection_recipes.h"
+#include "native_timing.h" // presentation counters: copying telemetry never promotes FG output
+#include "vr_camera_census.h" // nativeTemporalHeadPose: announced pose, not a measured HUD camera
 #include "render_boundary.h"
 #include "galaxy_map_ui.h"   // the Galaxy Map's panel mask and probe: mapui::pointerOpen, the panel shaders' hashes, the blend states
 
@@ -690,6 +694,107 @@ static_assert(ui_holo_remap::kVs == kHoloTargetSphere, "hologram classifier iden
 // THE RELIEF (ui_holo_remap.h): the scene block's cb1[120].z by buffer (uiLayerNoteSceneWrite), the first application said
 // once per program, and each fallback source said the first time it is used.
 ui_holo_remap::SceneRelief g_sceneRelief;
+ui_fg_camera_probe::Cache g_fgCameraWrites;
+ui_fg_camera_probe::Window g_fgCameraWindow;
+uint64_t g_fgCameraUnknownEye = 0, g_fgCameraMissingWriteSequence = 0;
+
+void fgCameraProbeTick() {
+    if (!detail::g_uiFgDrawOutcomes && !g_fgCameraWindow.active()) return;
+    // This accessor only locks native_timing's lifetime mutex and copies its
+    // published CPU packet. It has no provider/XR calls, queue promotion or
+    // producer rendezvous, unlike the FG capability/status query.
+    const auto status = nativePresentationSnapshot();
+    const auto now = GetTickCount64();
+    const bool known = status.active && status.available && status.generation &&
+        now >= status.capturedAtMs && now - status.capturedAtMs <= 2000;
+    const auto event = g_fgCameraWindow.tick(detail::g_uiFgDrawOutcomes, now, status.generation,
+        status.fgEnabled, status.generatedFrames, known && status.activeMultiplier >= 2, known);
+    if (event == ui_fg_camera_probe::Event::Armed) {
+        g_fgCameraWrites.reset();
+        g_fgCameraUnknownEye = g_fgCameraMissingWriteSequence = 0;
+        Log::get().note("ui_fg_camera_probe state=armed generation=%llu deadline_owner_ms=%llu max_samples=128 duration_ms=60000 view_float_offset=932 view_floats=12 clip_constant_offset=270 clip_constants=4 reads=cpu_mapped_only actual_camera=unproved advertisement_identity=unknown.",
+            (unsigned long long)status.generation, (unsigned long long)g_fgCameraWindow.deadline());
+    } else if (event == ui_fg_camera_probe::Event::Expired) {
+        Log::get().note("ui_fg_camera_probe state=expired generation=%llu samples=%u reason=%s unavailable_eye_draws=%llu unavailable_write_sequence=%llu.",
+            (unsigned long long)g_fgCameraWindow.generation(), g_fgCameraWindow.samples, g_fgCameraWindow.expiry,
+            (unsigned long long)g_fgCameraUnknownEye, (unsigned long long)g_fgCameraMissingWriteSequence);
+        g_fgCameraWrites.reset();
+    }
+}
+
+ui_fg_camera_probe::Binding fgCameraBinding(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1, bool vertex) {
+    ui_fg_camera_probe::Binding result;
+    ID3D11Buffer* buffer = nullptr;
+    if (ctx1) {
+        if (vertex) ctx1->VSGetConstantBuffers1(1, 1, &buffer, &result.firstConstant, &result.constantCount);
+        else ctx1->PSGetConstantBuffers1(1, 1, &buffer, &result.firstConstant, &result.constantCount);
+    } else {
+        if (vertex) ctx->VSGetConstantBuffers(1, 1, &buffer);
+        else ctx->PSGetConstantBuffers(1, 1, &buffer);
+        if (buffer) { D3D11_BUFFER_DESC desc{}; buffer->GetDesc(&desc); result.constantCount = desc.ByteWidth / 16; }
+    }
+    result.identity = buffer;
+    if (buffer) buffer->Release(); // getters only: no retained COM ownership
+    return result;
+}
+
+void fgCameraProbeStage(unsigned sample, const char* stage, const ui_fg_camera_probe::Evidence& evidence, bool clipConsumer) {
+    const auto& v = evidence.viewRows; const auto& c = evidence.clipRows;
+    Log::get().note("ui_fg_camera_stage sample=%u stage=%s slot=1 buffer=%p first_constant=%u constant_count=%u write_sequence=%llu write_ordinal=%llu write_bytes=%u view_rows=%s clip_rows=%s clip_shader_layout=%s actual_camera=unproved view_float_offset=932 view=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g) clip_constant_offset=270 clip=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g).",
+        sample, stage, evidence.binding.identity, evidence.binding.firstConstant, evidence.binding.constantCount,
+        (unsigned long long)evidence.writeSequence, (unsigned long long)evidence.writeOrdinal, evidence.writeBytes,
+        ui_fg_camera_probe::name(evidence.view), ui_fg_camera_probe::name(evidence.clip),
+        clipConsumer ? "owner-recipe-forward-columns-270" : "unknown",
+        double(v[0]), double(v[1]), double(v[2]), double(v[3]), double(v[4]), double(v[5]),
+        double(v[6]), double(v[7]), double(v[8]), double(v[9]), double(v[10]), double(v[11]),
+        double(c[0]), double(c[1]), double(c[2]), double(c[3]), double(c[4]), double(c[5]), double(c[6]), double(c[7]),
+        double(c[8]), double(c[9]), double(c[10]), double(c[11]), double(c[12]), double(c[13]), double(c[14]), double(c[15]));
+}
+
+// Sites are observations before a decision/primary issue, never proof that a
+// given wall material was extracted as HUD or that its shader used these rows.
+void fgCameraProbeDraw(ID3D11DeviceContext* ctx, int eye, UiLayerFamily family, uint64_t sequence,
+                       float jx, float jy, unsigned site, const char* siteName, uint32_t targetW, uint32_t targetH) {
+    if (!ctx || !detail::g_uiFgDrawOutcomes || !g_fgCameraWindow.active()) return;
+    if (eye < 0 || eye > 1) { ++g_fgCameraUnknownEye; return; }
+    if (!g_fgCameraWindow.take(unsigned(eye), uint32_t(family), site) ||
+        GetTickCount64() >= g_fgCameraWindow.deadline()) return;
+    const auto vs = bindingShaderHash(BindSlot::Vs), ps = bindingShaderHash(BindSlot::Ps);
+    const auto recipes = flatProjectionDrawRecipes(vs, ps);
+    bool clipConsumer[2]{};
+    for (uint32_t i = 0; i < recipes.count; ++i) {
+        const auto& request = recipes.requests[i];
+        for (uint32_t p = 0; p < request.patchCount; ++p) {
+            if (request.slot == 1 && request.patches[p].byteOffset == ui_fg_camera_probe::kClipByteOffset &&
+                request.patches[p].layout == FlatProjectionPatchLayout::ForwardColumns) {
+                if (request.stage == FlatProjectionStage::Vertex) clipConsumer[0] = true;
+                if (request.stage == FlatProjectionStage::Pixel) clipConsumer[1] = true;
+            }
+        }
+    }
+    Ptr<ID3D11DeviceContext1> ctx1;
+    ctx->QueryInterface(IID_PPV_ARGS(&ctx1));
+    const auto vertex = g_fgCameraWrites.read(fgCameraBinding(ctx, ctx1.Get(), true), sequence);
+    const auto pixel = g_fgCameraWrites.read(fgCameraBinding(ctx, ctx1.Get(), false), sequence);
+    uint64_t nativeSequence = 0; float head[12]{}, eyes[2][12]{};
+    const bool nativeKnown = nativeTemporalHeadPose(&nativeSequence, head, eyes);
+    const unsigned sample = g_fgCameraWindow.samples;
+    Log::get().note("ui_fg_camera_sample sample=%u generation=%llu sequence=%llu eye=%d family=%s family_id=%u site=%s vs=%016llX ps=%016llX shader_hash_source=binding-shadow target=%ux%u jitter_pixels=(%.6g,%.6g) native_pose=%s native_sequence=%llu ctx1=%u actual_camera=unproved advertisement_identity=unknown.",
+        sample, (unsigned long long)g_fgCameraWindow.generation(), (unsigned long long)sequence, eye,
+        uiLayerFamilyName(family), unsigned(family), siteName, (unsigned long long)vs, (unsigned long long)ps,
+        targetW, targetH, double(jx), double(jy), nativeKnown ? (nativeSequence == sequence ? "announced-same-sequence" : "announced-different-sequence") : "unavailable",
+        (unsigned long long)nativeSequence, unsigned(ctx1.Get() != nullptr));
+    fgCameraProbeStage(sample, "VS", vertex, clipConsumer[0]);
+    fgCameraProbeStage(sample, "PS", pixel, clipConsumer[1]);
+    if (nativeKnown) {
+        const auto& e = eyes[eye];
+        Log::get().note("ui_fg_camera_native sample=%u provenance=announced-temporal-snapshot space=openvr-seated eyes=world-scaled head=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g) eye_to_head=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g).",
+            sample, double(head[0]), double(head[1]), double(head[2]), double(head[3]), double(head[4]), double(head[5]),
+            double(head[6]), double(head[7]), double(head[8]), double(head[9]), double(head[10]), double(head[11]),
+            double(e[0]), double(e[1]), double(e[2]), double(e[3]), double(e[4]), double(e[5]),
+            double(e[6]), double(e[7]), double(e[8]), double(e[9]), double(e[10]), double(e[11]));
+    }
+}
 bool g_glassMapRefusedNoted = false;   // the legacy canopy's pixel map refusal, said once
 bool g_holoReliefNoted[kRemapPrograms]{}, g_holoReliefSourceNoted[ui_holo_remap::SceneRelief::kSources]{};
 
@@ -4777,7 +4882,15 @@ void uiLayerRememberHoloPs(ID3D11PixelShader* shader, uint64_t hash,
     }
 }
 
-void uiLayerNoteSceneWrite(const void* resource, const void* data, uint32_t bytes) { g_sceneRelief.note(resource, data, bytes); }
+void uiLayerNoteSceneWrite(const void* resource, const void* data, uint32_t bytes) {
+    g_sceneRelief.note(resource, data, bytes);
+    if (detail::g_uiFgDrawOutcomes && g_fgCameraWindow.active() && GetTickCount64() < g_fgCameraWindow.deadline()) {
+        uint64_t sequence = 0;
+        nativeTemporalDrawJitter(0, &sequence, nullptr, nullptr, nullptr, nullptr);
+        if (!sequence) ++g_fgCameraMissingWriteSequence;
+        g_fgCameraWrites.note(resource, data, bytes, sequence);
+    }
+}
 
 // The crisp take's whole dependency set, established no later than the first
 // HUD take (review R2) -- defined beside the coverage machinery, below.
@@ -5241,6 +5354,8 @@ bool uiLayerDecide(ID3D11DeviceContext* ctx, int familyInt, bool verdictForwards
         if (!captureSequence) layerDrawJitter(0, &captureSequence, nullptr, nullptr, nullptr, nullptr);
         g_fgSceneSafety.recognize(captureSequence, f.eye);
     }
+    if (detail::g_uiFgDrawOutcomes && f.eyeTarget && g_fgCameraWindow.active())
+        fgCameraProbeDraw(ctx, f.eye, family, seq, jx, jy, 1, "family-decision-before-take", g_tc.info.a, g_tc.info.b);
     // The cheap facts first; the state reads only when none of them refused.
     f.blend = UiBlendShape::kOpaque;
     UiLayerDecision d = uiLayerDecide(f);
@@ -5507,7 +5622,11 @@ void uiLayerNoteCompositeTaken() { g_win.scene.noteTaken(); }
 
 void uiLayerNoteCompositeLeft(uint64_t vs, uint64_t ps, int family) { g_win.scene.noteLeft(vs, ps, family); }
 
-bool uiLayerBegin(ID3D11DeviceContext* ctx) { return beginGuarded(ctx, 0); }
+bool uiLayerBegin(ID3D11DeviceContext* ctx) {
+    if (detail::g_uiFgDrawOutcomes && g_draw.decided && !g_draw.active)
+        fgCameraProbeDraw(ctx, g_draw.eye, g_draw.family, g_draw.seq, g_draw.jx, g_draw.jy, 2, "primary-begin-before-state-change", g_draw.targetW, g_draw.targetH);
+    return beginGuarded(ctx, 0);
+}
 
 void uiLayerEnd(ID3D11DeviceContext* ctx) {
     if (!g_draw.active) return;
@@ -7816,6 +7935,11 @@ bool uiLayerNoteOther(ID3D11DeviceContext* ctx, uint32_t count, bool verdictForw
     }
     if (!kind) return false;
     const uint64_t vs = bindingShaderHash(BindSlot::Vs), ps = bindingShaderHash(BindSlot::Ps);
+    if (detail::g_uiFgDrawOutcomes && kind == 'W' && g_fgCameraWindow.active()) {
+        uint64_t sequence = 0; float jx = 0.f, jy = 0.f;
+        nativeTemporalDrawJitter(unsigned(takenEye), &sequence, &jx, &jy, nullptr, nullptr);
+        fgCameraProbeDraw(ctx, takenEye, UiLayerFamily::kAfterUi, sequence, jx, jy, 3, "observed-after-ui-writer-unclassified", g_tc.info.a, g_tc.info.b);
+    }
     // Exclusion 1 (today's behaviour, unchanged): a draw that READS the
     // target is never taken -- it only stops seeing the UI in what it reads.
     if (kind == 'R') {
@@ -8361,6 +8485,7 @@ void settleIssueFence(ID3D11DeviceContext* ctx) {
 }  // namespace
 
 void uiLayerFrameBoundary(ID3D11DeviceContext* ctx) {
+    fgCameraProbeTick();
     g_fgSceneSafety.finishDraw(false, false, false, true);
     // A run of map sprites never outlives a frame: its references are let go and the game's targets are on the context for everything the boundary and the next frame do.
     uiLayerMapRunEnd(ctx);
@@ -8578,6 +8703,7 @@ namespace {
 // -- released, and every creation attempt and format-support answer forgotten, so the next use builds them on the
 // device it is handed. uiLayerShutdown's, and uiLayerDeviceReset's (the flat profile's actual device change).
 void releaseDeviceObjects() {
+    g_fgCameraWrites.reset(); // resource identities expire; device reset cannot buy a new sample allowance
     g_fgSceneSafety.reset();
     for (auto& cache : g_fgCaptureCache) cache.resetOwned();
     if (g_draw.active) releaseSaved();

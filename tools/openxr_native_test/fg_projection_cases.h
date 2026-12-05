@@ -5,7 +5,7 @@ namespace edvr::openxr::test::fgprojection_fixture {
 using Microsoft::WRL::ComPtr;
 struct Chain {
   ComPtr<ID3D11Texture2D> images[2];
-  unsigned index=0,calls=0;
+  unsigned index=0,calls=0,releasedIndex=UINT32_MAX;
   bool acquired=false,waited=false;
 };
 struct Runtime {
@@ -57,6 +57,7 @@ inline XrResult XRAPI_PTR wait(XrSwapchain value,const XrSwapchainImageWaitInfo*
 }
 inline XrResult XRAPI_PTR release(XrSwapchain value,const XrSwapchainImageReleaseInfo*) {
   auto& item=chain(value);if(!item.acquired||!item.waited)return XR_ERROR_CALL_ORDER_INVALID;
+  item.releasedIndex=item.index;
   item.acquired=item.waited=false;return XR_SUCCESS;
 }
 inline XrResult XRAPI_PTR end(XrSession session,const XrFrameEndInfo* info) {
@@ -83,7 +84,10 @@ inline uint32_t texturePixel(ID3D11Texture2D* texture,unsigned x,unsigned y) {
   active->context->Unmap(read.Get(),0);return result;
 }
 inline uint32_t pixel(XrSwapchain value,unsigned x,unsigned y) {
-  auto& item=chain(value);return texturePixel(item.images[item.index].Get(),x,y);
+  // Composition uses the last successfully released image. A later acquire
+  // whose wait times out must not redirect a readback to that pending image.
+  auto& item=chain(value);
+  return item.releasedIndex<2?texturePixel(item.images[item.releasedIndex].Get(),x,y):UINT32_MAX;
 }
 }
 
