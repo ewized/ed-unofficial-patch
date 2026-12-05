@@ -1360,10 +1360,11 @@ bool             g_eyeTreatedTaken[kEyeRun] = {};
 bool             g_eyeRawWritten[kEyeRun] = {};
 // Preserve the original input numbers; 16/17 append ownership snapshots. Inputs 5 and 6 were the terrain
 // patch index and depth (retired 2026-10-01 with terrain motion): nothing stages them now, the numbers stay.
-constexpr int kEyeInputs=19;
+constexpr int kEyeFgPhysicalMotion=19,kEyeInputs=20;
 ID3D11Texture2D*  g_eyeInputs[kEyeInputs] = {};
 uint32_t         g_eyeInputsFrame=0,g_eyeInputsUiBound=0,g_eyeInputsUiFlags=0;
-const wchar_t* const kEyeInputNames[kEyeInputs]={L"MV",L"Z",L"UI",L"Bias",L"SceneZ",L"(retired 5)",L"(retired 6)",L"HoloCoverage",L"UiEdits",L"ScreenMotion",L"WeaponMotion",L"HoloContribution",L"PrevZ",L"DlssBeforeUi",L"UiPrevious",L"UiNext",L"EngineSlots",L"GameG6",L"SkinE"};
+const wchar_t* const kEyeInputNames[kEyeInputs]={L"MV",L"Z",L"UI",L"Bias",L"SceneZ",L"(retired 5)",L"(retired 6)",L"HoloCoverage",L"UiEdits",L"ScreenMotion",L"WeaponMotion",L"HoloContribution",L"PrevZ",L"DlssBeforeUi",L"UiPrevious",L"UiNext",L"EngineSlots",L"GameG6",L"SkinE",L"FGPhysicalMotion"};
+int g_eyeFgMotionAnatomicalEye=-1;
 edvr::eye_engine_capture::Result g_eyeEngineInputStatus[3] = {};   // EngineSlots, GameG6, SkinE (F2: target 7, the skinned characters' E in centimetres, valid in w; R16G16B16A16_FLOAT)
 ID3D11Buffer* g_eyeEngineBuffers[2]={};
 edvr::eye_engine_capture::Result g_eyeEngineBufferStatus[2]={};
@@ -1913,6 +1914,8 @@ void writeEyeInputs(ID3D11DeviceContext* ctx,const std::wstring& dir) {
     for(int k=0;k<3;++k)
         Log::get().note("eye capture: %ls input %ls availability: %s, scene frame %u; a written all-clear texture is available ownership data.",
             g_eyeRunStamp,kEyeInputNames[16+k],edvr::eye_engine_capture::name(g_eyeEngineInputStatus[k]),g_eyeInputsFrame);
+    Log::get().note("eye capture: %ls input FGPhysicalMotion availability: %s, scene frame %u, internal eye 0, anatomical eye %d (-1 = no matching fresh guide); snapshot before FG handoff, not backend acceptance.",
+        g_eyeRunStamp,g_eyeInputs[kEyeFgPhysicalMotion]?"captured":"unavailable",g_eyeInputsFrame,g_eyeFgMotionAnatomicalEye);
     for(int k=0;k<kEyeInputs;++k) {
         auto* texture=g_eyeInputs[k];if(!texture)continue;
         D3D11_TEXTURE2D_DESC d{};texture->GetDesc(&d);
@@ -5275,6 +5278,13 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
                             guide.rawProjection[0] = g_curProjection.legacyA; guide.rawProjection[1] = g_curProjection.legacyB;
                             // Both guides are copied immediately at this exact
                             // successful SR evaluation, before any eye reuses them.
+                            if(eye==0 && g_eyeRunLeft>0 && g_eyeRunTaken==0 && g_eyeInputCaptureAttempted &&
+                               g_eyeInputsFrame==guide.sceneFrame && g_eyeFgMotionAnatomicalEye<0) {
+                                g_eyeFgMotionAnatomicalEye=static_cast<int>(guide.eye);
+                                // Borrow the fresh guide only for this copy; the
+                                // existing input writer owns/releases its staging.
+                                if(guide.motion)stageEyeRun(ctx,guide.motion,g_eyeInputs,kEyeFgPhysicalMotion);
+                            }
                             edvr::nativeFgCaptureGuides(ctx, guide);
                             e.fgProjection[0] = projA; e.fgProjection[1] = projB;
                             e.fgProjectionKnown = guide.depthAvailable;
@@ -7173,6 +7183,7 @@ static bool beginEyeRun(bool companion,const edvr::NativeOnFootAirborneSnapshot*
     applyEngineMotionDiagnostics();   // the census runs for the run
     g_eyeMotionTraceCount = 0;
     g_eyeInputsFrame=0;
+    g_eyeFgMotionAnatomicalEye=-1;
     for(auto& status:g_eyeEngineInputStatus)status=edvr::eye_engine_capture::Result::NotReached;
     for(auto& status:g_eyeEngineBufferStatus)status=edvr::eye_engine_capture::Result::NotReached;
     memset(g_eyeEngineBufferMeta,0,sizeof(g_eyeEngineBufferMeta));
@@ -7321,6 +7332,7 @@ void temporalPassShutdown() {
     g_eyeRunReady = false;
     g_eyeMotionTraceCount = 0;
     g_eyeInputsFrame=0;
+    g_eyeFgMotionAnatomicalEye=-1;
     for(auto& status:g_eyeEngineInputStatus)status=edvr::eye_engine_capture::Result::NotReached;
     for(auto& status:g_eyeEngineBufferStatus)status=edvr::eye_engine_capture::Result::NotReached;
     memset(g_eyeEngineBufferMeta,0,sizeof(g_eyeEngineBufferMeta));

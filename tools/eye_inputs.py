@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""Read the exact first-frame DLSS inputs saved beside a paired eye run.
+"""Read the exact first-frame temporal inputs saved beside a paired eye run.
 
 EDVRTEX1: 8-byte magic, nine little-endian uint32 values (version, width,
 height, DXGI format, packed row bytes, scene frame, eye, UI-bound, UI-flags),
-then tightly packed rows. MV is RG16_FLOAT in input pixels; Z/SceneZ are
+then tightly packed rows. MV is SR's RG16_FLOAT motion in input pixels;
+optional FGPhysicalMotion is the separate raw signed RG16_FLOAT guide
+snapshotted immediately before the FG handoff on the same source scene frame.
+FG's unavailable-vector sentinel is (65504, 65504), distinct from SR's
+history-rejection sentinel (2 * width, 2 * height). Neither is normalized
+or substituted by this reader. The FG plane's header eye is internal eye 0;
+its availability log names the actual anatomical eye mapping, which need not
+be left. A captured guide does not establish backend acceptance. Z/SceneZ are
 reverse device depth. PrevZ is the previous input depth used by background
 history rejection (absent when no valid depth history exists). Its header
 names the current evaluation frame, not the older frame that supplied it.
@@ -166,6 +173,28 @@ def self_test():
             _, image = read(path)
             expected = np.array(struct.unpack('<16e', pixels), dtype='float32').reshape(2, 2, 4)
             np.testing.assert_array_equal(image, expected)
+        # FG and SR share RG16F storage, but invalid FG vectors must not be
+        # normalized, clamped or confused with SR's history rejection.
+        for name, values in (
+                ('FGPhysicalMotion', (-1.25, 2.5, 65504, 65504, 0, -.5)),
+                ('MV', (-1.25, 2.5, 6, 2, 0, -.5))):
+            motion = struct.pack('<6e', *values)
+            capture = b'EDVRTEX1' + struct.pack('<9I', 1, 3, 1, 34, 12, 23, 0, 0, 32) + motion
+            raw = Path(temp) / f'eye_test_{name}.bin'
+            raw.write_bytes(capture)
+            compressed = Path(temp) / f'eye_test_z_{name}.bin'
+            dump_io.write_z(compressed, capture)
+            for motion_path in (raw, compressed):
+                meta, data = _load(motion_path)
+                assert meta['format'] == 34 and meta['frame'] == 23 and meta['eye'] == 0
+                assert data[44:] == motion
+                try:
+                    import numpy as np
+                except ImportError:
+                    pass
+                else:
+                    _, image = read(motion_path)
+                    np.testing.assert_array_equal(image, np.array(values, dtype='float32').reshape(1, 3, 2))
         decisions = struct.pack('<8f', 3, 4, 12, 18, 0, 0, 0, 42)
         path.write_bytes(b'EDVRTEX1' + struct.pack('<9I', 1, 2, 1, 2, 32, 19, 0, 0, 0) + decisions)
         meta, data = _load(path)

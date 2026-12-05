@@ -35,16 +35,19 @@ not the advertisement. The sampled camera families consume b0 clip constants,
 while the diagnostic captured b1; no effective HUD-camera mismatch has been
 proved. The on-foot world-screen route is inactive in this flight.
 
-The next candidate stabilizes the measured compact readout layout and requests
-one existing eye-capture request per graphics device/runtime generation after
+The next candidate stabilizes the measured compact readout layout and makes one
+request for existing eye capture per graphics device/runtime generation after
 new generated delivery. This temporary instrument saves raw, model, pre-UI and
-final images plus the draw census to identify the advertisement's ownership. It
-changes no diagnostic key or menu setting. The advertisement is not fixed. Full
-Windows validation passes in 185.9 seconds, including 402 menu raster, 909 menu
-layout, 230 UI-world and 6,851 desktop OpenXR checks.
+final images plus the draw census to identify the advertisement's ownership.
+Optional input 19 adds the separate FG physical-motion guide at the same source
+frame's handoff; it does not prove backend acceptance. No diagnostic key or
+menu setting changes. The advertisement is not fixed. Full Windows validation
+including the FG motion capture passes in 178.8 seconds (402 menu raster, 909
+menu layout, 230 UI-world and 6,851 OpenXR checks). Headset evidence from this
+candidate is pending.
 
-NVIDIA UI Recomposition stays disabled, deferred by the user as a fallback if
-the next native-HUD test fails. It would interpolate HUD and world separately.
+NVIDIA UI Recomposition stays disabled. It would interpolate HUD and world
+separately; the current investigation retains the native HUD overlay.
 
 Earlier flights established the strict optical-center capture blocker on
 `d9bd140c2`, followed by worse world/HUD doubling on `6e214ff8c`. The
@@ -73,6 +76,14 @@ geometry check below.
 - Ruled out in source: feeding SR history-invalidated UI vectors directly to
   FG. `FGPhysicalMotion` is a separate plane written before SR's `hidden`
   history invalidation. This does not establish the actual advert's vectors.
+- Existing eye input `MV` saves SR vectors, not the separate FG plane. Optional
+  input 19, `FGPhysicalMotion`, now copies the fresh guide immediately before
+  FG handoff for internal eye 0 on that capture's source frame. The
+  availability log names its anatomical eye; absent data is explicit. Existing
+  indices stay unchanged. The reader preserves signed RG16F values and FG's
+  65504 sentinel, distinct from SR's history rejection. This records an offered
+  guide, not successful backend consumption or a diagnosis of the
+  advertisement.
 - Ruled out in the verified `8fae2a776` flight: the application changing the
   FPS quad's pose or reference space during the reported movement. All 5,593
   observed FPS submissions retain its pose and `VIEW` handle; 264 sampled quads
