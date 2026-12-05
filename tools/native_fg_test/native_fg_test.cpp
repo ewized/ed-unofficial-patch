@@ -16,8 +16,8 @@
 
 using namespace edvr::openxr;
 namespace {
-unsigned checks=0,failed=0;
-void check(bool value,const char* label){++checks;if(!value){++failed;std::printf("FAIL: %s\n",label);}}
+unsigned checks=0,failedChecks=0;
+void check(bool value,const char* label){++checks;if(!value){++failedChecks;std::printf("FAIL: %s\n",label);}}
 void automaticPolicy() {
   using namespace edvr::fg_auto;
   Policy policy;Sample s;s.valid=true;s.session=1;s.periodMs=1000./90;s.cpuMs=4;s.gpuMs=7;
@@ -149,30 +149,14 @@ void schedule() {
 }
 void projectionPolicy() {
   using namespace fgpresentation;
-  check(validUiFlags(0,false,false)&&validUiFlags(0,true,false),"native-only batches keep no auxiliary UI flags");
-  check(validUiFlags(EDVR_FG_UI_NATIVE_COVERAGE,false,true)&&validUiFlags(EDVR_FG_UI_NATIVE_COVERAGE,true,true),
-    "legacy native coverage remains a valid contract with either request version");
-  check(!validUiFlags(EDVR_FG_UI_NATIVE_PROJECTION,false,true)&&validUiFlags(EDVR_FG_UI_NATIVE_PROJECTION,true,true),
-    "independent UI requires the immutable negotiated request capability");
-  check(validUiFlags(EDVR_FG_UI_NATIVE_ALPHA_PROJECTION,true,true,true)&&
-    !validUiFlags(EDVR_FG_UI_NATIVE_ALPHA_PROJECTION,true,true)&&
-    !validUiFlags(EDVR_FG_UI_NATIVE_ALPHA_PROJECTION,false,true,true),
-    "HUD-only alpha projection requires request3 and independent layer ownership");
-  for(unsigned flags:{0u,1u,2u,3u,5u,6u,7u,UINT32_MAX})
-    check(!validUiFlags(flags,true,true,true),"request3 rejects legacy background-bearing or mixed HUD contracts");
-  check(validUiFlags(0,true,false,true)&&!validUiFlags(4,true,false,true),
-    "request3 native fallback contains the full image and no extra HUD plane");
-  for(unsigned flags:{1u,2u,3u,UINT32_MAX}) {
-    check(!validUiFlags(flags,true,false),"native-only outputs cannot advertise HUD planes");
-    if(flags>2)check(!validUiFlags(flags,true,true),"HUD contracts are alternatives, never mixed bits");
-  }
-  check(independentUiUsable(true,true,2,false)&&!independentUiUsable(false,true,3,false)&&
-    !independentUiUsable(true,false,3,false)&&!independentUiUsable(true,true,1,false)&&
-    !independentUiUsable(true,true,3,true),"independent HUD needs negotiation, renderer, two layers and no active plugins");
-  check(wholeNative(EDVR_FG_UI_NATIVE_PROJECTION,false,false)&&wholeNative(EDVR_FG_UI_NATIVE_PROJECTION,true,true)&&
-    !wholeNative(EDVR_FG_UI_NATIVE_PROJECTION,false,true),"initialization/plugin refusal and every fade select the complete native endpoint");
-  check(!fpsFits(1,false)&&fpsFits(2,false)&&!fpsFits(2,true)&&fpsFits(3,true),
-    "two-layer budgets reserve HUD ahead of optional FPS");
+  check(validUiFlags(0),"V4 complete native and NVIDIA-recomposed generated images need no auxiliary HUD flags");
+  for(unsigned flags:{EDVR_FG_UI_NATIVE_COVERAGE,EDVR_FG_UI_NATIVE_PROJECTION,EDVR_FG_UI_NATIVE_ALPHA_PROJECTION})
+    check(!validUiFlags(flags),"V4 single-projection presentation rejects every separate HUD contract");
+  for(unsigned flags:{3u,5u,6u,7u,8u,0x80000000u,UINT32_MAX})
+    check(!validUiFlags(flags),"mixed and unknown HUD flags cannot enter composed presentation");
+  check(!fpsFits(0)&&!fpsFits(1),"zero or one available layer cannot fit scene plus optional FPS");
+  check(fpsFits(2),"one composed projection leaves the second layer available for FPS");
+  check(fpsFits(3)&&fpsFits(16)&&fpsFits(UINT32_MAX),"larger layer budgets need no independent HUD reservation");
   for(unsigned multiplier=2;multiplier<=edvr::kNativeFgMaxMultiplier;++multiplier) {
     EdvrFgBatch b{};b.multiplier=multiplier;b.uiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
     for(unsigned eye=0;eye<2;++eye){b.previousViews[eye].position[0]=eye?.032f:-.032f;b.currentViews[eye].position[0]=b.previousViews[eye].position[0]+.025f;}
@@ -181,9 +165,15 @@ void projectionPolicy() {
         "negotiated original phase accepts bilateral25mm translation, including5x/6x and phase31");
       b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
       check(!fgschedule::coverageFits(b,phase,true),"legacy homography still refuses translated optical centers");
+      b.uiFlags=0;
+      check(fgschedule::coverageFits(b,phase),
+        "complete recomposed phase needs no second HUD pose or optical-center remapping through phase31");
       b.uiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
     }
     check(!fgschedule::coverageFits(b,multiplier,true),"independent layers do not admit an out-of-bounds phase");
+    b.uiFlags=0;
+    check(fgschedule::coverageFits(b,0)&&!fgschedule::coverageFits(b,multiplier),
+      "complete output keeps the native endpoint and rejects out-of-bounds generated phases");
   }
 }
 void credits() {
@@ -245,5 +235,5 @@ int main(int argc,char** argv) {
   edvr::openxr::fgtest::runFgHudSamplingCases(check);
   edvr::openxr::fgtest::runFgUiOverlayCases(check);
   edvr::fg_recomposition::test::activationCases(check);
-  std::printf("native_fg_test: %u checks, %u failures\n",checks,failed);return failed?1:0;
+  std::printf("native_fg_test: %u checks, %u failures\n",checks,failedChecks);return failedChecks?1:0;
 }

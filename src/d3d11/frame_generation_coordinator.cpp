@@ -430,7 +430,14 @@ bool currentPublication(const Coordinator& c, const Publication& publication) no
 }
 
 bool wantsQualification(const Coordinator& c, unsigned multiplier) noexcept {
-    return c.recomposeUi && multiplier == 2;
+    return c.recomposeUi && nativeFgVerifiedUiMultiplier(multiplier);
+}
+bool configuredRecomposition(const Coordinator& c,unsigned multiplier) noexcept {
+    // A value outside the offered menu range is an explicit configuration
+    // request. Preserve driver limits and GPU lifetime guards while allowing
+    // this request without the optional image-quality witness.
+    return c.recomposeUi && !automatic.load(std::memory_order_acquire) &&
+        nativeFgFixedMultiplier(multiplier) && !nativeFgVerifiedUiMultiplier(multiplier);
 }
 fg_recomposition::BackendKey qualificationKey(const Coordinator& c, const Producer& producer, unsigned multiplier) noexcept {
     return {c.generation, producer.config, producer.resourceEpoch, static_cast<uintptr_t>(producer.identity),
@@ -693,13 +700,13 @@ bool requiresNativeOutput(EvaluationRoute route,const FrameGenerationNgxTicket& 
 template<class Backend>
 FrameGenerationNgxTicket evaluateSource(Backend& backend,FrameGenerationNgxInput& input,
     const FrameGenerationOutputSource& source,const FrameGenerationOutputUi (&ui)[2],
-    bool haveHistory,EvaluationRoute& route,bool qualifiedTranslation = false) {
+    bool haveHistory,EvaluationRoute& route,bool recomposedTranslation = false) {
     if(!haveHistory||source.previous.sequence==source.current.sequence) {
         route=EvaluationRoute::Seed;
         for(auto& eye:input.eyes)eye.camera.reset=true;
     } else {
         route=EvaluationRoute::Interpolate;
-        const bool recompositionInputs = qualifiedTranslation && input.eyes[0].hudless && input.eyes[0].ui &&
+        const bool recompositionInputs = recomposedTranslation && input.eyes[0].hudless && input.eyes[0].ui &&
             input.eyes[1].hudless && input.eyes[1].ui;
         if (!source.independentUiProjection && !recompositionInputs && (!ui[0].empty || !ui[1].empty) &&
             !fg_coverage::anyFits(source.previous.views,source.current.views,source.multiplier)) {
@@ -829,7 +836,7 @@ void worker(Coordinator* c) noexcept {
                 init.guideWidth = configured->guideWidth; init.guideHeight = configured->guideHeight; init.multiplier = multiplier;
                 init.creationMode = FrameGenerationNgxCreationMode::OfficialFgHelper;
                 init.suppressionLayout = FrameGenerationNgxSuppressionLayout::SharedNativePair;
-                init.uiRecomposition = work.qualificationOnly;
+                init.uiRecomposition = work.qualificationOnly || configuredRecomposition(*c,multiplier);
                 init.featureDirectory = c->features.c_str(); init.dataDirectory = c->data.c_str();
                 bool initialized = false;
                 {
@@ -869,6 +876,8 @@ void worker(Coordinator* c) noexcept {
                     multiplier, init.width, init.height, init.guideWidth, init.guideHeight, unsigned(init.uiRecomposition),
                     double(work.cameras[0].mvecScale[0]), double(work.cameras[0].mvecScale[1]),
                     double(work.cameras[1].mvecScale[0]), double(work.cameras[1].mvecScale[1]));
+                if (configuredRecomposition(*c,multiplier))
+                    Log::get().note("native fg: explicit config multiplier=%u uses NVIDIA UI recomposition outside the verified menu range; phase quality unverified; driver limits and lifetime guards retained.",multiplier);
                 if (work.qualificationOnly) {
                     if (!work.input->cancel()) {discardBackend(work.producer->config, Interop);continue;}
                     if (!currentWork(*c, work)) {retireTrial(work, key, false);continue;}
@@ -877,9 +886,9 @@ void worker(Coordinator* c) noexcept {
                     if (!activationAttempt) {retireTrial(work, key, false);continue;}
                     qualificationProof = qualifyFrameGeneration(*ngx, init);
                     const auto status = ngx->status();
-                    Log::get().note("native fg: UI qualification producer=%llu verdict=%u reason=%u matched_midpoints=%u.",
+                    Log::get().note("native fg: UI qualification producer=%llu verdict=%u reason=%u matched_phase_sets=%u multiplier=%u.",
                         (unsigned long long)key.producer, unsigned(qualificationProof.verdict),
-                        unsigned(qualificationProof.reason), qualificationProof.passingMidpoints);
+                        unsigned(qualificationProof.reason), qualificationProof.passingPhaseSets,multiplier);
                     if (qualificationProof.verdict == FrameGenerationQualificationVerdict::Unsafe || status.quarantined ||
                         init.device->GetDeviceRemovedReason() != S_OK) {
                         quarantineBackend();
@@ -930,7 +939,8 @@ void worker(Coordinator* c) noexcept {
                     work.input->cancel(); continue;
                 }
             }
-            if (activation) {
+            const bool configuredUi=configuredRecomposition(*c,work.source.multiplier);
+            if (activation || configuredUi) {
                 prepared = output->prepareRecomposition(work.input, work.ui, work.source);
                 if (!prepared.accepted) {
                     work.input->cancel();
@@ -963,8 +973,8 @@ void worker(Coordinator* c) noexcept {
             const unsigned hudEyes = (work.ui[0].empty ? 0u : 1u) | (work.ui[1].empty ? 0u : 2u);
             const bool haveHistory = evaluatedHistory == input.historyGeneration;
             const auto priorHudEyes = haveHistory ? previousHudEyes : 0u;
-            const bool translated = activation && activation->canPublish(activationAttempt,key,input.historyGeneration) &&
-                hudEyes == qualificationProof.coveredEyes && priorHudEyes == hudEyes;
+            const bool translated = configuredUi || (activation && activation->canPublish(activationAttempt,key,input.historyGeneration) &&
+                hudEyes == qualificationProof.coveredEyes && priorHudEyes == hudEyes);
             auto ticket=evaluateSource(*ngx,input,work.source,work.ui,haveHistory,evaluation,translated);
             input.inputLease.reset();
             prepared.lease.reset();
@@ -1013,7 +1023,7 @@ void worker(Coordinator* c) noexcept {
                 }
                 retireBackendOnly(work, ticket, prepared); refuse(*c, Ngx); continue;
             }
-            if (activation && completion == FrameGenerationNgxCompletion::Ready && !ticket.uiRecomposed) {
+            if ((activation || configuredUi) && completion == FrameGenerationNgxCompletion::Ready && !ticket.uiRecomposed) {
                 retireBackendOnly(work, ticket, prepared);
                 discardBackend(work.producer->config, Ngx);
                 continue;
@@ -1344,7 +1354,8 @@ HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexce
     if (!request || !table || request->size != sizeof(*request) ||
         (request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_1 &&
          request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_2 &&
-         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_3) || !request->gameDevice ||
+         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_3 &&
+         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_4) || !request->gameDevice ||
         !request->generation || table->size != sizeof(*table) || table->version != 1) return E_INVALIDARG;
     try {
         std::lock_guard<std::mutex> lock(acquireMutex);
@@ -1353,11 +1364,12 @@ HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexce
             if (old->quarantined) return E_NOINTERFACE;
         }
         if (contextCount == contexts.size()) return E_OUTOFMEMORY;
-        // Generate only the captured world. Native HUD pixels remain outside
-        // NGX and are composed afterward, including at 2x. The retired process
-        // override cannot select a different composition path.
-        auto* c = new Coordinator(request->gameDevice, request->generation, false,
-            request->version >= EDVR_NATIVE_FRAME_GENERATION_VERSION_2,
+        // The single-projection client uses qualified NVIDIA UI Recomposition.
+        // Older experimental projection contracts keep their negotiated mode.
+        // A retired process override cannot change this selection.
+        auto* c = new Coordinator(request->gameDevice, request->generation,
+            request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_4,
+            request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_2 || request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_3,
             request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_3);
         contexts[contextCount++].store(c, std::memory_order_release); current.store(c, std::memory_order_release);
         *table = {}; table->size = sizeof(*table); table->version = 1; table->context = c;
@@ -1411,7 +1423,7 @@ bool captureMayInterpolate(Coordinator& c, const EdvrFgSource& previous, const E
     // Only a consumer that negotiated a separate HUD projection can retain
     // the HUD's original endpoint pose while the world uses its phase pose.
     // Single-projection consumers still require the exact mapping below.
-    if (c.independentUiProjection) return true;
+    if (c.independentUiProjection || configuredRecomposition(c,multiplier)) return true;
     if (wantsQualification(c, multiplier)) {
         std::lock_guard<std::mutex> lock(c.queueMutex);
         const auto& state = c.qualification;
@@ -1426,6 +1438,9 @@ bool captureMayInterpolate(Coordinator& c, const EdvrFgSource& previous, const E
             return !(previousHudEyes | currentHudEyes) ||
                 (previousHudEyes == state.provenHudEyes && currentHudEyes == state.provenHudEyes);
         if (state.mode == fg_recomposition::Mode::Unsafe) return false;
+        // A failed UIR qualification must keep the complete native UI. Do
+        // not silently resume the discarded HUD coverage approach.
+        if (state.mode == fg_recomposition::Mode::Legacy) return false;
     }
     return !currentHudEyes || fg_coverage::anyFits(previous.views, currentSource.views, multiplier);
 }
@@ -1993,6 +2008,7 @@ void testFencedBootstrap(Coordinator& c, const EdvrFgTable& table, Check check) 
 // the GPU worker. Restore the rig's original environment before returning.
 template<class Check>
 void testUiRecompositionSelection(EdvrFgRequest request, Check check) {
+    request.version=EDVR_NATIVE_FRAME_GENERATION_VERSION_4;
     wchar_t previous[32768]{};
     SetLastError(ERROR_SUCCESS);
     const DWORD length = GetEnvironmentVariableW(kUiRecompositionOverride, previous, _countof(previous));
@@ -2007,8 +2023,8 @@ void testUiRecompositionSelection(EdvrFgRequest request, Check check) {
             (!value && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
     };
     struct Selection { const wchar_t* value; bool allow; };
-    for (const auto& selection : {Selection{nullptr, false}, Selection{L"1", false}, Selection{L"0", false},
-        Selection{L"", false}, Selection{L"x", false}, Selection{L"10", false}}) {
+    for (const auto& selection : {Selection{nullptr, true}, Selection{L"1", true}, Selection{L"0", true},
+        Selection{L"", true}, Selection{L"x", true}, Selection{L"10", true}}) {
         const bool set = setOverride(selection.value);
         check(set);
         if (!set) continue;
@@ -2018,9 +2034,21 @@ void testUiRecompositionSelection(EdvrFgRequest request, Check check) {
         check(acquired);
         if (!acquired) continue;
         const auto* coordinator = identify(table.context);
+        check(coordinator && coordinator->recomposeUi && !coordinator->independentUiProjection &&
+            !coordinator->transparentUiProjection);
         check(coordinator && wantsQualification(*coordinator, 2) == selection.allow);
-        check(coordinator && !wantsQualification(*coordinator, 0) &&
-            !wantsQualification(*coordinator, 3) && !wantsQualification(*coordinator, 4));
+        check(coordinator && !wantsQualification(*coordinator, 0) && !wantsQualification(*coordinator, 1) &&
+            !wantsQualification(*coordinator, kNativeFgMaxMultiplier + 1));
+        for(unsigned multiplier=2;multiplier<=kNativeFgMaxMultiplier;++multiplier) {
+            check(coordinator && wantsQualification(*coordinator,multiplier)==
+                (selection.allow && nativeFgVerifiedUiMultiplier(multiplier)));
+            check(coordinator && configuredRecomposition(*coordinator,multiplier)==
+                !nativeFgVerifiedUiMultiplier(multiplier));
+        }
+        const bool previousAuto=automatic.exchange(true);
+        for(unsigned multiplier=2;multiplier<=kNativeFgMaxMultiplier;++multiplier)
+            check(coordinator && !configuredRecomposition(*coordinator,multiplier));
+        automatic.store(previousAuto);
         check(table.close(table.context) == S_OK);
     }
     check(setOverride(absent ? nullptr : previous));
@@ -2077,7 +2105,7 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         check(route==EvaluationRoute::Interpolate&&recorder.count==5);
         Coordinator legacyCapture(nullptr, 1), recomposedCapture(nullptr, 1, true);
         check(!captureMayInterpolate(legacyCapture,pair.previous,pair.current,pair.multiplier,3,3));
-        check(!captureMayInterpolate(recomposedCapture,pair.previous,pair.current,pair.multiplier,3,3));
+        check(captureMayInterpolate(recomposedCapture,pair.previous,pair.current,pair.multiplier,3,3));
         check(captureMayInterpolate(recomposedCapture,pair.previous,pair.current,2,3,3));
         Coordinator layeredCapture(nullptr, 1, false, true);
         input={};
@@ -2510,7 +2538,7 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         check(negotiated&&negotiated->independentUiProjection&&negotiated->transparentUiProjection&&!negotiated->recomposeUi);
         check(independent.close(independent.context)==S_OK);
     }
-    request.version=4;
+    request.version=EDVR_NATIVE_FRAME_GENERATION_VERSION_4+1;
     independent={sizeof(independent),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
     check(nativeFgAcquire(&request,&independent)==E_INVALIDARG && !independent.context);
     if (checksOut) *checksOut = checks;

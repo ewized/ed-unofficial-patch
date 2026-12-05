@@ -511,7 +511,7 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
                 data.fail(FrameGenerationOutputFailure::UnsafeBackend);
                 ticket.accepted = ticket.unsafe = true; ticket.lease = std::move(retained); return ticket;
             }
-            if (backend.uiRecomposed) {
+            if (backend.uiRecomposed && (source.independentUiProjection || source.transparentUiProjection)) {
                 data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
             }
             if (!belongs(data.device.Get(), backend.completionFence) || backend.sequence != source.current.sequence) {
@@ -549,9 +549,9 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         if (!*selected) *selected = std::make_shared<FrameGenerationOutputLease>();
         auto& slot = **selected;
         const unsigned phases = generated ? source.multiplier : 1;
-        // Every generated batch carries the real native HUD separately. Even
-        // an empty HUD exports transparent coverage, keeping one topology.
-        const bool separateUi = generated;
+        // NVIDIA UIR already contains the HUD at each generated phase. Never
+        // export another HUD plane that the runtime could compose a second time.
+        const bool separateUi = generated && !backend.uiRecomposed;
         const uint64_t images = uint64_t(edvrFgFullPhaseMask(phases)) |
             (separateUi ? imageBit(kUiImage) | imageBit(kNativeWorldImage) : 0u);
         if (!data.prepare(slot, images, true) || !data.bindInputs(slot, *input, ui)) return ticket;
@@ -629,7 +629,8 @@ FrameGenerationRecompositionTicket FrameGenerationOutput::prepareRecomposition(
     try {
         if (!data.owning() || !data.status.initialized || !data.collect()) return ticket;
         if (!input || input->sequence() != source.current.sequence || input->historyGeneration() != source.historyGeneration ||
-            !pairValid(source, data.width, data.height, false) || !uiValid(ui[0]) || !uiValid(ui[1])) {
+            !pairValid(source, data.width, data.height, false) || !uiValid(ui[0]) || !uiValid(ui[1]) ||
+            ui[0].useMult || ui[1].useMult) {
             data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
         }
         auto* producer = input->producerFence();
@@ -661,8 +662,11 @@ FrameGenerationRecompositionTicket FrameGenerationOutput::prepareRecomposition(
             auto* world = slot.inputs[e][0].Get();
             data.composite(slot, world, 0, e, ui[e], D3D12_RESOURCE_STATE_COMMON);
             auto coverage = ui[e];
-            coverage.empty = false; // The validated neutral input still renders transparent RGBA in mode 2.
-            data.composite(slot, world, kUiImage, e, coverage, D3D12_RESOURCE_STATE_COMMON, 2);
+            coverage.empty = false; // Neutral input becomes transparent RGBA.
+            // NVIDIA's UI contract: full = UI.rgb + (1-UI.a) * HUDless.
+            // Preserve the layer RGB and convert transmittance to opacity;
+            // colored multiply is refused before recording any GPU work.
+            data.composite(slot, world, kUiImage, e, coverage, D3D12_RESOURCE_STATE_COMMON, 3);
             for (unsigned i = 1; i < 3; ++i)
                 transition(list, slot.inputs[e][i].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }

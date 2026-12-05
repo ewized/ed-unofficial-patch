@@ -1,5 +1,6 @@
 #pragma once
 #include "frame_generation_ngx_policy.h"
+#include "../common/native_frame_generation.h"
 
 namespace edvr::fg_recomposition {
 enum class Mode { Legacy, Pending, Verified, Unsafe };
@@ -11,10 +12,8 @@ struct BackendKey {
     unsigned colorFormat = 0, multiplier = 0;
 
     bool valid() const noexcept {
-        // This witness covers one intermediate phase. A multi-phase route
-        // needs evidence for every phase, including the additional indices.
         return sessionGeneration && configGeneration && producer && device &&
-            width && height && guideWidth && guideHeight && colorFormat && multiplier == 2;
+            width && height && guideWidth && guideHeight && colorFormat && nativeFgFixedMultiplier(multiplier);
     }
     bool operator==(const BackendKey& other) const noexcept {
         return sessionGeneration == other.sessionGeneration && configGeneration == other.configGeneration &&
@@ -31,11 +30,43 @@ struct FencePoint {
     uint64_t value = 0;
 };
 
-// Independent pixel-oracle observations from the fenced phase. Bits 0 and 1
-// identify the left and right eye. An absent or suppressed phase has no bits.
+// Independent pixel-oracle observations from fenced generated phases. Eye
+// bits 0 and 1 identify left and right; phase bit i identifies index i/M.
+// A complete witness intersects eye evidence across every generated phase.
 struct StereoReadback {
     unsigned eligibleEyes = 0, translatedEyes = 0, worldEyes = 0;
     unsigned hudEyes = 0, throughHudEyes = 0, neutralEyes = 0;
+    unsigned multiplier = 0;
+    uint32_t phaseMask = 0;
+
+    // Append exactly the next phase of this native pair. A repeated phase or
+    // a witness for another multiplier cannot fill a missing index.
+    bool appendPhase(const StereoReadback& phase) noexcept {
+        if (!nativeFgFixedMultiplier(phase.multiplier) ||
+            (phaseMask && multiplier != phase.multiplier) ||
+            uint64_t(phase.phaseMask) != uint64_t(phaseMask) + 2 ||
+            (phase.phaseMask & edvrFgFullPhaseMask(phase.multiplier)) != phase.phaseMask) return false;
+        if (!phaseMask) *this = phase;
+        else {
+            eligibleEyes &= phase.eligibleEyes;
+            translatedEyes &= phase.translatedEyes;
+            worldEyes &= phase.worldEyes;
+            hudEyes &= phase.hudEyes;
+            throughHudEyes &= phase.throughHudEyes;
+            neutralEyes &= phase.neutralEyes;
+            phaseMask |= phase.phaseMask;
+        }
+        return true;
+    }
+    bool complete(unsigned requestedMultiplier) const noexcept {
+        return nativeFgFixedMultiplier(requestedMultiplier) && multiplier == requestedMultiplier &&
+            phaseMask == (edvrFgFullPhaseMask(requestedMultiplier) & ~uint32_t(1));
+    }
+    bool passes(unsigned requestedMultiplier, unsigned coveredEyes) const noexcept {
+        return complete(requestedMultiplier) && coveredEyes && coveredEyes <= 3 &&
+            eligibleEyes == 3 && translatedEyes == 3 && worldEyes == 3 &&
+            hudEyes == coveredEyes && throughHudEyes == coveredEyes && neutralEyes == (3u ^ coveredEyes);
+    }
 };
 
 // The coordinator serializes this policy with queue publication. The worker
@@ -85,9 +116,7 @@ public:
         if (!current(attempt, liveBackend) || mode_ != Mode::Pending || !proofComplete(completed) ||
             !nativeHistory || nativeHistory == UINT64_MAX) return false;
         qualificationHistory_ = nativeHistory;
-        const bool passed = pixels.eligibleEyes == allEyes_ && pixels.translatedEyes == allEyes_ &&
-            pixels.worldEyes == allEyes_ && pixels.hudEyes == coveredEyes_ &&
-            pixels.throughHudEyes == coveredEyes_ && pixels.neutralEyes == (allEyes_ ^ coveredEyes_);
+        const bool passed = pixels.passes(backend_.multiplier, coveredEyes_);
         mode_ = passed ? Mode::Verified : Mode::Legacy;
         return true;
     }

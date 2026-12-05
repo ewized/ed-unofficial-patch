@@ -46,8 +46,8 @@ struct FrameGenerationNgxInit {
     // may return the adapter's existing device). Borrowed requires the known
     // owner's successful D3D12 Init. Neither mode permits global NGX Shutdown.
     bool privateNgxDevice=false,ngxAlreadyInitialized=false;
-    // Reserved compatibility field. UI recomposition requests are rejected;
-    // frame generation accepts only the HUD-free world.
+    // Create-time NGX mode. Recomposition requires full-color, HUDless and
+    // premultiplied RGBA UI inputs for each eye on every submitted source.
     bool uiRecomposition=false;
     uint32_t timeoutMs=2000;
 };
@@ -62,7 +62,8 @@ struct FrameGenerationNgxCapability {
 // the device. The caller supplies the same exclusive context mode as initialize.
 FrameGenerationNgxCapability frameGenerationNgxQueryCapability(const FrameGenerationNgxInit&);
 struct FrameGenerationNgxEye {
-    // HUD-free world only. Native HUD pixels are retained by the compositor.
+    // Full scene with UI when recomposition is enabled; otherwise the caller's
+    // complete color input, with no auxiliary HUDless/UI resources.
     ID3D12Resource* color=nullptr;
     ID3D12Resource* depth=nullptr;
     ID3D12Resource* motion=nullptr;
@@ -73,8 +74,8 @@ struct FrameGenerationNgxEye {
     // Matrices exclude TAA jitter; jitterOffset is clip-space, mvecScale
     // normalizes the supplied motion encoding. No inferred camera defaults.
     FrameGenerationCamera camera{};
-    // Reserved compatibility inputs. Both must be null: real UI is composed
-    // after generation, never passed into NGX.
+    // Required together only in recomposition mode, at full color resolution
+    // and format. UI is premultiplied: color = ui + (1-ui.a)*hudless.
     ID3D12Resource* hudless=nullptr;
     ID3D12Resource* ui=nullptr;
     D3D12_RESOURCE_STATES hudlessState=D3D12_RESOURCE_STATE_COMMON;
@@ -106,7 +107,7 @@ struct FrameGenerationNgxTicket {
     uint64_t sequence=0,completionValue=0;
     unsigned generatedCount=0;
     bool evaluationSucceeded=false;
-    bool uiRecomposed=false; // Must stay false; the publisher rejects HUD-bearing outputs.
+    bool uiRecomposed=false; // Successful evaluation with the create-time UIR contract.
     uint32_t historyResetReasons=0;
     ID3D12Fence* completionFence=nullptr;
     ID3D12Resource* generated[2][kNativeFgMaxMultiplier-1]{};
@@ -141,8 +142,10 @@ struct FrameGenerationNgxQualification;
 #if defined(EDVR_FRAME_GENERATION_NGX_TEST) && defined(EDVR_HAVE_NGX)
 struct FrameGenerationNgxQualificationFixture {
     enum class Fault { None, WrongOwner, WrongEvaluation, WrongSequence, WrongGeneration,
-        ReusedSlot, Expired, PinnedLatest, PinnedEarlier, Unsafe, MissingReadback };
+        ReusedSlot, Expired, PinnedLatest, PinnedEarlier, Unsafe, MissingReadback,
+        WrongCount, MissingLeftPhase, MissingRightPhase, ExtraPhase, DisabledRecomposition };
     Fault fault = Fault::None;
+    unsigned multiplier = 2;
 };
 struct FrameGenerationNgxQualificationObservation {
     bool reset = false, repeatRefused = false, preservedSlots = false, retiredInputs = false;
@@ -166,10 +169,13 @@ class FrameGenerationNgx {
     // when the bounded producer ring cannot supply another submit.
     bool collect()noexcept;
     // Generation owner only. The readback queue must wait on the selected
-    // ticket and signal after copying both generated images. Registration
-    // binds those fences without keeping the ticket's output slots alive.
+    // ticket and signal after copying both eyes of every generated phase.
+    // copiedPhaseMasks[eye] uses bit i for SDK phase i (1..multiplier-1).
+    // Registration requires complete masks and exact ticket output identities;
+    // it binds those fences without keeping the output slots alive.
     std::shared_ptr<const FrameGenerationNgxQualification> recordQualificationReadback(
-        const FrameGenerationNgxTicket&, ID3D12Fence* readback, uint64_t readbackValue) noexcept;
+        const FrameGenerationNgxTicket&, ID3D12Fence* readback, uint64_t readbackValue,
+        const uint32_t (&copiedPhaseMasks)[2]) noexcept;
     // The caller must first verify the pixels from this exact readback with
     // its live qualification guard and give up all external synthetic tickets.
     // Refuses stale ownership or unsafe work. Keeps queues, fences and slots.
@@ -187,6 +193,8 @@ class FrameGenerationNgx {
     static FrameGenerationNgxStatus testFeaturePreparation(unsigned eye=0,
         FrameGenerationNgxCreationMode creationMode=FrameGenerationNgxCreationMode::GenericScratchQuery,
         bool uiRecomposition=false);
+    // Actual input validator with CPU COM substitutes, without submission.
+    static bool testGuides(const FrameGenerationNgxInit&, const FrameGenerationNgxInput&);
     // Actual slot collector with CPU fence values; no device or NGX calls.
     static bool testCollectInputs(uint64_t completed,const uint64_t (&values)[3],
         unsigned expiredMask,std::shared_ptr<void> (&inputs)[3]);
@@ -211,6 +219,7 @@ unsigned frameGenerationNgxTestContextPaths(const FrameGenerationNgxInit&,NVSDK_
 FrameGenerationNgxTicket frameGenerationNgxTestTimedTicket(ID3D12Fence*);
 bool frameGenerationNgxTestEvaluation(unsigned multiplier,unsigned index,
     NVSDK_NGX_Parameter*,NVSDK_NGX_DLSSG_Opt_Eval_Params* persistent,ID3D12Resource* disableOverride=nullptr,
-    const FrameGenerationCamera* camera=nullptr,const FrameGenerationNgxEye* source=nullptr);
+    const FrameGenerationCamera* camera=nullptr,const FrameGenerationNgxEye* source=nullptr,
+    bool uiRecomposition=false);
 #endif
 } // namespace edvr

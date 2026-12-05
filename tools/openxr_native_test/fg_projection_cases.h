@@ -92,10 +92,10 @@ inline uint32_t pixel(XrSwapchain value,unsigned x,unsigned y) {
 }
 
 namespace edvr::openxr::test {
-template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Device* device,ID3D11DeviceContext* context) {
+template<class Check> void runFgComposedProjectionCases(Check check,ID3D11Device* device,ID3D11DeviceContext* context) {
   using Microsoft::WRL::ComPtr;
   using namespace fgbootstrap_fixture;
-  constexpr unsigned maxPhases=6,uiRole=2*maxPhases,worldRole=uiRole+2,alphaUiRole=worldRole+2,resourceCount=alphaUiRole+2;
+  constexpr unsigned maxPhases=6,uiRole=2*maxPhases,worldRole=uiRole+2,resourceCount=worldRole+2;
   // Match the publisher's D3D12 shared-resource/fence contract. Keyed D3D11
   // resources have a different ownership protocol and cannot stand in for it.
   struct Module {HMODULE value;~Module(){if(value)FreeLibrary(value);}} module{
@@ -132,18 +132,17 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
   void* mapped=nullptr;const D3D12_RANGE noRead{0,0};
   if(shared)shared=SUCCEEDED(upload->Map(0,&noRead,&mapped))&&mapped;
   constexpr uint32_t hudColors[2]={0xff0080ff,0xff00ff00};
-  constexpr uint32_t alphaHudColors[2]={0x800080ff,0x4000ff00};
-  constexpr uint32_t stereoHudColors[2]={0x80404080,0x80804040};
+  constexpr uint32_t stereoHudColors[2]={0xff404080,0xff804040};
   const auto worldColor=[](unsigned phase,unsigned eye){return 0xff302010u+phase*0x00040302u+eye*0x000a0503u;};
   for(unsigned role=0;role<resourceCount&&shared;++role) {
     const unsigned eye=role%2,phase=role/2;uint32_t pixels[16]{};
-    if(role<uiRole)for(auto& value:pixels)value=worldColor(phase,eye);
-    if(role>=worldRole&&role<alphaUiRole)for(auto& value:pixels)value=worldColor(0,eye);
-    if(role==eye||role==uiRole+eye)pixels[5]=hudColors[eye];
-    if(role==alphaUiRole+eye)pixels[5]=alphaHudColors[eye];
-    // A second translucent marker has crossed stereo disparity. Its position
-    // must survive every native/generated transition, with no peer-eye copy.
-    if(role==alphaUiRole+eye)pixels[8+2-eye]=stereoHudColors[eye];
+    if(role<uiRole) {
+      for(auto& value:pixels)value=worldColor(phase,eye);
+      // The provider has already recomposed these markers into every phase.
+      // Distinct stereo positions expose any second HUD blend or peer copy.
+      pixels[5]=hudColors[eye];pixels[8+2-eye]=stereoHudColors[eye];
+    } else if(role<worldRole)for(auto& value:pixels)value=0xff00ffffu;
+    else for(auto& value:pixels)value=worldColor(0,eye);
     for(unsigned row=0;row<4;++row)std::memcpy(static_cast<char*>(mapped)+role*1024+row*256,pixels+row*4,16);
     D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=desc.Height=4;
@@ -164,7 +163,7 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
     }
   }
   if(mapped)upload->Unmap(0,nullptr);
-  check(shared,"FG projection: shared world-only phases and native RGBA coverage");if(!shared)return;
+  check(shared,"FG projection: shared complete phases and distinct poisoned legacy planes");if(!shared)return;
   const bool closed=SUCCEEDED(commands->Close());
   if(closed){ID3D12CommandList* lists[]={commands.Get()};queue->ExecuteCommandLists(1,lists);}
   const bool signalled=closed&&SUCCEEDED(queue->Signal(producerFence.Get(),1));
@@ -175,200 +174,174 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
   for(unsigned role=0;role<resourceCount&&shared;++role)
     shared=SUCCEEDED(device5->OpenSharedResource1(handles[role],IID_PPV_ARGS(&sources[role])));
   check(shared,"FG projection: immutable D3D12 producer images open on the XR D3D11 device");if(!shared)return;
+  {
+    launch_fixture::Fixture fixture;auto& h=fixture.host;
+    provider={};provider.allowed=true;
+    const bool acquired=h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK&&
+      h.frameGeneration.initializeConsumer(device,context)==S_OK;
+    check(acquired&&provider.requestVersion==EDVR_NATIVE_FRAME_GENERATION_VERSION_4,
+      "FG composed contract: runtime explicitly requests the V4 NVIDIA UIR composed-output contract");
+    if(acquired) {
+      DXGI_ADAPTER_DESC adapterDesc{};producerAdapter->GetDesc(&adapterDesc);
+      for(unsigned flags:{EDVR_FG_UI_NATIVE_COVERAGE,EDVR_FG_UI_NATIVE_PROJECTION,EDVR_FG_UI_NATIVE_ALPHA_PROJECTION}) {
+        auto& b=provider.batch;b={sizeof(EdvrFgBatch),EDVR_FG_BATCH_VERSION_5};b.token=&provider;b.allocationId=701;
+        b.generation=h.runtimeGeneration;b.referenceGeneration=h.poses.read().originGeneration;
+        b.configGeneration=7;b.historyGeneration=3;b.previousSequence=70;b.currentSequence=71;
+        b.currentPoseDisplayTime=1000000000;b.previousPoseDisplayTime=b.currentPoseDisplayTime-20;
+        b.multiplier=2;b.generatedCount=1;b.phaseMask=3;b.width=b.height=4;
+        b.format=DXGI_FORMAT_R8G8B8A8_UNORM;b.readyFence=readyHandle;b.readyValue=1;b.uiFlags=flags;
+        b.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;b.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
+        for(unsigned eye=0;eye<2;++eye) {
+          auto& a=b.previousViews[eye];auto& z=b.currentViews[eye];a.orientation[3]=z.orientation[3]=1;
+          a.fov[0]=z.fov[0]=a.fov[3]=z.fov[3]=-.7f;a.fov[1]=z.fov[1]=a.fov[2]=z.fov[2]=.7f;
+          for(unsigned phase=0;phase<2;++phase)b.textures[phase][eye]=handles[2*phase+eye];
+          b.uiTextures[eye]=handles[uiRole+eye];b.nativeWorldTextures[eye]=handles[worldRole+eye];
+        }
+        provider.taken=false;std::optional<EdvrFgBatch> behind;
+        const auto result=h.frameGeneration.poll(b.generation,b.referenceGeneration,b.configGeneration,2,4,4,
+          b.currentPoseDisplayTime+30,b.historyGeneration,70,behind);
+        check(result==E_INVALIDARG&&!h.frameGeneration.images().ready&&!behind,
+          "FG composed contract: separate legacy or independent HUD planes are rejected before presentation");
+        h.frameGeneration.images().ready=false;
+        const auto until=GetTickCount64()+2000;
+        while(h.frameGeneration.collectImportPins()==S_FALSE&&GetTickCount64()<until)Sleep(1);
+      }
+    }
+    check(h.frameGeneration.close(2000)==S_OK,"FG composed contract: importer drains and closes after rejection");
+    provider={};
+  }
   for(bool unorm:{false,true}) {
     fgprojection_fixture::Runtime runtime;runtime.device=device;runtime.context=context;runtime.unorm=unorm;
     fgprojection_fixture::active=&runtime;
-    check(fgprojection_fixture::texturePixel(sources[2].Get(),1,1)==worldColor(1,0)&&
-      fgprojection_fixture::texturePixel(sources[uiRole].Get(),1,1)==hudColors[0],
-      "FG projection: immutable provider pixels are initialized before import or rendering");
-    for(bool transparent:{false,true}) {
-      const Dispatch frameApi{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
-        launch_fixture::wait,launch_fixture::beginFrame,fgprojection_fixture::end};
-      launch_fixture::Fixture fixture(false,&frameApi);auto& h=fixture.host;
-      provider={};provider.allowed=true;provider.rejectRequest2=!transparent;provider.rejectRequest3=transparent;
-      const unsigned requestVersion=transparent?3u:2u;
-      check(h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true,transparent)==E_NOINTERFACE&&
-        provider.requestVersion==requestVersion&&!h.frameGeneration.acquired(),"FG projection: rejected request2/3 never silently acquires an older HUD contract");
-      provider.rejectRequest2=provider.rejectRequest3=false;
-      const bool acquired=h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true,transparent)==S_OK;
-      check(acquired&&provider.requestVersion==requestVersion&&h.frameGeneration.independentUiProjection()&&
-        h.frameGeneration.transparentUiProjection()==transparent,"FG projection: request2/3 negotiates immutable HUD semantics while table/status/source stay version1");
-      if(!acquired)continue;
-      fixture.fake.shouldRender=true;
-      check(fixture.initialized,"FG projection: real boundary dispatch");
-      for(auto& view:h.sizes){view={XR_TYPE_VIEW_CONFIGURATION_VIEW};view.recommendedImageRectWidth=view.recommendedImageRectHeight=4;
-        view.maxImageRectWidth=view.maxImageRectHeight=4;view.maxSwapchainSampleCount=1;}
-      const auto api=fgprojection_fixture::dispatch();h.fpsLayerCount=2;h.fgUiProjectionAttempted=true;
-      const auto initialCreates=runtime.creates;
-      const bool initialized=h.stereo.initialize(api,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
-        h.fgUiStereo.initialize(api,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
-        h.frameGeneration.initializeConsumer(device,context)==S_OK;
-      h.fgUiProjectionReady=initialized;
-      check(initialized&&runtime.creates==initialCreates+4,"FG projection: independent renderer owns exactly two additional reusable swapchains");
-      if(!initialized){h.frameGeneration.close(2000);continue;}
-      ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC adapterDesc{};
-      check(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))&&SUCCEEDED(dxgi->GetAdapter(&adapter))&&
-        SUCCEEDED(adapter->GetDesc(&adapterDesc)),"FG projection: source adapter identity");
-      const fgbootstrap::Epoch epoch{h.runtimeGeneration,7,h.poses.read().originGeneration,3};
-      h.fgConfig=7;h.fgHistory=3;
-      auto& storage=h.frameGeneration.images();
-      const auto retire=[&] {
-        check(h.stereo.drain()==XR_SUCCESS&&h.fgUiStereo.drain()==XR_SUCCESS,"FG projection: both read owners drain");
-        storage.ready=false;const auto until=GetTickCount64()+2000;HRESULT done;
-        while((done=h.frameGeneration.collectImportPins())==S_FALSE&&GetTickCount64()<until)Sleep(1);
-        check(done==S_OK,"FG projection: import retirement follows every copied phase and HUD plane");
-      };
-      for(unsigned multiplier:{2u,5u,6u}) {
-        auto& b=provider.batch;b={sizeof(EdvrFgBatch),EDVR_FG_BATCH_VERSION_5};b.token=&provider;b.allocationId=700;
-        b.generation=epoch.generation;b.referenceGeneration=epoch.reference;b.configGeneration=epoch.config;b.historyGeneration=epoch.history;
-        b.previousSequence=70;b.currentSequence=71;b.currentPoseDisplayTime=1000000000;b.previousPoseDisplayTime=b.currentPoseDisplayTime-10*multiplier;
-        b.multiplier=multiplier;b.generatedCount=multiplier-1;b.phaseMask=edvrFgFullPhaseMask(multiplier);
-        b.width=b.height=4;b.format=DXGI_FORMAT_R8G8B8A8_UNORM;b.readyFence=readyHandle;b.readyValue=1;
-        b.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;b.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
-        b.uiFlags=transparent?EDVR_FG_UI_NATIVE_ALPHA_PROJECTION:EDVR_FG_UI_NATIVE_PROJECTION;
-        for(unsigned eye=0;eye<2;++eye) {
-          auto& a=b.previousViews[eye];auto& z=b.currentViews[eye];a.orientation[3]=z.orientation[3]=1;
-          a.position[0]=eye?.032f:-.032f;z.position[0]=a.position[0]+.025f;
-          a.fov[0]=z.fov[0]=-.7f;a.fov[1]=z.fov[1]=.8f;a.fov[2]=z.fov[2]=.6f;a.fov[3]=z.fov[3]=-.65f;
-          for(unsigned phase=0;phase<multiplier;++phase)b.textures[phase][eye]=handles[2*phase+eye];
-          b.uiTextures[eye]=handles[(transparent?alphaUiRole:uiRole)+eye];b.nativeWorldTextures[eye]=handles[worldRole+eye];
-        }
-        provider.taken=false;std::optional<EdvrFgBatch> behind;const auto now=b.currentPoseDisplayTime+(2*multiplier-1)*10;
-        check(h.frameGeneration.poll(epoch.generation,epoch.reference,epoch.config,multiplier,4,4,now,epoch.history,70,behind)==S_OK&&
-          storage.ready&&storage.metadata.uiFlags==b.uiFlags,"FG projection: negotiated importer accepts its complete flag2/4 batch");
-        if(!storage.ready)continue;
-        h.fgBootstrap.clear();h.fgBootstrap.sync(epoch);h.fgDisplayedSequence=70;EdvrFgStatus status{};status.historyGeneration=3;
-        check(h.fgPrepareImages(status,now,10,true)==fghandoff::Images::Generated&&storage.next==multiplier-1,
-          "FG projection: bilateral25mm translation selects the original last2x/5x/6x phase");
-        XrCompositionLayerProjection world{},ui{};bool hasUi=false;const auto endsBefore=runtime.ends;
-        const auto drawn=h.fgRenderPrepared(multiplier-1,world,hasUi,&ui);
-        check(drawn==XR_SUCCESS&&hasUi&&runtime.ends==endsBefore,"FG projection: prepare both complete stereo layers before first End");
-        if(drawn!=XR_SUCCESS){retire();continue;}
-        check(world.space==ui.space&&world.views!=ui.views&&world.views[0].subImage.swapchain!=ui.views[0].subImage.swapchain&&
-          ui.layerFlags==XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,"FG projection: independent backing and premultiplied alpha flag survive rendering");
-        for(unsigned eye=0;eye<2;++eye) {
-          const auto expected=fgschedule::view(b.previousViews[eye],b.currentViews[eye],float(multiplier-1)/multiplier);
-          check(std::fabs(world.views[eye].pose.position.x-expected.pose.position.x)<1e-6f&&
-            std::fabs(ui.views[eye].pose.position.x-b.currentViews[eye].position[0])<1e-6f&&
-            world.views[eye].fov.angleLeft==expected.fov.angleLeft&&ui.views[eye].fov.angleRight==b.currentViews[eye].fov[1],
-            "FG projection: original phase and B per-eye physical poses/FOV remain distinct");
-          const auto worldPixel=fgprojection_fixture::pixel(world.views[eye].subImage.swapchain,1,1);
-          const auto hudPixel=fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1,1);
-          const auto transparentPixel=fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,0,0);
-          const auto expectedHud=transparent?alphaHudColors[eye]:hudColors[eye];
-          if(worldPixel!=worldColor(multiplier-1,eye)||hudPixel!=expectedHud||transparentPixel!=0) {
-            std::printf("FG projection pixels unorm=%u multiplier=%u eye=%u world=%08x expected=%08x hud=%08x expected=%08x transparent=%08x\n",
-              unsigned(unorm),multiplier,eye,worldPixel,worldColor(multiplier-1,eye),hudPixel,expectedHud,transparentPixel);
-            std::printf("FG projection inputs source_world=%08x source_hud=%08x imported_world=%08x imported_hud=%08x\n",
-              fgprojection_fixture::texturePixel(sources[2*(multiplier-1)+eye].Get(),1,1),
-              fgprojection_fixture::texturePixel(sources[uiRole+eye].Get(),1,1),
-              fgprojection_fixture::texturePixel(storage.phases[multiplier-1].texture(vr::EVREye(eye)),1,1),
-              fgprojection_fixture::texturePixel(storage.nativeUi.texture(vr::EVREye(eye)),1,1));
-          }
-          check(worldPixel==worldColor(multiplier-1,eye)&&hudPixel==expectedHud&&transparentPixel==0,
-            "FG projection: actual world pixels remain HUD-free; native HUD and transparent alpha exist before End");
-          if(transparent)check(fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,2-eye,2)==stereoHudColors[eye]&&
-            fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1+eye,2)==0,
-            "FG projection: generated native HUD preserves crossed stereo disparity without a ghost in the peer location");
-        }
-        fixture.fake.frameTime=now;
-        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Generated,&storage.metadata,&ui)==XR_SUCCESS&&
-          runtime.ends==endsBefore+1&&runtime.lastLayers==2&&runtime.submitted[1][0].pose.position.x==ui.views[0].pose.position.x,
-          "FG projection: one End submits world then native B HUD under a two-layer budget");
-        retire();
+    const Dispatch frameApi{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
+      launch_fixture::wait,launch_fixture::beginFrame,fgprojection_fixture::end};
+    launch_fixture::Fixture fixture(false,&frameApi);auto& h=fixture.host;
+    provider={};provider.allowed=true;provider.rejectRequest2=provider.rejectRequest3=true;
+    const bool acquired=h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true,true)==S_OK;
+    check(acquired&&provider.requestVersion==EDVR_NATIVE_FRAME_GENERATION_VERSION_4,
+      "FG projection: former projection hints cannot override the explicit V4 composed-output contract");
+    if(!acquired)continue;
+    fixture.fake.shouldRender=true;
+    for(auto& size:h.sizes){size={XR_TYPE_VIEW_CONFIGURATION_VIEW};size.recommendedImageRectWidth=size.recommendedImageRectHeight=4;
+      size.maxImageRectWidth=size.maxImageRectHeight=4;size.maxSwapchainSampleCount=1;}
+    const auto initialCreates=runtime.creates;h.fpsLayerCount=1;
+    const bool initialized=fixture.initialized&&
+      h.stereo.initialize(fgprojection_fixture::dispatch(),h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
+      h.frameGeneration.initializeConsumer(device,context)==S_OK;
+    check(initialized&&runtime.creates==initialCreates+2,
+      "FG projection: complete output requires exactly one stereo swapchain set under a one-layer budget");
+    if(!initialized){h.frameGeneration.close(2000);continue;}
+    DXGI_ADAPTER_DESC adapterDesc{};
+    check(SUCCEEDED(producerAdapter->GetDesc(&adapterDesc)),"FG projection: source adapter identity");
+    const fgbootstrap::Epoch epoch{h.runtimeGeneration,7,h.poses.read().originGeneration,3};
+    h.fgConfig=7;h.fgHistory=3;
+    auto& storage=h.frameGeneration.images();
+    const auto retire=[&] {
+      check(h.stereo.drain()==XR_SUCCESS,"FG projection: one presentation read owner drains");
+      storage.ready=false;const auto until=GetTickCount64()+2000;HRESULT done;
+      while((done=h.frameGeneration.collectImportPins())==S_FALSE&&GetTickCount64()<until)Sleep(1);
+      check(done==S_OK,"FG projection: all composed phase copies retire before the next import");
+    };
+    for(unsigned multiplier:{2u,5u,6u}) {
+      auto& b=provider.batch;b={sizeof(EdvrFgBatch),EDVR_FG_BATCH_VERSION_5};b.token=&provider;b.allocationId=700;
+      b.generation=epoch.generation;b.referenceGeneration=epoch.reference;b.configGeneration=epoch.config;b.historyGeneration=epoch.history;
+      b.previousSequence=70;b.currentSequence=71;b.currentPoseDisplayTime=1000000000;b.previousPoseDisplayTime=b.currentPoseDisplayTime-10*multiplier;
+      b.multiplier=multiplier;b.generatedCount=multiplier-1;b.phaseMask=edvrFgFullPhaseMask(multiplier);
+      b.width=b.height=4;b.format=DXGI_FORMAT_R8G8B8A8_UNORM;b.readyFence=readyHandle;b.readyValue=1;
+      b.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;b.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
+      for(unsigned eye=0;eye<2;++eye) {
+        auto& a=b.previousViews[eye];auto& z=b.currentViews[eye];
+        a.orientation[1]=std::sin(-.08f);a.orientation[3]=std::cos(-.08f);
+        z.orientation[1]=std::sin(.12f);z.orientation[3]=std::cos(.12f);
+        a.position[0]=eye?.032f:-.032f;z.position[0]=a.position[0]+.025f;
+        a.fov[0]=z.fov[0]=-.7f;a.fov[1]=z.fov[1]=.8f;a.fov[2]=z.fov[2]=.6f;a.fov[3]=z.fov[3]=-.65f;
+        for(unsigned phase=0;phase<multiplier;++phase)b.textures[phase][eye]=handles[2*phase+eye];
       }
-      check(provider.retired==3&&provider.discarded==0&&provider.released==3,"FG projection: every generated import retires once; no queued reads are discarded");
-      if(storage.metadata.generatedCount==5&&storage.nativeUi.texture(vr::Eye_Left)) {
-        XrCompositionLayerProjection world{},ui{};bool hasUi=false;
-        h.fgUiProjectionReady=false;const auto creates=runtime.creates;
-        check(h.fgRenderPrepared(0,world,hasUi,&ui)==XR_SUCCESS&&!hasUi&&!ui.viewCount&&runtime.creates==creates&&
-          fgprojection_fixture::pixel(world.views[0].subImage.swapchain,1,1)==hudColors[0],
-          "FG projection: unavailable HUD renderer presents the intact native endpoint without further allocations");
-        fixture.fake.frameTime+=10;
-        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native)==XR_SUCCESS&&runtime.lastLayers==1,
-          "FG projection: setup refusal submits one complete native projection");
-        retire();h.fgUiProjectionReady=true;
-        check(h.fgRenderPrepared(0,world,hasUi,&ui)==XR_SUCCESS&&hasUi==transparent&&ui.viewCount==(transparent?2u:0u)&&
-          fgprojection_fixture::pixel(world.views[0].subImage.swapchain,1,1)==(transparent?worldColor(0,0):hudColors[0]),
-          "FG projection: transparent HUD keeps its independent native endpoint; legacy coverage retains the complete image");
-        if(transparent)for(unsigned eye=0;eye<2;++eye) {
-          check(hasUi&&fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1,1)==alphaHudColors[eye]&&
-            ui.views[eye].pose.position.x==storage.metadata.currentViews[eye].position[0],
-            "FG projection: native and generated phases retain the same real HUD pixels and B pose in each eye");
-          check(hasUi&&fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,2-eye,2)==stereoHudColors[eye]&&
-            fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1+eye,2)==0,
-            "FG projection: native endpoint retains the generated HUD's stereo disparity and transparent peer location");
+      provider.taken=false;std::optional<EdvrFgBatch> behind;const auto now=b.currentPoseDisplayTime+(2*multiplier-1)*10;
+      const auto copies=h.frameGeneration.pollCounts().eyeCopies;
+      check(h.frameGeneration.poll(epoch.generation,epoch.reference,epoch.config,multiplier,4,4,now,epoch.history,70,behind)==S_OK&&
+        storage.ready&&!storage.metadata.uiFlags&&h.frameGeneration.pollCounts().eyeCopies==copies+2*multiplier,
+        "FG projection: importer accepts exact complete stereo phases without any native HUD/world side copies");
+      if(!storage.ready)continue;
+      h.fgBootstrap.clear();h.fgBootstrap.sync(epoch);h.fgDisplayedSequence=70;EdvrFgStatus status{};status.historyGeneration=3;
+      check(h.fgPrepareImages(status,now,10,true)==fghandoff::Images::Generated&&storage.next==multiplier-1,
+        "FG projection: translated and rotated composed output admits the original last 2x/5x/6x phase");
+      for(unsigned phase=0;phase<multiplier;++phase) {
+        XrCompositionLayerProjection composed{};const auto endsBefore=runtime.ends;
+        const auto drawn=h.fgRenderPrepared(phase,composed);
+        check(drawn==XR_SUCCESS&&composed.viewCount==2&&runtime.ends==endsBefore,
+          "FG projection: complete native or generated stereo is prepared before the sole End");
+        if(drawn!=XR_SUCCESS)continue;
+        check(composed.layerFlags==0&&h.uiSubmissionSequence==0&&h.uiSubmissionTime==0,
+          "FG projection: complete output carries no independent HUD blend flag or native-HUD pose identity");
+        for(unsigned eye=0;eye<2;++eye) {
+          const auto expected=fgschedule::view(phase?b.previousViews[eye]:b.currentViews[eye],b.currentViews[eye],
+            phase?float(phase)/multiplier:1.f);
+          check(std::fabs(composed.views[eye].pose.position.x-expected.pose.position.x)<1e-6f&&
+            std::fabs(composed.views[eye].pose.orientation.y-expected.pose.orientation.y)<1e-6f&&
+            composed.views[eye].fov.angleLeft==expected.fov.angleLeft,
+            "FG projection: UI and world share the phase's exact physical pose and FOV");
+          const auto chain=composed.views[eye].subImage.swapchain;
+          check(fgprojection_fixture::pixel(chain,0,0)==worldColor(phase,eye)&&
+            fgprojection_fixture::pixel(chain,1,1)==hudColors[eye]&&
+            fgprojection_fixture::pixel(chain,2-eye,2)==stereoHudColors[eye]&&
+            fgprojection_fixture::pixel(chain,1+eye,2)==worldColor(phase,eye),
+            "FG projection: already-composed HUD markers and stereo disparity survive exactly once without legacy-plane pixels");
         }
-        fixture.fake.frameTime+=10;
-        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native,nullptr,hasUi?&ui:nullptr)==XR_SUCCESS&&
-          runtime.lastLayers==(transparent?2u:1u),
-          "FG projection: native endpoint uses the generated-frame HUD topology only for transparent HUD");
-        retire();
-        const bool retained=SUCCEEDED(h.fgFallback.initialize(device))&&SUCCEEDED(h.fgWorldFallback.initialize(device))&&
-          SUCCEEDED(h.fgUiFallback.initialize(device))&&storage.phases[0].exchangeBuffers(h.fgFallback)&&
-          storage.nativeWorld.exchangeBuffers(h.fgWorldFallback)&&storage.nativeUi.exchangeBuffers(h.fgUiFallback);
-        check(retained,"FG projection: retained full native, raw world and HUD buffers travel together");
-        if(retained) {
-          h.fgSplitFallbackValid=true;h.fgFallbackUiFlags=storage.metadata.uiFlags;
-          h.fgFallbackTime=storage.metadata.currentPoseDisplayTime;
-          for(unsigned eye=0;eye<2;++eye)h.fgFallbackViews[eye]=fgschedule::view(storage.metadata.currentViews[eye],storage.metadata.currentViews[eye],1.f);
-          check(h.fgRenderFallback(world,ui,hasUi)==XR_SUCCESS&&hasUi==transparent&&ui.viewCount==(transparent?2u:0u)&&
-            fgprojection_fixture::pixel(world.views[1].subImage.swapchain,1,1)==(transparent?worldColor(0,1):hudColors[1])&&
-            world.views[1].pose.position.x==h.fgFallbackViews[1].pose.position.x,
-            "FG projection: repeated transparent native keeps the same HUD projection; legacy native remains complete");
-          fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated,nullptr,hasUi?&ui:nullptr)==XR_SUCCESS&&
-            runtime.lastLayers==(transparent?2u:1u),
-            "FG projection: repeated native preserves the transparent HUD layer ordering");
-          retire();
-          h.fpsLayerCount=3;
-          XrCompositionLayerQuad fps{XR_TYPE_COMPOSITION_LAYER_QUAD};fps.space=h.view;fps.pose.orientation.w=1;
-          fps.size={1,1};fps.subImage=world.views[0].subImage;
-          fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.boundary.prepared(&world,hasUi?&ui:nullptr,&fps)==XR_SUCCESS&&
-            runtime.lastLayers==(transparent?3u:2u)&&runtime.layerTypes[transparent?2u:1u]==XR_TYPE_COMPOSITION_LAYER_QUAD,
-            "FG projection: native/repeated transparent presentation keeps FPS in the same slot as generated presentation");
-          // Exercise the already-supported three-header boundary without a
-          // settings/menu provider: the optional quad follows both projections.
-          h.fpsLayerCount=3;
-          check(h.fgRenderProjectionPair(h.fgFallbackViews,h.fgWorldFallback,h.fgFallbackViews,h.fgUiFallback,world,ui)==XR_SUCCESS,
-            "FG projection: explicit generated-layer fixture prepares both projections for the FPS budget check");
-          fps.size={1,1};fps.subImage=ui.views[0].subImage;
-          fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.boundary.prepared(&world,&ui,&fps)==XR_SUCCESS&&runtime.lastLayers==3,
-            "FG projection: world/HUD/FPS fit the three-layer boundary in that order");
-          fixture.fake.shouldRender=false;fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated,nullptr,&ui)==XR_SUCCESS&&runtime.lastLayers==0,
-            "FG projection: no-render closes once with zero layers even when both projections exist");
-          fixture.fake.shouldRender=true;
-          const bool features=h.features.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK;
-          check(features,"FG projection: existing native-feature provider admits a real comfort fade");
-          if(features) {
-            h.featureFrameKnown=true;h.featureFrame.fadeAlpha=.5f;
-            check(h.fgRenderFallback(world,ui,hasUi)==XR_SUCCESS&&!hasUi&&!ui.viewCount,
-              "FG projection: partial fade uses the full native fallback and omits independent HUD");
-            fixture.fake.frameTime+=10;
-            check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated)==XR_SUCCESS&&runtime.lastLayers==1,
-              "FG projection: fade presents one complete native projection, with no unfaded HUD");
-            h.featureFrameKnown=false;h.features.close();retire();
-          }
-          // A timeout after left HUD submission cannot publish half a stereo
-          // pair or abandon the GPU-read owner. Close this slot empty once.
-          runtime.failWait=initialCreates+3;const auto ends=runtime.ends;const auto* retainedUi=h.fgUiFallback.texture(vr::Eye_Left);
-          check(h.fgRenderProjectionPair(h.fgFallbackViews,h.fgWorldFallback,h.fgFallbackViews,h.fgUiFallback,world,ui)==XR_TIMEOUT_EXPIRED&&
-            h.fgUiStereo.needsGpuDrain()&&h.fgUiFallback.texture(vr::Eye_Left)==retainedUi&&runtime.ends==ends,
-            "FG projection: partial HUD failure retains pixels/read ownership and submits no partial End");
-          fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(nullptr,NativePresentationKind::Empty)==XR_SUCCESS&&
-            runtime.ends==ends+1&&runtime.lastLayers==0&&h.fgEndPrepared(nullptr,NativePresentationKind::Empty)==XR_ERROR_CALL_ORDER_INVALID&&runtime.ends==ends+1,
-            "FG projection: failure closes empty once, without an End retry");
-          runtime.failWait=UINT32_MAX;retire();
-        }
+        fixture.fake.frameTime=now+phase;
+        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&composed,
+          phase?NativePresentationKind::Generated:NativePresentationKind::Native)==XR_SUCCESS&&
+          runtime.ends==endsBefore+1&&runtime.lastLayers==1&&runtime.layerTypes[0]==XR_TYPE_COMPOSITION_LAYER_PROJECTION,
+          "FG projection: every native/generated phase submits one complete projection and no duplicated HUD");
       }
-      check(h.frameGeneration.close(2000)==S_OK&&!h.frameGeneration.independentUiProjection(),"FG projection: confirmed close clears negotiated capability");
-      check(h.stereo.shutdown()==XR_SUCCESS&&h.fgUiStereo.shutdown()==XR_SUCCESS&&runtime.destroys==runtime.creates,
-        "FG projection: both drained swapchain sets release exactly once");
+      retire();
     }
+    check(provider.retired==3&&provider.discarded==0&&provider.released==3,
+      "FG projection: each composed import retires exactly once after its queued reads");
+    XrCompositionLayerProjection composed{};
+    const bool retained=SUCCEEDED(h.fgFallback.initialize(device))&&storage.phases[0].exchangeBuffers(h.fgFallback);
+    check(retained,"FG projection: complete native endpoint alone supplies the retained fallback");
+    if(retained) {
+      h.fgFallbackTime=storage.metadata.currentPoseDisplayTime;
+      for(unsigned eye=0;eye<2;++eye)h.fgFallbackViews[eye]=fgschedule::view(storage.metadata.currentViews[eye],storage.metadata.currentViews[eye],1.f);
+      check(h.fgRenderFallback(composed)==XR_SUCCESS&&
+        fgprojection_fixture::pixel(composed.views[1].subImage.swapchain,1,1)==hudColors[1]&&
+        composed.views[1].pose.position.x==h.fgFallbackViews[1].pose.position.x,
+        "FG projection: repeated fallback retains the complete real native UI pixels and matching source pose");
+      fixture.fake.frameTime+=10;
+      check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&composed,NativePresentationKind::Repeated)==XR_SUCCESS&&runtime.lastLayers==1,
+        "FG projection: retained repeats use the same single-projection topology");
+      fixture.fake.shouldRender=false;fixture.fake.frameTime+=10;
+      check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&composed,NativePresentationKind::Repeated)==XR_SUCCESS&&runtime.lastLayers==0,
+        "FG projection: no-render still ends once with zero layers");
+      fixture.fake.shouldRender=true;
+      const bool features=h.features.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK;
+      check(features,"FG projection: existing provider admits the real comfort fade");
+      if(features) {
+        h.featureFrameKnown=true;h.featureFrame.fadeAlpha=.5f;
+        check(h.fgRenderPrepared(1,composed)==XR_ERROR_VALIDATION_FAILURE&&h.fgRenderFallback(composed)==XR_SUCCESS,
+          "FG projection: fading rejects generated presentation and draws the complete native fallback");
+        fixture.fake.frameTime+=10;
+        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&composed,NativePresentationKind::Repeated)==XR_SUCCESS&&runtime.lastLayers==1,
+          "FG projection: one complete native projection carries the comfort fade");
+        h.featureFrameKnown=false;h.features.close();retire();
+      }
+      // A timeout on the right eye retains the previous complete fallback and
+      // its GPU ownership. A half-rendered stereo pair never reaches End.
+      runtime.failWait=initialCreates+1;const auto ends=runtime.ends;
+      const auto* retainedEye=h.fgFallback.texture(vr::Eye_Left);
+      check(h.fgRenderFallback(composed)==XR_TIMEOUT_EXPIRED&&h.stereo.needsGpuDrain()&&
+        h.fgFallback.texture(vr::Eye_Left)==retainedEye&&runtime.ends==ends,
+        "FG projection: partial stereo failure retains source pixels and read ownership before any End");
+      fixture.fake.frameTime+=10;
+      check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(nullptr,NativePresentationKind::Empty)==XR_SUCCESS&&
+        runtime.ends==ends+1&&runtime.lastLayers==0&&h.fgEndPrepared(nullptr,NativePresentationKind::Empty)==XR_ERROR_CALL_ORDER_INVALID&&runtime.ends==ends+1,
+        "FG projection: render failure closes empty once without an End retry");
+      runtime.failWait=UINT32_MAX;retire();
+    }
+    check(h.frameGeneration.close(2000)==S_OK,"FG projection: composed provider closes after read retirement");
+    check(h.stereo.shutdown()==XR_SUCCESS&&runtime.destroys==runtime.creates,
+      "FG projection: the sole drained stereo swapchain set releases exactly once");
     fgprojection_fixture::active=nullptr;provider={};
   }
 }

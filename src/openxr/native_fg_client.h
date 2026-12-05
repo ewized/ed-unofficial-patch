@@ -21,8 +21,6 @@ class NativeFgClient final {
  public:
   struct Images {
     EyeCapture phases[EDVR_FG_MAX_PHASES];
-    EyeCapture nativeUi;
-    EyeCapture nativeWorld;
     EdvrFgBatch metadata{};
     unsigned next=0;
     bool ready=false;
@@ -38,13 +36,14 @@ class NativeFgClient final {
     // Generation. Destruction without a proved close must not drop GPU pins.
     if(importPins_.pending())std::terminate();
   }
-  HRESULT acquire(HMODULE provider,ID3D11Device* game,uint64_t generation,bool independentUi=false,bool transparentUi=false) {
+  // Accept the former projection hints for source compatibility. Composition
+  // belongs to the provider; neither hint can select an independent HUD now.
+  HRESULT acquire(HMODULE provider,ID3D11Device* game,uint64_t generation,bool=false,bool=false) {
     if(table_.context)return E_PENDING;
-    if(!provider||!game||!generation||(transparentUi&&!independentUi))return E_INVALIDARG;
+    if(!provider||!game||!generation)return E_INVALIDARG;
     auto entry=GetProcAddress(provider,"edvrAcquireNativeFrameGeneration");
     if(!owned(provider,entry))return E_NOINTERFACE;
-    EdvrFgRequest request{sizeof(request),transparentUi?EDVR_NATIVE_FRAME_GENERATION_VERSION_3:
-      independentUi?EDVR_NATIVE_FRAME_GENERATION_VERSION_2:EDVR_NATIVE_FRAME_GENERATION_VERSION_1,game,generation};
+    EdvrFgRequest request{sizeof(request),EDVR_NATIVE_FRAME_GENERATION_VERSION_4,game,generation};
     EdvrFgTable candidate{sizeof(candidate),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
     const HRESULT hr=reinterpret_cast<EdvrAcquireNativeFrameGeneration>(entry)(&request,&candidate);
     if(hr!=S_OK)return FAILED(hr)?hr:E_NOINTERFACE;
@@ -52,12 +51,10 @@ class NativeFgClient final {
        !owned(provider,candidate.getStatus)||!owned(provider,candidate.beginSource)||!owned(provider,candidate.poll)||
        !owned(provider,candidate.retain)||!owned(provider,candidate.release)||!owned(provider,candidate.retire)||
        !owned(provider,candidate.discard)||!owned(provider,candidate.invalidate)||!owned(provider,candidate.close))return E_NOINTERFACE;
-    table_=candidate;independentUi_=independentUi;transparentUi_=transparentUi;owner_=std::this_thread::get_id();return S_OK;
+    table_=candidate;owner_=std::this_thread::get_id();return S_OK;
   }
   bool acquired()const{return table_.context!=nullptr;}
   bool healthy()const{return !quarantined_;}
-  bool independentUiProjection()const{return table_.context&&independentUi_;}
-  bool transparentUiProjection()const{return table_.context&&transparentUi_;}
   // Acquisition itself runs through the trusted producer rendezvous. The
   // host transfers the otherwise-unused CPU table to its one XR owner once.
   void bindOwner(){if(!device_&&!pending_.token)owner_=std::this_thread::get_id();}
@@ -89,8 +86,6 @@ class NativeFgClient final {
     // EyeCapture initialization stores the device/context only. Full-eye
     // textures are allocated lazily by capture for the advertised phases.
     for(auto& image:images_.phases) {hr=image.initialize(device);if(FAILED(hr))return hr;}
-    hr=images_.nativeUi.initialize(device);if(FAILED(hr))return hr;
-    hr=images_.nativeWorld.initialize(device);if(FAILED(hr))return hr;
     return S_OK;
   }
   // A pending, not-yet-signalled provider fence is held without a GPU wait.
@@ -124,10 +119,8 @@ class NativeFgClient final {
        now-b.currentPoseDisplayTime>500000000||b.currentPoseDisplayTime-now>500000000||
        (b.generatedCount&&(b.previousPoseDisplayTime<=0||b.previousPoseDisplayTime>=b.currentPoseDisplayTime))||
        !validViews(b.currentViews)|| (b.generatedCount&&!validViews(b.previousViews))||
-       !fgpresentation::validUiFlags(b.uiFlags,independentUi_,b.generatedCount!=0,transparentUi_)||b.reserved||
-       (b.uiFlags&&(!b.generatedCount||!b.uiTextures[0]||!b.uiTextures[1]))||
-       (b.uiFlags&&(!b.nativeWorldTextures[0]||!b.nativeWorldTextures[1]))||
-       (!b.uiFlags&&(b.uiTextures[0]||b.uiTextures[1]||b.nativeWorldTextures[0]||b.nativeWorldTextures[1])))return discardPending(E_INVALIDARG);
+       !fgpresentation::validUiFlags(b.uiFlags)||b.reserved||
+       b.uiTextures[0]||b.uiTextures[1]||b.nativeWorldTextures[0]||b.nativeWorldTextures[1])return discardPending(E_INVALIDARG);
     if(!validTextureHandles(b))return discardPending(E_INVALIDARG);
     if(b.currentPoseDisplayTime>now){++counts_.futurePose;return S_FALSE;}
     if(retiredValue_>=UINT64_MAX-1)return discardPending(E_UNEXPECTED);
@@ -147,18 +140,10 @@ class NativeFgClient final {
     }
     if(!importPins_.begin(Microsoft::WRL::ComPtr<IUnknown>(ready.Get())))return E_PENDING;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> inputs[EDVR_FG_MAX_PHASES][2];
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> nativeUi[2];
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> nativeWorld[2];
     Microsoft::WRL::ComPtr<ID3D11Device1> device1;
     hr=device_.As(&device1);if(FAILED(hr))return discardPending(hr);
     for(unsigned phase=0;phase<=b.generatedCount;++phase)for(unsigned eye=0;eye<2;++eye) {
       hr=importTexture(device1.Get(),b,phase*2+eye,b.textures[phase][eye],inputs[phase][eye]);
-      if(FAILED(hr))return discardPending(hr);
-    }
-    if(b.uiFlags)for(unsigned eye=0;eye<2;++eye) {
-      hr=importTexture(device1.Get(),b,2*EDVR_FG_MAX_PHASES+eye,b.uiTextures[eye],nativeUi[eye]);
-      if(FAILED(hr))return discardPending(hr);
-      hr=importTexture(device1.Get(),b,2*EDVR_FG_MAX_PHASES+2+eye,b.nativeWorldTextures[eye],nativeWorld[eye]);
       if(FAILED(hr))return discardPending(hr);
     }
     hr=context4_->Wait(ready.Get(),b.readyValue);if(FAILED(hr))return discardPending(hr);
@@ -171,16 +156,6 @@ class NativeFgClient final {
       const vr::Texture_t texture{inputs[phase][eye].Get(),vr::API_DirectX,vr::ColorSpace_Gamma};
       good=images_.phases[phase].capture(vr::EVREye(eye),&texture)==vr::VRCompositorError_None;
       if(good)++counts_.eyeCopies;
-    }
-    if(b.uiFlags)for(unsigned eye=0;eye<2&&good;++eye) {
-      const vr::Texture_t texture{nativeUi[eye].Get(),vr::API_DirectX,vr::ColorSpace_Gamma};
-      good=images_.nativeUi.capture(vr::EVREye(eye),&texture)==vr::VRCompositorError_None;
-      if(good)++counts_.eyeCopies;
-      if(good){
-        const vr::Texture_t worldTexture{nativeWorld[eye].Get(),vr::API_DirectX,vr::ColorSpace_Gamma};
-        good=images_.nativeWorld.capture(vr::EVREye(eye),&worldTexture)==vr::VRCompositorError_None;
-        if(good)++counts_.eyeCopies;
-      }
     }
     // Even a partial copy owns provider GPU reads. Retire, never discard it.
     const uint64_t value=++retiredValue_;
@@ -232,7 +207,6 @@ class NativeFgClient final {
     if(collected!=S_OK)return collected;
     importCache_.clear();
     for(auto& image:images_.phases)image.reset();
-    images_.nativeUi.reset();images_.nativeWorld.reset();
     images_.ready=false;images_.next=0;images_.metadata={};
     return S_OK;
   }
@@ -263,10 +237,8 @@ class NativeFgClient final {
     }
     closing_=false;
     for(auto& image:images_.phases)image.shutdown();
-    images_.nativeUi.shutdown();
-    images_.nativeWorld.shutdown();
     importCache_.clear();
-    table_={};independentUi_=false;transparentUi_=false;device5_.Reset();context4_.Reset();retired_.Reset();context_.Reset();device_.Reset();
+    table_={};device5_.Reset();context4_.Reset();retired_.Reset();context_.Reset();device_.Reset();
     if(retiredHandle_){CloseHandle(retiredHandle_);retiredHandle_=nullptr;}return S_OK;
   }
  private:
@@ -304,7 +276,7 @@ class NativeFgClient final {
     return importPins_.add(Microsoft::WRL::ComPtr<IUnknown>(output.Get()))?S_OK:E_OUTOFMEMORY;
   }
   static bool validTextureHandles(const EdvrFgBatch& batch) {
-    HANDLE seen[2*EDVR_FG_MAX_PHASES+4]{};unsigned count=0;
+    HANDLE seen[2*EDVR_FG_MAX_PHASES]{};unsigned count=0;
     const auto distinct=[&](HANDLE handle) {
       if(!handle)return false;
       for(unsigned i=0;i<count;++i)if(seen[i]==handle)return false;
@@ -312,10 +284,6 @@ class NativeFgClient final {
     };
     for(unsigned phase=0;phase<=batch.generatedCount;++phase)
       for(auto handle:batch.textures[phase])if(!distinct(handle))return false;
-    if(batch.uiFlags) {
-      for(auto handle:batch.uiTextures)if(!distinct(handle))return false;
-      for(auto handle:batch.nativeWorldTextures)if(!distinct(handle))return false;
-    }
     return true;
   }
   static EdvrFgBatch metadataOnly(EdvrFgBatch batch) {
@@ -358,7 +326,7 @@ class NativeFgClient final {
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
   Microsoft::WRL::ComPtr<ID3D11Fence> retired_;
   HANDLE retiredHandle_=nullptr;uint64_t retiredValue_=0;bool quarantined_=false,closing_=false;
-  bool notedBatch_=false,notedGenerated_=false,independentUi_=false,transparentUi_=false;
+  bool notedBatch_=false,notedGenerated_=false;
   NativeFgImportPins<Microsoft::WRL::ComPtr<IUnknown>> importPins_;
   ImportCache importCache_;
 };

@@ -441,16 +441,15 @@ int wmain(int argc, wchar_t** argv) {
                   "menu.cpp sets reserveHint in exactly one place (the pad block; the Monitor and prompt pages reserve none)");
 
             using edvr::nativeFgOptionEnabled;
-            const std::string allFgChoices =
-                "off|auto|2x|3x|4x|5x|6x|7x|8x|9x|10x|11x|12x|13x|14x|15x|16x|"
-                "17x|18x|19x|20x|21x|22x|23x|24x|25x|26x|27x|28x|29x|30x|31x|32x";
+            const std::string cappedFgChoices = "off|auto|2x|3x";
             struct FgCase { unsigned maximum; std::string expected; };
-            const FgCase fgCases[] = {
-                {0, "off"}, {1, "off"}, {2, "off|auto|2x"}, {3, "off|auto|2x|3x"},
-                {4, "off|auto|2x|3x|4x"}, {5, "off|auto|2x|3x|4x|5x"},
-                {6, "off|auto|2x|3x|4x|5x|6x"}, {32, allFgChoices},
-                {33, allFgChoices}, {(std::numeric_limits<unsigned>::max)(), allFgChoices}
+            std::vector<FgCase> fgCases = {
+                {0, "off"}, {1, "off"}, {2, "off|auto|2x"}, {3, cappedFgChoices}
             };
+            for (unsigned maximum = 4; maximum <= 32; ++maximum)
+                fgCases.push_back({maximum, cappedFgChoices});
+            fgCases.push_back({33, cappedFgChoices});
+            fgCases.push_back({(std::numeric_limits<unsigned>::max)(), cappedFgChoices});
             const std::string saved = "6X";
             for (const auto& fixture : fgCases) {
                 std::string offered;
@@ -460,9 +459,9 @@ int wmain(int argc, wchar_t** argv) {
                     check(nativeFgOptionEnabled(word, fixture.maximum),
                           "F8 FG: every generated choice passes the final write policy");
                 }
-                check(offered == fixture.expected, "F8 FG: exact ordered choices follow verified capability through 32x");
+                check(offered == fixture.expected, "F8 FG: exact ordered choices respect GPU capacity and the verified 3x menu cap");
                 check(nativeFgOptionEnabled("auto", fixture.maximum) == (fixture.maximum >= 2),
-                      "F8 FG: Auto requires verified 2x support");
+                      "F8 FG: Auto requires hardware 2x support");
                 for (unsigned multiplier = 2; multiplier <= 33; ++multiplier) {
                     const auto word = std::to_string(multiplier) + "x";
                     check(nativeFgOptionEnabled(word, fixture.maximum) ==
@@ -476,6 +475,16 @@ int wmain(int argc, wchar_t** argv) {
                           edvr::nativeFgMenuLabel("4X") == "4x" && edvr::nativeFgSelection("4X").multiplier == 4,
                       "F8 FG: saved Auto and legacy fixed settings retain their labels independently of offered actions");
             }
+            const auto choicesAtSix = edvr::nativeFgMenuChoices(6);
+            const auto hintAtSix = edvr::nativeFgMenuHint(6, saved);
+            check(nativeFgOptionEnabled(saved, 6) && edvr::nativeFgSelection(saved).multiplier == 6 &&
+                      edvr::nativeFgMenuLabel(saved) == "6x" &&
+                      std::find(choicesAtSix.begin(), choicesAtSix.end(), "6x") == choicesAtSix.end(),
+                  "F8 FG: hardware-supported saved 6x remains accepted and labelled while absent from offered choices");
+            check(hintAtSix == edvr::nativeFgMenuHint(6, "3x") &&
+                      hintAtSix.find("unsupported") == std::string::npos &&
+                      hintAtSix.find("unverified") == std::string::npos,
+                  "F8 FG: supported saved 6x gets the ordinary hint without unsupported or unverified warnings");
             check(edvr::nativeFgMenuLabel("AUTO") == "Auto" && edvr::nativeFgMenuLabel("OFF") == "Off" &&
                       edvr::nativeFgMenuLabel("32X") == "32x" && edvr::nativeFgMenuLabel("invalid") == "invalid" &&
                       !nativeFgOptionEnabled("invalid", 32),
@@ -483,7 +492,9 @@ int wmain(int argc, wchar_t** argv) {
             check(edvr::nativeFgMenuHint(0, saved).find("while checking") != std::string::npos &&
                       edvr::nativeFgMenuHint(0, saved).find("retained") != std::string::npos &&
                       edvr::nativeFgMenuHint(1, saved).find("unavailable") != std::string::npos &&
-                      edvr::nativeFgMenuHint(2, saved).find("unsupported") != std::string::npos &&
+                      edvr::nativeFgMenuHint(2, saved).find("unsupported") == std::string::npos &&
+                      edvr::nativeFgMenuHint(2, saved).find("unverified") == std::string::npos &&
+                      edvr::nativeFgMenuHint(2, saved).find("retained") != std::string::npos &&
                       edvr::nativeFgMenuHint(6, saved).find("unsupported") == std::string::npos &&
                       edvr::nativeFgMenuHint(33, "32x").find("maximum multiplier is set by your GPU") != std::string::npos,
                   "F8 FG: hints distinguish pending, unavailable, unsupported saved modes and the GPU-selected maximum");

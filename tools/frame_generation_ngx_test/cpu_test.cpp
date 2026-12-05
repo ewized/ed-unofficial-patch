@@ -55,8 +55,39 @@ struct Parameters:NVSDK_NGX_Parameter {
     NVSDK_NGX_Result Get(const char*,void**)const override{return fail;}
     void Reset()override{ui.clear();floats.clear();pointers.clear();}
 };
+// Only IUnknown identity/retention is exercised on these device substitutes.
+// No D3D12 device method or graphics driver is called by the CPU validator.
+struct DeviceIdentity final : IUnknown {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**)override{return E_NOINTERFACE;}
+    ULONG STDMETHODCALLTYPE AddRef()override{return 2;}
+    ULONG STDMETHODCALLTYPE Release()override{return 1;}
+    ID3D12Device* device(){return reinterpret_cast<ID3D12Device*>(this);}
+};
+HRESULT observedDevice(ID3D12Device* device,void** out){
+    *out=device;if(!device)return E_NOINTERFACE;device->AddRef();return S_OK;
+}
+struct ObservedResource final : ID3D12Resource {
+    D3D12_RESOURCE_DESC desc{};
+    ID3D12Device* device=nullptr;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**)override{return E_NOINTERFACE;}
+    ULONG STDMETHODCALLTYPE AddRef()override{return 2;}
+    ULONG STDMETHODCALLTYPE Release()override{return 1;}
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID,UINT*,void*)override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID,UINT,const void*)override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID,const IUnknown*)override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR)override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID,void** out)override{return observedDevice(device,out);}
+    HRESULT STDMETHODCALLTYPE Map(UINT,const D3D12_RANGE*,void**)override{return E_NOTIMPL;}
+    void STDMETHODCALLTYPE Unmap(UINT,const D3D12_RANGE*)override{std::abort();}
+    D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc()override{return desc;}
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress()override{std::abort();}
+    HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT,const D3D12_BOX*,const void*,UINT,UINT)override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE ReadFromSubresource(void*,UINT,UINT,UINT,const D3D12_BOX*)override{return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES*,D3D12_HEAP_FLAGS*)override{return E_NOTIMPL;}
+};
 class ObservedFence final : public ID3D12Fence {
 public:
+    ID3D12Device* device=nullptr;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override {return E_NOINTERFACE;}
     ULONG STDMETHODCALLTYPE AddRef() override {return 2;}
     ULONG STDMETHODCALLTYPE Release() override {return 1;}
@@ -64,13 +95,72 @@ public:
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {return E_NOTIMPL;}
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {return E_NOTIMPL;}
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override {return E_NOTIMPL;}
-    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override {return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void** out) override {return observedDevice(device,out);}
     UINT64 STDMETHODCALLTYPE GetCompletedValue() override {return value_.load();}
     HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64, HANDLE) override {return E_NOTIMPL;}
     HRESULT STDMETHODCALLTYPE Signal(UINT64 value) override {value_.store(value);return S_OK;}
 private:
     std::atomic<UINT64> value_{0};
 };
+void recompositionGuides(){
+    using namespace edvr;
+    DeviceIdentity identity,otherIdentity;
+    ObservedFence producer;producer.device=identity.device();
+    FrameGenerationNgxInit config;config.device=identity.device();config.width=1280;config.height=720;
+    config.guideWidth=640;config.guideHeight=360;config.uiRecomposition=true;
+    FrameGenerationNgxInput input;input.sequence=input.historyGeneration=input.producerValue=1;
+    input.producerFence=&producer;input.inputLease=std::make_shared<unsigned>(7);input.pairedFullEyeGuides=true;
+    ObservedResource planes[2][5];
+    for(unsigned eye=0;eye<2;++eye){
+        for(unsigned plane=0;plane<5;++plane){
+            auto& resource=planes[eye][plane];resource.device=identity.device();auto& d=resource.desc;
+            const bool guide=plane==1||plane==2;
+            d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=guide?640:1280;d.Height=guide?360:720;
+            d.DepthOrArraySize=d.MipLevels=1;d.SampleDesc.Count=1;
+            d.Format=plane==1?DXGI_FORMAT_R32_FLOAT:plane==2?DXGI_FORMAT_R16G16_FLOAT:config.colorFormat;
+        }
+        auto& e=input.eyes[eye];e.color=&planes[eye][0];e.depth=&planes[eye][1];e.motion=&planes[eye][2];
+        e.hudless=&planes[eye][3];e.ui=&planes[eye][4];
+        auto& c=e.camera;
+        for(unsigned i=0;i<4;++i)c.cameraViewToClip[i][i]=c.clipToCameraView[i][i]=
+            c.clipToPrevClip[i][i]=c.prevClipToClip[i][i]=c.clipToLensClip[i][i]=1;
+        c.mvecScale[0]=c.mvecScale[1]=1;c.cameraNear=.1f;c.cameraFar=1000;c.cameraFOV=1.2f;c.cameraAspectRatio=1280.f/720;
+    }
+    const auto valid=[&]{return FrameGenerationNgx::testGuides(config,input);};
+    check(valid(),"actual input validator accepts paired full-color HUDless/UI with smaller depth/MV guides");
+    for(unsigned eye=0;eye<2;++eye){
+        auto& e=input.eyes[eye];
+        e.ui=nullptr;check(!valid(),"UIR refuses missing UI in either eye");e.ui=&planes[eye][4];
+        e.hudless=nullptr;check(!valid(),"UIR refuses missing HUDless in either eye");e.hudless=&planes[eye][3];
+        e.hudless=e.ui=nullptr;check(!valid(),"UIR refuses a whole missing auxiliary pair in either eye");
+        e.hudless=&planes[eye][3];e.ui=&planes[eye][4];
+        for(unsigned plane:{0u,1u,2u,3u,4u}){
+            auto& resource=planes[eye][plane];const auto original=resource.desc;
+            resource.desc.Width/=2;check(!valid(),"every eye plane rejects the wrong width");resource.desc=original;
+            resource.desc.Height/=2;check(!valid(),"every eye plane rejects the wrong height");resource.desc=original;
+            resource.desc.DepthOrArraySize=2;check(!valid(),"array layers are not full-eye plane inputs");resource.desc=original;
+            resource.desc.MipLevels=2;check(!valid(),"mipped inputs are refused");resource.desc=original;
+            resource.desc.SampleDesc.Count=2;check(!valid(),"multisampled inputs are refused");resource.desc=original;
+            resource.desc.Format=DXGI_FORMAT_R8_UNORM;check(!valid(),"incorrect input formats are refused");resource.desc=original;
+            resource.desc.Flags=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+            check(!valid(),"non-readable eye planes are refused");resource.desc=original;
+            resource.device=otherIdentity.device();check(!valid(),"every input must belong to the backend device");
+            resource.device=identity.device();
+        }
+        e.ui=e.hudless;check(!valid(),"HUDless and UI cannot alias");e.ui=&planes[eye][4];
+        e.hudless=e.color;check(!valid(),"full-color and HUDless cannot alias");e.hudless=&planes[eye][3];
+        e.ui=e.color;check(!valid(),"full-color and UI cannot alias");e.ui=&planes[eye][4];
+    }
+    input.eyes[1].ui=input.eyes[0].ui;check(!valid(),"eyes cannot share the same UI plane");input.eyes[1].ui=&planes[1][4];
+    input.eyes[1].hudless=input.eyes[0].hudless;check(!valid(),"eyes cannot share the same HUDless plane");input.eyes[1].hudless=&planes[1][3];
+    producer.device=otherIdentity.device();check(!valid(),"producer fence device ownership remains mandatory");producer.device=identity.device();
+    producer.Signal(UINT64_MAX);check(!valid(),"removed producer fence remains invalid");producer.Signal(0);
+    input.pairedFullEyeGuides=false;check(!valid(),"UIR does not bypass full-eye source pairing");input.pairedFullEyeGuides=true;
+    config.uiRecomposition=false;check(!valid(),"legacy mode still refuses auxiliary UIR inputs");
+    for(auto& eye:input.eyes)eye.hudless=eye.ui=nullptr;
+    check(valid(),"legacy full-color input remains valid with no auxiliary planes");
+    input.eyes[1].camera.cameraNear=0;check(!valid(),"legacy camera validation is retained");
+}
 void contextPathLifetime() {
     using namespace edvr;
     FrameGenerationNgxInit init;init.privateNgxDevice=false;init.ngxAlreadyInitialized=true;
@@ -234,8 +324,9 @@ void qualificationRetirement() {
     using namespace edvr;
     using Fault = FrameGenerationNgxQualificationFixture::Fault;
     ObservedFence evaluation, readback;
+    unsigned multiplier=2;
     const auto observe = [&](Fault fault = Fault::None) {
-        return FrameGenerationNgx::testQualificationReset(&evaluation, &readback, {fault});
+        return FrameGenerationNgx::testQualificationReset(&evaluation, &readback, {fault,multiplier});
     };
     const auto refused = [](const FrameGenerationNgxQualificationObservation& result) {
         return !result.reset && result.sequence == 12 && result.history == 8 &&
@@ -272,6 +363,23 @@ void qualificationRetirement() {
     const uint32_t expected = fg_ngx::kResetFirstSource | fg_ngx::kResetCaller | fg_ngx::kResetGenerationChanged;
     check(ready.firstLiveResetReasons == expected,
         "the next real sequence may start below the synthetic sequence and receives native reset flags");
+    for(multiplier=2;multiplier<=kNativeFgMaxMultiplier;++multiplier){
+        const auto allPhases=observe();
+        check(allPhases.reset&&allPhases.repeatRefused&&allPhases.preservedSlots&&allPhases.retiredInputs&&
+            allPhases.completed==2&&allPhases.firstLiveResetReasons==expected,
+            "every supported multiplier resets only after its complete registered readback");
+        for(const auto fault:{Fault::WrongOwner,Fault::WrongEvaluation,Fault::WrongSequence,Fault::WrongGeneration,
+            Fault::ReusedSlot,Fault::Expired,Fault::PinnedLatest,Fault::PinnedEarlier,Fault::Unsafe,
+            Fault::MissingReadback,Fault::WrongCount,Fault::MissingLeftPhase,Fault::MissingRightPhase,
+            Fault::ExtraPhase,Fault::DisabledRecomposition})
+            check(refused(observe(fault)),"extended multipliers preserve every ownership and complete-phase reset guard");
+        evaluation.Signal(6);check(refused(observe()),"all phases still require terminal evaluation completion");evaluation.Signal(7);
+        readback.Signal(3);check(refused(observe()),"all phase copies must complete before reset");readback.Signal(4);
+    }
+    for(const auto invalid:{0u,1u,kNativeFgMaxMultiplier+1,UINT_MAX}){
+        multiplier=invalid;
+        check(refused(observe()),"invalid multipliers cannot authorize a qualification reset");
+    }
 }
 struct FlagTrace {unsigned initializations[2]{};uintptr_t pointer[2][edvr::fg_ngx::kMaxGenerated]{};bool allAllowed=true;};
 FlagTrace recordFlags(bool shared,bool reused,int leftWrite,int rightWrite,bool laterTrue=false,unsigned multiplier=4){
@@ -343,20 +451,25 @@ int main(){
     check(!coldProbe.contextInitialized&&!coldProbe.knownMaximumMultiplier,
         "capability probe without a device or context ownership stays unknown");
 #ifdef EDVR_HAVE_NGX
-    contextPathLifetime();capabilityProbe();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();
+    contextPathLifetime();capabilityProbe();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();recompositionGuides();
+    DeviceIdentity initDevice;
+    capabilityFixture=true;capabilityResult=fail;returnCapabilityParameters=false;
     for (const auto mode : {FrameGenerationNgxCreationMode::GenericScratchQuery,
                            FrameGenerationNgxCreationMode::OfficialFgHelper}) {
         FrameGenerationNgx backend;
         FrameGenerationNgxInit init;
-        init.device = reinterpret_cast<ID3D12Device*>(uintptr_t(1));
+        init.device = initDevice.device();
         init.width = init.guideWidth = 1280; init.height = init.guideHeight = 720;
         init.featureDirectory = init.dataDirectory = L".";
         init.ngxAlreadyInitialized = true; init.creationMode = mode; init.uiRecomposition = true;
         const auto priorAllocations = allocationCalls, priorPaths = pathCalls;
-        check(!backend.initialize(init) && backend.status().failure == FrameGenerationNgxFailure::InvalidConfiguration &&
+        const auto priorQueries=capabilityCalls;
+        check(!backend.initialize(init) && backend.status().failure == FrameGenerationNgxFailure::Capability &&
+            capabilityCalls==priorQueries+1&&
             allocationCalls == priorAllocations && pathCalls == priorPaths && backend.drain(0),
-            "public initialization rejects UI recomposition before touching a device or NGX context");
+            "public UIR initialization reaches capability qualification and preserves a real capability failure");
     }
+    capabilityFixture=false;capabilityResult=NVSDK_NGX_Result_Success;returnCapabilityParameters=true;
 #endif
     check(generatedCount(2)==1&&generatedCount(3)==2&&generatedCount(4)==3&&generatedCount(5)==4&&generatedCount(6)==5&&
         generatedCount(kNativeFgMaxMultiplier)==kNativeFgMaxMultiplier-1&&
@@ -441,20 +554,55 @@ int main(){
     recompositionEye.hudless=reinterpret_cast<ID3D12Resource*>(6);
     beforeRecomposition=evaluations;
     check(!frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,&recompositionEye)&&evaluations==beforeRecomposition,
-        "paired HUD-less and UI inputs are refused before NGX evaluation");
-    // Rejected inputs cannot seed SDK state; exercise reuse of stale bindings explicitly.
+        "legacy mode refuses paired HUDless/UI inputs before NGX evaluation");
+    beforeRecomposition=evaluations;
+    check(!frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,nullptr,true)&&evaluations==beforeRecomposition,
+        "enabled UIR refuses an absent auxiliary pair before NGX evaluation");
+    for(unsigned eye=0;eye<2;++eye){
+        recompositionEye.hudless=reinterpret_cast<ID3D12Resource*>(uintptr_t(6+eye*2));
+        recompositionEye.ui=reinterpret_cast<ID3D12Resource*>(uintptr_t(7+eye*2));
+        for(unsigned multiplier=2;multiplier<=kNativeFgMaxMultiplier;++multiplier)
+            for(unsigned phase=1;phase<multiplier;++phase){
+                check(frameGenerationNgxTestEvaluation(multiplier,phase,&p,&storage,nullptr,nullptr,&recompositionEye,true),
+                    "UIR reaches the official adapter for both eyes and every supported generated phase");
+                check(p.pointers[NVSDK_NGX_DLSSG_Parameter_HUDLess]==recompositionEye.hudless&&
+                    p.pointers[NVSDK_NGX_DLSSG_Parameter_UI]==recompositionEye.ui&&
+                    p.pointers[NVSDK_NGX_DLSSG_Parameter_UIAlpha]==nullptr&&
+                    p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameCount]==multiplier-1&&
+                    p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex]==phase,
+                    "UIR binds the current eye's auxiliary resources without altering the configured phase");
+            }
+        recompositionEye.ui=nullptr;beforeRecomposition=evaluations;
+        check(!frameGenerationNgxTestEvaluation(6,5,&p,&storage,nullptr,nullptr,&recompositionEye,true)&&evaluations==beforeRecomposition,
+            "UIR rejects a HUDless-only pair even at the final 6x phase");
+        recompositionEye.ui=reinterpret_cast<ID3D12Resource*>(uintptr_t(7+eye*2));recompositionEye.hudless=nullptr;
+        check(!frameGenerationNgxTestEvaluation(6,5,&p,&storage,nullptr,nullptr,&recompositionEye,true)&&evaluations==beforeRecomposition,
+            "UIR rejects a UI-only pair even at the final 6x phase");
+    }
+    check(p.ui[NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth]==1280&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight]==720&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]==1280&&p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight]==720&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]==1280&&p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectHeight]==720&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth]==640&&p.ui[NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight]==360&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_MVecsSubrectWidth]==640&&p.ui[NVSDK_NGX_DLSSG_Parameter_MVecsSubrectHeight]==360,
+        "UIR uses full-color auxiliary subrects independently of lower resolution guides");
+    // Exercise reuse after a real UIR binding, including stale alpha and bases.
     p.pointers[NVSDK_NGX_DLSSG_Parameter_HUDLess]=recompositionEye.hudless;
     p.pointers[NVSDK_NGX_DLSSG_Parameter_UI]=recompositionEye.ui;
     p.pointers[NVSDK_NGX_DLSSG_Parameter_UIAlpha]=reinterpret_cast<void*>(8);
     p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]=p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]=1280;
     p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight]=p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectHeight]=720;
     storage.hudLessSubrectSize={1280,720};storage.uiSubrectSize={1280,720};
+    storage.hudLessSubrectBase={7,9};storage.uiSubrectBase={11,13};
     check(frameGenerationNgxTestEvaluation(2,1,&p,&storage)&&
         p.pointers[NVSDK_NGX_DLSSG_Parameter_HUDLess]==nullptr&&p.pointers[NVSDK_NGX_DLSSG_Parameter_UI]==nullptr&&
         p.pointers[NVSDK_NGX_DLSSG_Parameter_UIAlpha]==nullptr&&
         p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight]==0&&
         p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectHeight]==0,
         "world-only evaluation clears optional UI resources and extents");
+    check(p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY]==0&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY]==0,
+        "legacy evaluation clears stale auxiliary subrect origins");
     for(unsigned index=1;index<=2;++index){
         check(frameGenerationNgxTestEvaluation(3,index,&p,&storage),"3x indexed evaluation succeeds");
         check(p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameCount]==2&&p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex]==index,
@@ -516,13 +664,14 @@ int main(){
     for(const auto mode:creationModes){
         allocationCalls=scratchCalls=createCalls=0;
         trace=FrameGenerationNgx::testFeaturePreparation(0,mode,true);
-        check(trace.failed&&trace.failure==FrameGenerationNgxFailure::InvalidConfiguration,
+        check(!trace.failed&&trace.creation[0].handleReturned&&
+            p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]==1,
             mode==FrameGenerationNgxCreationMode::GenericScratchQuery?
-                "generic feature creation refuses requested UI recomposition":
-                "official helper feature creation refuses requested UI recomposition");
-        check(allocationCalls==0&&scratchCalls==0&&createCalls==0&&!trace.creation[0].scratchCalled&&
-            !trace.creation[0].createCalled&&!trace.creation[0].handleReturned,
-            "rejected UI recomposition never allocates parameters, queries scratch or creates a feature");
+                "generic feature creation explicitly enables requested UI recomposition":
+                "official helper feature creation explicitly enables requested UI recomposition");
+        check(allocationCalls==1&&createCalls==1&&trace.creation[0].createCalled&&
+            scratchCalls==(mode==FrameGenerationNgxCreationMode::GenericScratchQuery?1u:0u),
+            "UI recomposition preserves each creation route's scratch-query contract");
     }
     createResult=NVSDK_NGX_Result_FAIL_ScratchBufferTooSmall;scratchCalls=createCalls=0;
     trace=FrameGenerationNgx::testFeaturePreparation(0,FrameGenerationNgxCreationMode::OfficialFgHelper);
@@ -598,7 +747,8 @@ int main(){
         !refused.generatedCount&&refused.poll()==FrameGenerationNgxCompletion::Empty,
         "SDK-absent submit publishes no pixels or GPU ownership");
     check(input.inputLease.use_count()==1,"SDK-absent backend never retains producer input");
-    check(!untouched.recordQualificationReadback({}, reinterpret_cast<ID3D12Fence*>(1), 1) &&
+    const uint32_t copiedPhaseMasks[2]{2,2};
+    check(!untouched.recordQualificationReadback({}, reinterpret_cast<ID3D12Fence*>(1), 1,copiedPhaseMasks) &&
         !untouched.resetAfterQualification({}), "SDK-absent backend refuses all qualification receipts");
     check(untouched.collect()&&untouched.drain(5000),"unavailable backend has no resources to drain");
     std::printf("FG NGX CPU checks=%u failures=%u NGX_SDK=absent adapter_checks=unavailable NGX=0 GPU=0 driver=0 OpenXR=0\n",checks,failures);

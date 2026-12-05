@@ -1946,14 +1946,14 @@ static void testFgInputCaptureOnce(Rig& rig, Config& cfg) {
     tick();
     check(edvr::g_probeEyeRuns == initial, "FG source capture: existing generated totals alone do not trigger a run");
     ++status.generatedFrames; tick();
-    check(edvr::g_probeEyeRuns == initial + 1, "FG source capture: new generated delivery requests the existing eye run once");
+    check(edvr::g_probeEyeRuns == initial, "UI recomposition: new generated delivery does not automatically request an eye capture");
     status.fgEnabled = false; tick();
     status.fgEnabled = true; tick();
     ++status.generatedFrames; tick();
-    check(edvr::g_probeEyeRuns == initial + 1, "FG source capture: repeated Auto activations cannot request more GPU captures");
+    check(edvr::g_probeEyeRuns == initial, "UI recomposition: repeated Auto activations do not request GPU captures");
     ++status.generation; tick();
     ++status.generatedFrames; tick();
-    check(edvr::g_probeEyeRuns == initial + 2, "FG source capture: a new runtime generation receives its own single allowance");
+    check(edvr::g_probeEyeRuns == initial, "UI recomposition: a new runtime generation does not arm diagnostic captures");
     status = {};
     uiLayerShutdown();
     g_stubs = saved;

@@ -17,7 +17,7 @@ constexpr unsigned kPlanes = 5;
 constexpr unsigned kRows = 2;
 constexpr unsigned kSourceFrames = 12;
 constexpr unsigned kWarmupFrames = 4;
-constexpr unsigned kRequiredMidpoints = 2;
+constexpr unsigned kRequiredPhaseSets = 2;
 constexpr auto kColor = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT kFormats[kPlanes] = {
     kColor, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, kColor, kColor
@@ -46,26 +46,26 @@ struct FixtureGpu {
     unsigned descriptorStride = 0, rowPitch = 0;
     uint64_t rowStride = 0, readbackBytes = 0;
 
-    uint64_t offset(unsigned eye, unsigned row) const noexcept {
-        return (eye * kRows + row) * rowStride;
+    uint64_t offset(unsigned phase, unsigned eye, unsigned row) const noexcept {
+        return (uint64_t(phase) * kEyes * kRows + eye * kRows + row) * rowStride;
     }
 };
 
 FrameGenerationQualificationResult result(Verdict verdict, Reason reason,
-    unsigned passingMidpoints = 0) noexcept {
+    unsigned passingPhaseSets = 0) noexcept {
     FrameGenerationQualificationResult out;
     out.verdict = verdict;
     out.reason = reason;
-    out.passingMidpoints = passingMidpoints;
+    out.passingPhaseSets = passingPhaseSets;
     return out;
 }
 
 FrameGenerationQualificationResult quarantine(std::unique_ptr<FixtureGpu>& gpu,
-    unsigned passingMidpoints) noexcept {
+    unsigned passingPhaseSets) noexcept {
     // A possibly queued read or write still references these exact objects.
     // Retain the preallocated owner even if a new allocation would fail now.
     static_cast<void>(gpu.release());
-    return result(Verdict::Unsafe, Reason::Quarantined, passingMidpoints);
+    return result(Verdict::Unsafe, Reason::Quarantined, passingPhaseSets);
 }
 
 bool waitFence(ID3D12Fence& fence, uint64_t value, const Deadline& deadline,
@@ -85,8 +85,9 @@ bool waitFence(ID3D12Fence& fence, uint64_t value, const Deadline& deadline,
 bool supported(const FrameGenerationNgxStatus& status, const FrameGenerationNgxInit& init,
     const FrameGenerationQualificationLimits& limits) noexcept {
     return status.initialized && status.available && !status.failed && !status.quarantined &&
-        status.failure == FrameGenerationNgxFailure::None && !status.submitted && status.maximumGenerated >= 1 &&
-        status.requestedMultiplier == 2 && init.multiplier == 2 && init.uiRecomposition &&
+        status.failure == FrameGenerationNgxFailure::None && !status.submitted &&
+        nativeFgFixedMultiplier(init.multiplier) && status.requestedMultiplier == init.multiplier &&
+        status.maximumGenerated >= fg_ngx::generatedCount(init.multiplier) && init.uiRecomposition &&
         status.creationMode == FrameGenerationNgxCreationMode::OfficialFgHelper &&
         init.creationMode == status.creationMode &&
         status.suppressionLayout == FrameGenerationNgxSuppressionLayout::SharedNativePair &&
@@ -127,7 +128,7 @@ bool allocate(FixtureGpu& gpu, const FrameGenerationNgxInit& init,
         ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
     gpu.rowStride = (uint64_t(gpu.rowPitch) + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1u) &
         ~(uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) - 1u);
-    gpu.readbackBytes = kEyes * kRows * gpu.rowStride;
+    gpu.readbackBytes = uint64_t(fg_ngx::generatedCount(init.multiplier)) * kEyes * kRows * gpu.rowStride;
     D3D12_RESOURCE_DESC readback{};
     readback.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     readback.Width = gpu.readbackBytes;
@@ -234,15 +235,26 @@ FrameGenerationNgxInput describeSource(const FixtureGpu& gpu, unsigned frame,
 }
 
 bool recordReadback(FixtureGpu& gpu, const FrameGenerationNgxInit& init,
-    fg_fixture::HudFixture fixture) noexcept {
-    if (!gpu.ticket.evaluationSucceeded || !gpu.ticket.uiRecomposed || gpu.ticket.generatedCount != 1 ||
-        !gpu.ticket.generated[0][0] || !gpu.ticket.generated[1][0] ||
-        gpu.ticket.generated[0][0] == gpu.ticket.generated[1][0] || !begin(gpu)) return false;
-    for (unsigned eye = 0; eye < kEyes; ++eye) {
-        auto* generated = gpu.ticket.generated[eye][0];
+    fg_fixture::HudFixture fixture, uint32_t (&copiedPhaseMasks)[kEyes]) noexcept {
+    copiedPhaseMasks[0] = copiedPhaseMasks[1] = 0;
+    const auto count = fg_ngx::generatedCount(init.multiplier);
+    if (!count || !gpu.ticket.evaluationSucceeded || !gpu.ticket.uiRecomposed ||
+        gpu.ticket.generatedCount != count) return false;
+    for (unsigned phase = 0; phase < count; ++phase) for (unsigned eye = 0; eye < kEyes; ++eye) {
+        auto* generated = gpu.ticket.generated[eye][phase];
+        if (!generated) return false;
         const auto desc = generated->GetDesc();
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != init.width ||
-            desc.Height != init.height || desc.Format != kColor || desc.SampleDesc.Count != 1) return false;
+            desc.Height != init.height || desc.Format != kColor || desc.SampleDesc.Count != 1 ||
+            desc.DepthOrArraySize != 1 || desc.MipLevels != 1) return false;
+        for (unsigned earlier = 0; earlier <= phase; ++earlier)
+            for (unsigned other = 0; other < kEyes; ++other)
+                if ((earlier < phase || other < eye) && generated == gpu.ticket.generated[other][earlier])
+                    return false;
+    }
+    if (!begin(gpu)) return false;
+    for (unsigned phase = 0; phase < count; ++phase) for (unsigned eye = 0; eye < kEyes; ++eye) {
+        auto* generated = gpu.ticket.generated[eye][phase];
         transition(*gpu.list.Get(), generated, gpu.ticket.outputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION source{};
         source.pResource = generated;
@@ -252,12 +264,13 @@ bool recordReadback(FixtureGpu& gpu, const FrameGenerationNgxInit& init,
             D3D12_TEXTURE_COPY_LOCATION destination{};
             destination.pResource = gpu.readback.Get();
             destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            destination.PlacedFootprint.Offset = gpu.offset(eye, row);
+            destination.PlacedFootprint.Offset = gpu.offset(phase, eye, row);
             destination.PlacedFootprint.Footprint = {kColor, init.width, 1, 1, gpu.rowPitch};
             const D3D12_BOX box{0, y, 0, init.width, y + 1, 1};
             gpu.list->CopyTextureRegion(&destination, 0, 0, 0, &source, &box);
         }
         transition(*gpu.list.Get(), generated, D3D12_RESOURCE_STATE_COPY_SOURCE, gpu.ticket.outputState);
+        copiedPhaseMasks[eye] |= uint32_t(1) << (phase + 1);
     }
     return SUCCEEDED(gpu.list->Close());
 }
@@ -277,19 +290,21 @@ bool observe(FixtureGpu& gpu, const FrameGenerationNgxInit& init, unsigned frame
     const D3D12_RANGE read{0, SIZE_T(gpu.readbackBytes)};
     if (FAILED(gpu.readback->Map(0, &read, &mapped)) || !mapped) return false;
     const auto* bytes = static_cast<const uint8_t*>(mapped);
-    const fg_fixture::EyeReadbackRows rows[kEyes] = {
-        {bytes + gpu.offset(0, 0), bytes + gpu.offset(0, 1)},
-        {bytes + gpu.offset(1, 0), bytes + gpu.offset(1, 1)}
-    };
-    pixels = fg_fixture::observeStereoMidpoint(rows, init.width, frame, fixture, views);
+    pixels = {};
+    bool observed = true;
+    fg_fixture::EdgeMeasurement previous[kEyes]{};
+    for (unsigned phase = 0; phase < fg_ngx::generatedCount(init.multiplier); ++phase) {
+        const fg_fixture::EyeReadbackRows rows[kEyes] = {
+            {bytes + gpu.offset(phase, 0, 0), bytes + gpu.offset(phase, 0, 1)},
+            {bytes + gpu.offset(phase, 1, 0), bytes + gpu.offset(phase, 1, 1)}
+        };
+        const auto sample = fg_fixture::observeStereoPhase(rows, init.width, frame, fixture, views,
+            phase + 1, init.multiplier, previous);
+        if (!pixels.appendPhase(sample)) { observed = false; break; }
+    }
     const D3D12_RANGE written{0, 0};
     gpu.readback->Unmap(0, &written);
-    return true;
-}
-
-bool bilateral(const fg_recomposition::StereoReadback& pixels, unsigned covered) noexcept {
-    return pixels.eligibleEyes == 3 && pixels.translatedEyes == 3 && pixels.worldEyes == 3 &&
-        pixels.hudEyes == covered && pixels.throughHudEyes == covered && pixels.neutralEyes == (3u ^ covered);
+    return observed;
 }
 } // namespace
 
@@ -307,7 +322,7 @@ FrameGenerationQualificationResult qualifyFrameGeneration(FrameGenerationNgx& ba
     if (!allocate(*gpu, init, limits.fixtureBytes, deadline))
         return result(Verdict::Unverified, deadline.spent() ? Reason::Budget : Reason::Allocation);
 
-    const auto fixture = limits.neutralRightEye ? fg_fixture::HudFixture::Neutral : fg_fixture::HudFixture::Opaque;
+    const auto fixture = limits.neutralRightEye ? fg_fixture::HudFixture::Neutral : fg_fixture::HudFixture::Alpha;
     const unsigned covered = limits.neutralRightEye ? 1u : 3u;
     unsigned verified = 0;
     for (unsigned frame = 1; frame <= kSourceFrames; ++frame) {
@@ -345,13 +360,14 @@ FrameGenerationQualificationResult qualifyFrameGeneration(FrameGenerationNgx& ba
             continue;
         }
         if (deadline.spent()) return result(Verdict::Unverified, Reason::Budget, verified);
-        if (!recordReadback(*gpu, init, fixture))
+        uint32_t copiedPhaseMasks[kEyes]{};
+        if (!recordReadback(*gpu, init, fixture, copiedPhaseMasks))
             return result(Verdict::Unverified, Reason::Readback, verified);
         if (FAILED(gpu->queue->Wait(gpu->ticket.completionFence, gpu->ticket.completionValue)))
             return quarantine(gpu, verified);
         if (!execute(*gpu, *gpu->readbackFence.Get(), frame)) return quarantine(gpu, verified);
 
-        auto receipt = backend.recordQualificationReadback(gpu->ticket, gpu->readbackFence.Get(), frame);
+        auto receipt = backend.recordQualificationReadback(gpu->ticket, gpu->readbackFence.Get(), frame, copiedPhaseMasks);
         if (!waitFence(*gpu->readbackFence.Get(), frame, deadline, completed)) return quarantine(gpu, verified);
         if (deadline.spent()) return result(Verdict::Unverified, Reason::Budget, verified);
         fg_recomposition::StereoReadback pixels;
@@ -362,8 +378,8 @@ FrameGenerationQualificationResult qualifyFrameGeneration(FrameGenerationNgx& ba
         if (!receipt) return result(Verdict::Unverified, Reason::Registration, verified);
         if (!mapped) return result(Verdict::Unverified, Reason::Readback, verified);
 
-        const bool passed = bilateral(pixels, covered);
-        if (passed && ++verified < kRequiredMidpoints) continue;
+        const bool passed = pixels.passes(init.multiplier, covered);
+        if (passed && ++verified < kRequiredPhaseSets) continue;
         auto out = result(passed ? Verdict::Passed : Verdict::Unverified,
             passed ? Reason::Verified : Reason::Pixels, verified);
         out.pixels = pixels;

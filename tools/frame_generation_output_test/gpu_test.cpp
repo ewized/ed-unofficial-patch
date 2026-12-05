@@ -206,6 +206,13 @@ void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3
     std::vector<ComPtr<IUnknown>>& keepAlive) {
     const auto initialOwners = captured.use_count();
     const auto initialStatus = output.status();
+    FrameGenerationOutputUi colored[] = {ui[0],ui[1]};colored[0].useMult=true;
+    const auto unrepresentable=output.prepareRecomposition(captured,colored,source);
+    check(!unrepresentable.accepted && !unrepresentable.lease &&
+        output.status().failure==FrameGenerationOutputFailure::InvalidMetadata &&
+        output.status().recompositionSubmitted==initialStatus.recompositionSubmitted &&
+        captured.use_count()==initialOwners,
+        "colored multiply cannot enter the scalar-alpha NVIDIA UI contract or submit GPU work");
     check(captured->producerFence()->GetCompletedValue() < captured->producerValue(),
         "the real producer queue is blocked ahead of source publication");
     FrameGenerationRecompositionTicket tickets[3];
@@ -309,19 +316,19 @@ void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3
         const auto nativeHud = filterHud(x, y, eye == 0, [&](unsigned sx, unsigned sy) {
             return eye == 0 ? layer(eye, sx, sy, true) : emptyLayer;
         });
-        const auto mult = filterHud(x, y, eye == 0, [&](unsigned sx, unsigned) {
-            return eye == 0 ? multiplyAt(eye, sx, true) : emptyMultiply;
-        });
-        const bool covered = nativeHud != FilteredPixel{0, 0, 0, 255} || mult != FilteredPixel{255, 255, 255, 255};
+        const auto mult = emptyMultiply;
         check(std::memcmp(hudless, scene.data(), sizeof(scene)) == 0, "borrowed HUD-less is the exact stereo world");
         for (unsigned c = 0; c < 3; ++c) {
             const float expected = nativeHud[c] + scene[c] * nativeHud[3] * mult[c] / (255.f * 255.f);
             check(std::abs(int(color[c]) - int(std::lround(expected))) <= 1, "full native color uses the shared supersampled blend");
-            check(coverage[c] == (covered ? color[c] : 0),
-                "opaque coverage preserves exact native blend and translucent backing");
+            check(std::abs(int(coverage[c])-int(std::lround(nativeHud[c])))<=1,
+                "NVIDIA UI RGB contains the filtered native HUD with no world backing");
+            const float recomposed=coverage[c]+scene[c]*(1.f-coverage[3]/255.f);
+            check(std::abs(int(color[c])-int(std::lround(recomposed)))<=1,
+                "NVIDIA premultiplied UI blending reproduces the complete native color");
         }
-        check(color[3] == scene[3] && coverage[3] == (covered ? 255 : 0),
-            "native alpha preserved, opaque on covered texels and exact transparent peer");
+        check(color[3] == scene[3] && std::abs(int(coverage[3])-int(std::lround(255-nativeHud[3])))<=1,
+            "NVIDIA UI opacity is one minus native transmittance, with exact transparent peer");
     }
     const D3D12_RANGE noWrites{}; readback->Unmap(0, &noWrites);
     for (auto& ticket : tickets) ticket = {};
@@ -423,8 +430,8 @@ void run() {
             const bool supersampled = supersampledHud(route, e), empty = emptyHud(route, e);
             const unsigned hudWidth = supersampled ? supersampledWidth : width;
             const unsigned hudHeight = supersampled ? supersampledHeight : height;
-            const unsigned multWidth = e == 0 && !alphaRoute(route) ? hudWidth : width;
-            const unsigned multHeight = e == 0 && !alphaRoute(route) ? hudHeight : height;
+            const unsigned multWidth = e == 0 && route != 4 && !alphaRoute(route) ? hudWidth : width;
+            const unsigned multHeight = e == 0 && route != 4 && !alphaRoute(route) ? hudHeight : height;
             std::vector<Pixel> colors(width * height), layers(hudWidth * hudHeight);
             std::vector<Pixel> mults(multWidth * multHeight, emptyMultiply);
             for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x)
@@ -457,7 +464,7 @@ void run() {
             for (auto& eye : source.previous.views) eye.position[0] -= .03f;
         if (translated)
             for (auto& eye : source.previous.views) eye.position[0] -= .025f;
-        FrameGenerationOutputUi ui[2]; ui[0].useMult = alphaRoute(route) ? route >= 25 : route != 11;
+        FrameGenerationOutputUi ui[2]; ui[0].useMult = alphaRoute(route) ? route >= 25 : route != 11 && route != 4;
         ui[1].useMult = route >= 25;
         ui[0].empty = emptyHud(route, 0);
         ui[1].empty = emptyHud(route, 1);
@@ -511,10 +518,11 @@ void run() {
             auto hudBearing = synthetic;
             hudBearing.uiRecomposed = true;
             for (bool seed : {false, true}) {
-                const auto rejected = output->submit(captured, hudBearing, ui, source, seed);
+            auto duplicateHud=source;duplicateHud.independentUiProjection=true;
+            const auto rejected = output->submit(captured, hudBearing, ui, duplicateHud, seed);
                 check(!rejected.accepted && !rejected.unsafe && !output->status().failed &&
                     output->status().failure == FrameGenerationOutputFailure::InvalidMetadata,
-                    "HUD-bearing backend output is refused for generated and native-only routes");
+                    "recomposed backend output cannot also request an independent HUD projection");
             }
             hudBearing.lease.reset();
             const auto rejected = output->submit(captured, hudBearing, ui, source, nativeOnly);
@@ -523,15 +531,6 @@ void run() {
                 "unleased HUD-bearing metadata cannot bypass separate-HUD publication");
         }
         auto ticket = output->submit(captured, synthetic, ui, source,nativeOnly);
-        if (recomposed) {
-            check(!ticket.accepted && !ticket.unsafe &&
-                output->status().failure == FrameGenerationOutputFailure::InvalidMetadata && !output->status().failed,
-                "publisher refuses generated pixels that already contain recomposed HUD");
-            check(captured->retire(synthetic.completionFence, synthetic.completionValue),
-                "rejected HUD-bearing output retires through its completed backend fence");
-            captured.reset();
-            continue;
-        }
         if(route==9) {
             check(!ticket.accepted&&!ticket.unsafe&&output->status().failure==FrameGenerationOutputFailure::Stale&&
                 !output->status().failed,"late fenced stale observation does not publish old pixels or terminally fault the publisher");
@@ -563,7 +562,7 @@ void run() {
         hr(acquired, "acquire actually fenced output"); check(acquired == S_OK && batch.token, "one retained ABI batch transferred");
         check(ticket.exportStatus() == S_FALSE && ticket.acquireBatch(&batch) == S_FALSE, "transferred batch cannot advertise readiness or a second initial token");
         const bool hasGenerated = !nativeOnly && admission == FrameGenerationNgxCompletion::Ready;
-        const bool hasSeparateUi = hasGenerated;
+        const bool hasSeparateUi = hasGenerated && !recomposed;
         check(ticket.generatedCount==(hasGenerated?multiplier-1:0),"internal ticket counts exactly the phases actually submitted");
         check(batch.allocationId!=0,"v5 exports a nonzero allocation-set incarnation");
         if(route==0||route==3||route==5||route==6||route==12||route==13)

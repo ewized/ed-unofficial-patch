@@ -78,21 +78,19 @@ template<class Check> void runFgFpsPreparedCases(Check check,ID3D11Device* devic
     launch_fixture::Fixture fixture(false,&frameApi);auto& h=fixture.host;fixture.fake.shouldRender=true;
     fixture.fake.frameTime=1000000000;
     h.state.setEndFrameObserver(NativeRuntimeHost::observeUiSubmission,&h);h.fgEnabled=true;
-    h.fpsLayerCount=3;h.fpsMaxWidth=2600;h.fpsMaxHeight=1024;
+    h.fpsLayerCount=2;h.fpsMaxWidth=2600;h.fpsMaxHeight=1024;
     for(auto& size:h.sizes){size={XR_TYPE_VIEW_CONFIGURATION_VIEW};size.recommendedImageRectWidth=size.recommendedImageRectHeight=4;
       size.maxImageRectWidth=size.maxImageRectHeight=4;size.maxSwapchainSampleCount=1;}
     const auto api=fgprojection_fixture::dispatch();
     bool ready=fixture.initialized&&h.stereo.initialize(api,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
-      h.fgUiStereo.initialize(api,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
       h.menu.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK&&
-      h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true,true)==S_OK;
-    h.fgUiProjectionAttempted=true;h.fgUiProjectionReady=ready;
+      h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK;
     auto& images=h.frameGeneration.images();
     const auto seed=[&](EyeCapture& capture,unsigned role) {
       if(capture.initialize(device)!=S_OK)return false;
       for(unsigned eye=0;eye<2;++eye) {
-        uint32_t pixels[16];std::fill_n(pixels,16,role==7?0u:0xff203040u+role*0x00030701u+eye*0x00100000u);
-        if(role==7)pixels[5]=eye?0x80402010u:0x80102040u;
+        uint32_t pixels[16];std::fill_n(pixels,16,0xff203040u+role*0x00030701u+eye*0x00100000u);
+        pixels[5]=eye?0xff402010u:0xff102040u;
         D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=4;desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
         desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
         const D3D11_SUBRESOURCE_DATA data{pixels,16,0};ComPtr<ID3D11Texture2D> source;
@@ -105,13 +103,12 @@ template<class Check> void runFgFpsPreparedCases(Check check,ID3D11Device* devic
     // These are actual private copies after the import boundary. The shared
     // resource/fence importer has its own tests; this case starts at rendering.
     if(ready)for(unsigned phase=0;phase<6&&ready;++phase)ready=seed(images.phases[phase],phase);
-    if(ready)ready=seed(images.nativeWorld,6)&&seed(images.nativeUi,7);
-    check(ready,"FG FPS prepared: alpha4 negotiation and real private world/HUD WARP captures");
+    check(ready,"FG FPS prepared: composed V4 negotiation and real private stereo WARP captures");
     if(ready) {
       auto& b=images.metadata;b={sizeof(EdvrFgBatch),EDVR_FG_BATCH_VERSION_5};
       b.generation=h.runtimeGeneration;b.referenceGeneration=h.poses.read().originGeneration;
       b.configGeneration=7;b.historyGeneration=3;b.previousSequence=70;b.currentSequence=71;
-      b.width=b.height=4;b.format=DXGI_FORMAT_R8G8B8A8_UNORM;b.uiFlags=EDVR_FG_UI_NATIVE_ALPHA_PROJECTION;
+      b.width=b.height=4;b.format=DXGI_FORMAT_R8G8B8A8_UNORM;b.uiFlags=0;
       images.ready=true;h.fgConfig=7;h.fgHistory=3;
       const float metresPerPixel=2.f*1.4f/42.f*std::tan(1.1f*.85f*.0174532925f*.5f);
       struct RasterCase {unsigned width,height;bool timeout;};
@@ -150,18 +147,17 @@ template<class Check> void runFgFpsPreparedCases(Check check,ID3D11Device* devic
         const auto kind=phase?edvr::NativePresentationKind::Generated:
           sample==8?edvr::NativePresentationKind::Repeated:edvr::NativePresentationKind::Native;
         check(h.boundary.waitAndBegin()==XR_SUCCESS,"FG FPS prepared: genuine boundary slot before rendering");
-        XrCompositionLayerProjection world{},ui{};bool hasUi=false;
-        const auto drawn=h.fgRenderPrepared(phase,world,hasUi,&ui);
-        check(drawn==XR_SUCCESS&&hasUi&&world.viewCount==2&&ui.viewCount==2&&world.views!=ui.views,
-          "FG FPS prepared: actual rotated render produces distinct persistent world and HUD view arrays");
-        if(drawn!=XR_SUCCESS||!hasUi){h.fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);continue;}
-        check(h.uiSubmissionSequence==b.currentSequence&&h.uiSubmissionTime==b.currentPoseDisplayTime,
-          "FG FPS prepared: actual rendered HUD diagnostic carries native B sequence and pose time");
-        const fgfps_fixture::Projection worldBefore(world),uiBefore(ui);
-        uint32_t pixelsBefore[2][2]{};
+        XrCompositionLayerProjection world{};
+        const auto drawn=h.fgRenderPrepared(phase,world);
+        check(drawn==XR_SUCCESS&&world.viewCount==2,
+          "FG FPS prepared: actual rotated render produces one persistent composed stereo view array");
+        if(drawn!=XR_SUCCESS){h.fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);continue;}
+        check(h.uiSubmissionSequence==0&&h.uiSubmissionTime==0,
+          "FG FPS prepared: composed render carries no separate native-HUD sequence or pose time");
+        const fgfps_fixture::Projection worldBefore(world);
+        uint32_t pixelsBefore[2]{};
         for(unsigned eye=0;eye<2;++eye){
-          pixelsBefore[0][eye]=fgprojection_fixture::pixel(world.views[eye].subImage.swapchain,1,1);
-          pixelsBefore[1][eye]=fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1,1);
+          pixelsBefore[eye]=fgprojection_fixture::pixel(world.views[eye].subImage.swapchain,1,1);
         }
         runtime.failWait=UINT32_MAX;
         if(r.timeout) {
@@ -174,18 +170,18 @@ template<class Check> void runFgFpsPreparedCases(Check check,ID3D11Device* devic
         }
         const auto ends=fgfps_fixture::submissions.size();
         const auto observed=h.uiSubmissionProbe.frames,fpsObserved=h.uiSubmissionProbe.fpsFrames;
-        check(h.fgEndPrepared(&world,kind,nullptr,&ui)==XR_SUCCESS&&fgfps_fixture::submissions.size()==ends+1,
+        check(h.fgEndPrepared(&world,kind)==XR_SUCCESS&&fgfps_fixture::submissions.size()==ends+1,
           "FG FPS prepared: actual FPS snapshot/upload and final xrEndFrame happen once");
         check(h.uiSubmissionProbe.frames==observed+1&&h.uiSubmissionProbe.fpsFrames==fpsObserved+1&&
-          !h.uiSubmissionProbe.invalid&&h.uiSubmissionSequence==b.currentSequence&&h.uiSubmissionTime==b.currentPoseDisplayTime,
-          "FG FPS prepared: real final-dispatch observer records the FPS frame without changing native B identity");
-        check(worldBefore.matches(world)&&uiBefore.matches(ui),
-          "FG FPS prepared: FPS upload preserves both rendered projection headers and every per-eye view byte");
+          !h.uiSubmissionProbe.invalid&&h.uiSubmissionSequence==0&&h.uiSubmissionTime==0,
+          "FG FPS prepared: real final-dispatch observer records FPS with no independent-HUD identity");
+        check(worldBefore.matches(world),
+          "FG FPS prepared: FPS upload preserves the composed projection header and every per-eye view byte");
         if(fgfps_fixture::submissions.size()==ends+1) {
           const auto& submitted=fgfps_fixture::submissions.back();const auto& quad=submitted.fps;
-          check(submitted.layers==3&&submitted.projections==2&&submitted.quads==1&&submitted.lastQuad==2&&
-            worldBefore.matches(submitted.scene[0])&&uiBefore.matches(submitted.scene[1])&&submitted.displayTime==fixture.fake.frameTime,
-            "FG FPS prepared: dispatch receives unchanged rotated world/HUD views, one FPS quad and current display time");
+          check(submitted.layers==2&&submitted.projections==1&&submitted.quads==1&&submitted.lastQuad==1&&
+            worldBefore.matches(submitted.scene[0])&&submitted.displayTime==fixture.fake.frameTime,
+            "FG FPS prepared: dispatch receives one unchanged rotated composed projection, one FPS quad and current display time");
           if(submitted.quads!=1||!quad.subImage.swapchain) {
             runtime.failWait=UINT32_MAX;continue;
           }
@@ -222,9 +218,8 @@ template<class Check> void runFgFpsPreparedCases(Check check,ID3D11Device* devic
             "FG FPS prepared: dispatch's released backing contains the expected current or timeout-retained pixels");
         }
         for(unsigned eye=0;eye<2;++eye)check(
-          fgprojection_fixture::pixel(worldBefore.views[eye].subImage.swapchain,1,1)==pixelsBefore[0][eye]&&
-          fgprojection_fixture::pixel(uiBefore.views[eye].subImage.swapchain,1,1)==pixelsBefore[1][eye],
-          "FG FPS prepared: dynamic FPS upload leaves both eyes' rendered world and HUD pixels intact");
+          fgprojection_fixture::pixel(worldBefore.views[eye].subImage.swapchain,1,1)==pixelsBefore[eye],
+          "FG FPS prepared: dynamic FPS upload leaves both eyes' complete composed pixels intact");
         runtime.failWait=UINT32_MAX;
       }
       check(h.uiSubmissionProbe.frames>0&&h.uiSubmissionProbe.fpsFrames>0&&h.uiSubmissionProbe.fpsImageChanges>0&&
@@ -232,9 +227,9 @@ template<class Check> void runFgFpsPreparedCases(Check check,ID3D11Device* devic
         "FG FPS prepared: active instrumentation counts dynamic raster metadata while VIEW placement and layout remain invariant");
     }
     h.state.setEndFrameObserver(nullptr,nullptr);h.fgEnabled=false;
-    check(h.stereo.drain()==XR_SUCCESS&&h.fgUiStereo.drain()==XR_SUCCESS,"FG FPS prepared: both actual renderers drain before source retirement");
+    check(h.stereo.drain()==XR_SUCCESS,"FG FPS prepared: the actual stereo renderer drains before source retirement");
     if(h.frameGeneration.acquired())check(h.frameGeneration.close(2000)==S_OK,"FG FPS prepared: negotiated provider closes after rendering drains");
-    h.menu.close();check(h.stereo.shutdown()==XR_SUCCESS&&h.fgUiStereo.shutdown()==XR_SUCCESS,"FG FPS prepared: renderer swapchains retire after drain");
+    h.menu.close();check(h.stereo.shutdown()==XR_SUCCESS,"FG FPS prepared: renderer swapchains retire after drain");
   }
   check(runtime.creates==runtime.destroys,"FG FPS prepared: backing tiers survive until drained session teardown");
   fgprojection_fixture::active=previousRuntime;fgbootstrap_fixture::provider=savedProvider;
@@ -249,7 +244,7 @@ template<class Check> void runFgFpsCases(Check check,ID3D11Device* device,ID3D11
     const Dispatch frameApi{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
       launch_fixture::wait,launch_fixture::beginFrame,fgfps_fixture::end};
     launch_fixture::Fixture fixture(false,&frameApi);auto& h=fixture.host;fixture.fake.shouldRender=true;
-    h.fpsLayerCount=3;h.fpsMaxWidth=h.fpsMaxHeight=4;
+    h.fpsLayerCount=2;h.fpsMaxWidth=h.fpsMaxHeight=4;
     for(auto& size:h.sizes){size={XR_TYPE_VIEW_CONFIGURATION_VIEW};size.recommendedImageRectWidth=size.recommendedImageRectHeight=4;
       size.maxImageRectWidth=size.maxImageRectHeight=4;size.maxSwapchainSampleCount=1;}
     const bool initialized=fixture.initialized&&
@@ -272,7 +267,6 @@ template<class Check> void runFgFpsCases(Check check,ID3D11Device* device,ID3D11
           views[eye].subImage.imageRect.extent={4,4};
         }
         XrCompositionLayerProjection world{XR_TYPE_COMPOSITION_LAYER_PROJECTION};world.space=h.local;world.viewCount=2;world.views=views;
-        auto ui=world;ui.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         fgfps_fixture::Sink sink(h,world);FrameBoundary ordinary(h.state,sink);
         const auto submitted=[&](unsigned layers) {
           if(fgfps_fixture::submissions.empty())return false;
@@ -294,8 +288,8 @@ template<class Check> void runFgFpsCases(Check check,ID3D11Device* device,ID3D11
             check(h.seated.setOrigin(origin)==XR_SUCCESS,"FG FPS: translated seated origin admitted");
             h.fgLastPhase=phase;h.fgMultiplier=multiplier;++fixture.fake.frameTime;
             check(h.boundary.waitAndBegin()==XR_SUCCESS&&
-              h.fgEndPrepared(&world,edvr::NativePresentationKind::Generated,nullptr,&ui)==XR_SUCCESS&&submitted(3),
-              "FG FPS: generated world/HUD stereo submits the same quad, pose, distance, crop and eye visibility");
+              h.fgEndPrepared(&world,edvr::NativePresentationKind::Generated)==XR_SUCCESS&&submitted(2),
+              "FG FPS: generated composed stereo submits the same quad, pose, distance, crop and eye visibility");
           }
           ++fixture.fake.frameTime;
           check(h.boundary.waitAndBegin()==XR_SUCCESS&&
@@ -305,14 +299,13 @@ template<class Check> void runFgFpsCases(Check check,ID3D11Device* device,ID3D11
           check(h.boundary.waitAndBegin()==XR_SUCCESS&&
             h.fgEndPrepared(&world,edvr::NativePresentationKind::Repeated)==XR_SUCCESS&&submitted(2),
             "FG FPS: repeated endpoint retains the same readout projection");
-          // The caller chooses complete or split scene presentation. With
-          // split presentation, every content kind must retain the same
-          // FPS slot as generated frames, without moving the quad itself.
+          // Complete native, generated and retained images keep FPS in the
+          // same slot under the same two-layer budget.
           for(auto kind:{edvr::NativePresentationKind::Native,edvr::NativePresentationKind::Generated,
               edvr::NativePresentationKind::Repeated}) {
             ++fixture.fake.frameTime;
-            check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,kind,nullptr,&ui)==XR_SUCCESS&&submitted(3),
-              "FG FPS: uniform split native/generated/repeated layout keeps one unchanged quad at index 2");
+            check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,kind)==XR_SUCCESS&&submitted(2),
+              "FG FPS: uniform composed native/generated/repeated layout keeps one unchanged quad at index 1");
           }
         }
         unsigned fpsChain=UINT32_MAX;
@@ -324,7 +317,7 @@ template<class Check> void runFgFpsCases(Check check,ID3D11Device* device,ID3D11
           "FG FPS: unfinished upload retains the last released raster and its original placement");
         ++fixture.fake.frameTime;
         check(h.boundary.waitAndBegin()==XR_SUCCESS&&
-          h.fgEndPrepared(&world,edvr::NativePresentationKind::Generated,nullptr,&ui)==XR_SUCCESS&&submitted(3),
+          h.fgEndPrepared(&world,edvr::NativePresentationKind::Generated)==XR_SUCCESS&&submitted(2),
           "FG FPS: timeout during generated playback cannot replace quad geometry or duplicate its layer");
         runtime.failWait=UINT32_MAX;
         const auto* recovered=h.fpsOverlay();

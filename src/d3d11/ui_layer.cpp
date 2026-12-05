@@ -15,7 +15,6 @@
 #include "ui_layer.h"
 #include "ui_layer_fg_adapter.h"
 #include "ui_fg_camera_probe.h"
-#include "temporal_pass.h" // existing eye run: raw/model/pre-UI/final ownership evidence
 #include "flat_projection_recipes.h"
 #include "native_timing.h" // presentation counters: copying telemetry never promotes FG output
 #include "vr_camera_census.h" // nativeTemporalHeadPose: announced pose, not a measured HUD camera
@@ -698,7 +697,6 @@ ui_holo_remap::SceneRelief g_sceneRelief;
 ui_fg_camera_probe::Cache g_fgCameraWrites;
 ui_fg_camera_probe::Window g_fgCameraWindow;
 uint64_t g_fgCameraUnknownEye = 0, g_fgCameraMissingWriteSequence = 0;
-uint64_t g_fgInputCaptureGeneration = 0;
 
 void fgCameraProbeTick() {
     if (!detail::g_uiFgDrawOutcomes && !g_fgCameraWindow.active()) return;
@@ -712,15 +710,6 @@ void fgCameraProbeTick() {
     const auto event = g_fgCameraWindow.tick(detail::g_uiFgDrawOutcomes, now, status.generation,
         status.fgEnabled, status.generatedFrames, known && status.activeMultiplier >= 2, known);
     if (event == ui_fg_camera_probe::Event::Armed) {
-        if (g_fgInputCaptureGeneration != status.generation) {
-            // One existing eye run, not one per Auto activation. Its input
-            // and pre-UI images identify which side owns the advert without
-            // changing the user's diagnostic bindings or menu settings.
-            g_fgInputCaptureGeneration = status.generation;
-            Log::get().note("native fg input capture: requesting existing eye run once generation=%llu; raw/model/pre-UI/final images and draw census; no settings changed.",
-                (unsigned long long)status.generation);
-            temporalPassArmEyeDump();
-        }
         g_fgCameraWrites.reset();
         g_fgCameraUnknownEye = g_fgCameraMissingWriteSequence = 0;
         Log::get().note("ui_fg_camera_probe state=armed generation=%llu deadline_owner_ms=%llu max_samples=128 duration_ms=60000 view_float_offset=932 view_floats=12 clip_constant_offset=270 clip_constants=4 reads=cpu_mapped_only actual_camera=unproved advertisement_identity=unknown.",
@@ -8714,7 +8703,6 @@ namespace {
 // -- released, and every creation attempt and format-support answer forgotten, so the next use builds them on the
 // device it is handed. uiLayerShutdown's, and uiLayerDeviceReset's (the flat profile's actual device change).
 void releaseDeviceObjects() {
-    g_fgInputCaptureGeneration = 0;
     g_fgCameraWrites.reset(); // resource identities expire; device reset cannot buy a new sample allowance
     g_fgSceneSafety.reset();
     for (auto& cache : g_fgCaptureCache) cache.resetOwned();

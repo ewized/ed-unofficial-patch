@@ -334,17 +334,23 @@ inline PhaseAssessment assessPhase(const PhaseInput& input, const EdgeMeasuremen
     return out;
 }
 
-// Supply full rows from the same ready, non-suppressed two-eye midpoint.
-// The caller waits for readback completion and applies the warmup policy.
-// Motion metadata comes from painting that exact source pair.
-inline fg_recomposition::StereoReadback observeStereoMidpoint(const EyeReadbackRows (&rows)[2],
-    unsigned width, unsigned frame, HudFixture fixture, const ProbeMotion (&motion)[2]) {
+// Supply full rows from the same ready, non-suppressed two-eye phase i/M.
+// The caller waits for completion and applies warmup. Motion comes from that
+// exact source pair. Optional previous edges track chronological progression.
+inline fg_recomposition::StereoReadback observeStereoPhase(const EyeReadbackRows (&rows)[2],
+    unsigned width, unsigned frame, HudFixture fixture, const ProbeMotion (&motion)[2],
+    unsigned index, unsigned multiplier, EdgeMeasurement* previous = nullptr) {
     fg_recomposition::StereoReadback out;
-    if (width < 256 || width > 16384 || frame < 2 || fixture == HudFixture::None) return out;
+    if (width < 256 || width > 16384 || frame < 2 || fixture == HudFixture::None ||
+        !nativeFgFixedMultiplier(multiplier) || !index || index >= multiplier) return out;
+    out.multiplier = multiplier;
+    out.phaseMask = uint32_t(1) << index;
     for (unsigned eye = 0; eye < 2; ++eye) {
         if (!rows[eye].world || !rows[eye].hud) continue;
         const unsigned bit = 1u << eye;
-        const auto phase = assessPhase({rows[eye], width, frame, eye, 1, 2, fixture, motion[eye].xDelta});
+        const auto phase = assessPhase({rows[eye], width, frame, eye, index, multiplier, fixture, motion[eye].xDelta},
+            previous && index > 1 ? &previous[eye] : nullptr);
+        if (previous) previous[eye] = phase.world;
         out.eligibleEyes |= bit;
         if (phase.translated) out.translatedEyes |= bit;
         if (phase.worldMatches) out.worldEyes |= bit;
@@ -353,5 +359,11 @@ inline fg_recomposition::StereoReadback observeStereoMidpoint(const EyeReadbackR
         if (!phase.covered && phase.clearMatches) out.neutralEyes |= bit;
     }
     return out;
+}
+
+// Keep the single-midpoint utility for opaque/control diagnostic fixtures.
+inline fg_recomposition::StereoReadback observeStereoMidpoint(const EyeReadbackRows (&rows)[2],
+    unsigned width, unsigned frame, HudFixture fixture, const ProbeMotion (&motion)[2]) {
+    return observeStereoPhase(rows, width, frame, fixture, motion, 1, 2);
 }
 } // namespace edvr::fg_fixture

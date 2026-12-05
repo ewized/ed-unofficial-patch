@@ -85,10 +85,11 @@ bool cameraValid(const FrameGenerationCamera& c){
         std::isfinite(c.minRelativeLinearDepthObjectSeparation)&&!c.orthoProjection;
 }
 NVSDK_NGX_Result recordEvaluation(ID3D12GraphicsCommandList* list,NVSDK_NGX_Handle* handle,NVSDK_NGX_Parameter* params,
-    NVSDK_NGX_D3D12_DLSSG_Eval_Params& resources,NVSDK_NGX_DLSSG_Opt_Eval_Params& persistent){
-    // The real HUD is composed after generation. Reject recomposition inputs
-    // at the SDK boundary, including diagnostic callers and stale bindings.
-    if (resources.pHudless || resources.pUI || resources.pUIAlpha)
+    NVSDK_NGX_D3D12_DLSSG_Eval_Params& resources,NVSDK_NGX_DLSSG_Opt_Eval_Params& persistent,
+    bool uiRecomposition){
+    // This integration supplies RGBA UI, never a separate UIAlpha texture.
+    // Match the feature's create-time contract even for diagnostic callers.
+    if (resources.pUIAlpha || bool(resources.pHudless) != uiRecomposition || bool(resources.pUI) != uiRecomposition)
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     // NGX 3749594, nvsdk_ngx_defs_dlssg.h: BackbufferFrameID counts every fully rendered
     // backbuffer, including frames rendered with FG off. We have an XR source sequence
@@ -96,12 +97,18 @@ NVSDK_NGX_Result recordEvaluation(ID3D12GraphicsCommandList* list,NVSDK_NGX_Hand
     return NGX_D3D12_EVALUATE_DLSSG(list,handle,params,&resources,&persistent);
 }
 void sdkRecompositionInputs(const FrameGenerationNgxEye* eye, unsigned width, unsigned height,
+    unsigned guideWidth, unsigned guideHeight,
     NVSDK_NGX_D3D12_DLSSG_Eval_Params& resources, NVSDK_NGX_DLSSG_Opt_Eval_Params& options) {
     resources.pHudless = eye ? eye->hudless : nullptr;
     resources.pUI = eye ? eye->ui : nullptr;
-    const NVSDK_NGX_Dimensions extent{eye ? width : 0u, eye ? height : 0u};
-    options.hudLessSubrectSize = extent;
-    options.uiSubrectSize = extent;
+    resources.pUIAlpha = nullptr;
+    options.backbufferSubrectBase = options.outputInterpSubrectBase = {0, 0};
+    options.backbufferSubrectSize = options.outputInterpSubrectSize = {width, height};
+    options.depthSubrectBase = options.mvecsSubrectBase = {0, 0};
+    options.depthSubrectSize = options.mvecsSubrectSize = {guideWidth, guideHeight};
+    options.hudLessSubrectBase = options.uiSubrectBase = {0, 0};
+    options.hudLessSubrectSize = {resources.pHudless ? width : 0u, resources.pHudless ? height : 0u};
+    options.uiSubrectSize = {resources.pUI ? width : 0u, resources.pUI ? height : 0u};
 }
 // Preserve SDK defaults for resource rectangles, frame indices and options
 // outside ED-UP's measured camera contract. This output lives in the GPU slot.
@@ -218,6 +225,8 @@ struct FrameGenerationNgxQualification {
     std::weak_ptr<FrameGenerationNgxLease> evaluation;
     ComPtr<ID3D12Fence> evaluationFence, readbackFence;
     uint64_t evaluationValue = 0, readbackValue = 0, sequence = 0, history = 0;
+    unsigned generatedCount = 0;
+    uint32_t copiedPhaseMasks[2]{};
 };
 FrameGenerationNgxCompletion FrameGenerationNgxTicket::poll()const noexcept {
     if(!lease)return FrameGenerationNgxCompletion::Empty;
@@ -277,7 +286,6 @@ struct FrameGenerationNgx::Impl {
         status.failure=why;status.lastNgxResult=uint32_t(ngx);status.lastHresult=hr;if(hard)status.failed=true;return false;
     }
     bool prepareFeature(unsigned eye){
-        if (config.uiRecomposition) return fail(FrameGenerationNgxFailure::InvalidConfiguration);
         stage(FrameGenerationNgxInitStage::AllocateParameters,eye);
         auto result=NVSDK_NGX_D3D12_AllocateParameters(&createParams[eye]);
         if(!ok(result)||!createParams[eye])return fail(FrameGenerationNgxFailure::NgxParameters,result);
@@ -288,7 +296,7 @@ struct FrameGenerationNgx::Impl {
         params->Set(NVSDK_NGX_DLSSG_Parameter_InternalWidth,config.guideWidth);params->Set(NVSDK_NGX_DLSSG_Parameter_InternalHeight,config.guideHeight);
         params->Set(NVSDK_NGX_DLSSG_Parameter_DynamicResolution,0u);
         params->Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount,fg_ngx::generatedCount(config.multiplier));params->Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex,1u);
-        params->Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled,0u);
+        params->Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled,unsigned(config.uiRecomposition));
         if(config.creationMode==FrameGenerationNgxCreationMode::GenericScratchQuery){
             stage(FrameGenerationNgxInitStage::ScratchQuery,eye);call.scratchCalled=true;
             size_t scratchBytes=0;result=NVSDK_NGX_D3D12_GetScratchBufferSize(NVSDK_NGX_Feature_FrameGeneration,params,&scratchBytes);
@@ -346,16 +354,22 @@ struct FrameGenerationNgx::Impl {
     bool qualificationHealthy() const noexcept {
         return owner == GetCurrentThreadId() && status.initialized && !status.failed &&
             !status.quarantined && status.failure == FrameGenerationNgxFailure::None &&
-            !cleaned && !unsafePending && config.uiRecomposition && config.multiplier == 2 &&
+            !cleaned && !unsafePending && config.uiRecomposition && nativeFgFixedMultiplier(config.multiplier) &&
             config.suppressionLayout == FrameGenerationNgxSuppressionLayout::SharedNativePair &&
             fence && lastFence && lastSequence && lastGeneration;
     }
-    bool ownsEvaluation(const std::weak_ptr<FrameGenerationNgxLease>& evaluation, uint64_t value) const noexcept {
-        if (value != lastFence) return false;
+    bool ownsEvaluation(const std::weak_ptr<FrameGenerationNgxLease>& evaluation, uint64_t value,
+        unsigned count) const noexcept {
+        if (value != lastFence || !count || count != fg_ngx::generatedCount(config.multiplier)) return false;
         for (const auto& slot : slots)
-            if (slot.lease && slot.value == value && slot.lease->value == value &&
+            if (slot.lease && slot.value == value && slot.lease->value == value && slot.lease->count == count &&
                 !evaluation.owner_before(slot.lease) && !slot.lease.owner_before(evaluation)) return true;
         return false;
+    }
+    bool completeReadback(unsigned count, const uint32_t (&masks)[2]) const noexcept {
+        if (!count || count != fg_ngx::generatedCount(config.multiplier)) return false;
+        const uint32_t phases = ((uint32_t(1) << count) - 1u) << 1;
+        return masks[0] == phases && masks[1] == phases;
     }
     bool resourceValid(ID3D12Resource* resource,unsigned w,unsigned h,DXGI_FORMAT format){
         if(!resource)return false;const auto d=resource->GetDesc();ComPtr<ID3D12Device> actual;
@@ -365,10 +379,15 @@ struct FrameGenerationNgx::Impl {
     bool guidesValid(const FrameGenerationNgxInput& in){
         if(!in.pairedFullEyeGuides||!in.sequence||!in.historyGeneration||!in.producerFence||!in.producerValue||in.producerValue==UINT64_MAX||!in.inputLease)return false;
         if(in.eyes[0].color==in.eyes[1].color||in.eyes[0].depth==in.eyes[1].depth||in.eyes[0].motion==in.eyes[1].motion)return false;
+        if(config.uiRecomposition && (in.eyes[0].hudless==in.eyes[1].hudless || in.eyes[0].ui==in.eyes[1].ui))return false;
         ComPtr<ID3D12Device> producerDevice;
         if(FAILED(in.producerFence->GetDevice(IID_PPV_ARGS(&producerDevice)))||producerDevice.Get()!=device.Get()||in.producerFence->GetCompletedValue()==UINT64_MAX)return false;
         for(const auto& e:in.eyes){
-            if (e.hudless || e.ui) return false;
+            if (config.uiRecomposition) {
+                if (!resourceValid(e.hudless,config.width,config.height,config.colorFormat) ||
+                    !resourceValid(e.ui,config.width,config.height,config.colorFormat) ||
+                    e.color==e.hudless || e.color==e.ui || e.hudless==e.ui) return false;
+            } else if (e.hudless || e.ui) return false;
             const auto md=e.motion?e.motion->GetDesc():D3D12_RESOURCE_DESC{};
             if(!cameraValid(e.camera)||!resourceValid(e.color,config.width,config.height,config.colorFormat)||
                !resourceValid(e.depth,config.guideWidth,config.guideHeight,DXGI_FORMAT_R32_FLOAT)||
@@ -427,7 +446,7 @@ bool FrameGenerationNgx::initialize(const FrameGenerationNgxInit& in){
        (in.creationMode!=FrameGenerationNgxCreationMode::GenericScratchQuery&&in.creationMode!=FrameGenerationNgxCreationMode::OfficialFgHelper)||
        (in.suppressionLayout!=FrameGenerationNgxSuppressionLayout::PrivatePerIndex&&in.suppressionLayout!=FrameGenerationNgxSuppressionLayout::SharedNativePair)||
        (in.colorFormat!=DXGI_FORMAT_R8G8B8A8_UNORM&&in.colorFormat!=DXGI_FORMAT_R16G16B16A16_FLOAT)||
-       !in.featureDirectory||!in.dataDirectory||in.uiRecomposition)return s.fail(FrameGenerationNgxFailure::InvalidConfiguration);
+       !in.featureDirectory||!in.dataDirectory)return s.fail(FrameGenerationNgxFailure::InvalidConfiguration);
     s.device=in.device;
     if(in.privateNgxDevice)s.stage(FrameGenerationNgxInitStage::NgxInitialize);
     const auto capability=queryDeviceCapability(in);
@@ -488,18 +507,17 @@ FrameGenerationNgxTicket FrameGenerationNgx::submit(const FrameGenerationNgxInpu
             if (inputs[k]) transition(slot.list.Get(), inputs[k].Get(), states[k], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         for(unsigned i=0;i<lease.count;++i){
             auto& o=slot.options[e][i];o=sdkCamera(eye.camera);o.multiFrameCount=lease.count;o.multiFrameIndex=i+1;o.reset=reset;
-            o.backbufferSubrectBase={0,0};o.backbufferSubrectSize={s.config.width,s.config.height};o.outputInterpSubrectBase={0,0};o.outputInterpSubrectSize=o.backbufferSubrectSize;
-            o.depthSubrectBase=o.mvecsSubrectBase={0,0};o.depthSubrectSize=o.mvecsSubrectSize={s.config.guideWidth,s.config.guideHeight};
             if(slot.value)transition(slot.list.Get(),lease.outputs[e][i].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             fg_ngx::prepareSuppressionFlag(lease.layout==FrameGenerationNgxSuppressionLayout::SharedNativePair,i,slot.value!=0,
                 [&](fg_ngx::SuppressionState a,fg_ngx::SuppressionState b){transition(slot.list.Get(),lease.disable[e][i].Get(),flagState(a),flagState(b));},
                 [&]{slot.list->CopyBufferRegion(lease.disable[e][i].Get(),0,s.sentinel.Get(),0,4);});
             if(s.scratch[e]){slot.params[e][i]->Set(NVSDK_NGX_Parameter_Scratch,s.scratch[e].Get());slot.params[e][i]->Set(NVSDK_NGX_Parameter_Scratch_SizeInBytes,static_cast<unsigned long long>(s.scratch[e]->GetDesc().Width));}
             NVSDK_NGX_D3D12_DLSSG_Eval_Params resources{};resources.pBackbuffer=eye.color;resources.pDepth=eye.depth;resources.pMVecs=eye.motion;
-            sdkRecompositionInputs(nullptr, s.config.width, s.config.height, resources, o);
+            sdkRecompositionInputs(s.config.uiRecomposition?&eye:nullptr, s.config.width, s.config.height,
+                s.config.guideWidth, s.config.guideHeight, resources, o);
             resources.pOutputInterpFrame=lease.outputs[e][i].Get();resources.pOutputDisableInterpolation=lease.disable[e][i].Get();
             if(s.scratch[e])uavBarrier(slot.list.Get(),s.scratch[e].Get());
-            const auto r=recordEvaluation(slot.list.Get(),s.features[e],slot.params[e][i],resources,o);++s.status.evaluations;
+            const auto r=recordEvaluation(slot.list.Get(),s.features[e],slot.params[e][i],resources,o,s.config.uiRecomposition);++s.status.evaluations;
             lease.evaluationResult[e][i]=uint32_t(r);
             if(s.scratch[e])uavBarrier(slot.list.Get(),s.scratch[e].Get());
             uavBarrier(slot.list.Get(),lease.outputs[e][i].Get());uavBarrier(slot.list.Get(),lease.disable[e][i].Get());
@@ -515,7 +533,7 @@ FrameGenerationNgxTicket FrameGenerationNgx::submit(const FrameGenerationNgxInpu
     ticket.sequence=in.sequence;ticket.generatedCount=lease.count;ticket.historyResetReasons=resetReasons;ticket.lease=slot.lease;
     if(!s.execute(slot.list.Get(),slot.value,in.producerFence,in.producerValue))return ticket;lease.value=slot.value;
     ticket.completionFence=s.fence.Get();ticket.completionValue=slot.value;ticket.evaluationSucceeded=evaluated;
-    ticket.uiRecomposed = false;
+    ticket.uiRecomposed = evaluated && s.config.uiRecomposition;
     for(unsigned e=0;e<2;++e)for(unsigned i=0;i<lease.count;++i)ticket.generated[e][i]=lease.outputs[e][i].Get();
     ++s.status.submitted;if(!evaluated)return ticket;
     s.lastSequence=in.sequence;s.lastGeneration=in.historyGeneration;if(reset)++s.status.resets;s.status.failure=FrameGenerationNgxFailure::None;return ticket;
@@ -527,14 +545,18 @@ bool FrameGenerationNgx::collect()noexcept {
     return s.collect();
 }
 std::shared_ptr<const FrameGenerationNgxQualification> FrameGenerationNgx::recordQualificationReadback(
-    const FrameGenerationNgxTicket& ticket, ID3D12Fence* readback, uint64_t readbackValue) noexcept {
+    const FrameGenerationNgxTicket& ticket, ID3D12Fence* readback, uint64_t readbackValue,
+    const uint32_t (&copiedPhaseMasks)[2]) noexcept {
     if (!impl_ || !readback || !fg_ngx::completed(readbackValue, readbackValue)) return {};
     auto& s = *impl_;
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.qualificationHealthy() || !s.device || readback == s.fence.Get() ||
         ticket.sequence != s.lastSequence || ticket.completionFence != s.fence.Get() ||
-        !ticket.uiRecomposed || !s.ownsEvaluation(ticket.lease, ticket.completionValue) ||
+        !ticket.uiRecomposed || !s.ownsEvaluation(ticket.lease, ticket.completionValue, ticket.generatedCount) ||
+        !s.completeReadback(ticket.generatedCount,copiedPhaseMasks) ||
         ticket.poll() != FrameGenerationNgxCompletion::Ready) return {};
+    for(unsigned eye=0;eye<2;++eye)for(unsigned phase=0;phase<ticket.generatedCount;++phase)
+        if(!ticket.generated[eye][phase] || ticket.generated[eye][phase]!=ticket.lease->outputs[eye][phase].Get())return {};
     ComPtr<ID3D12Device> actual;
     if (FAILED(readback->GetDevice(IID_PPV_ARGS(&actual))) || actual.Get() != s.device.Get() ||
         readback->GetCompletedValue() == UINT64_MAX) return {};
@@ -547,6 +569,8 @@ std::shared_ptr<const FrameGenerationNgxQualification> FrameGenerationNgx::recor
         receipt->readbackValue = readbackValue;
         receipt->sequence = s.lastSequence;
         receipt->history = s.lastGeneration;
+        receipt->generatedCount = ticket.generatedCount;
+        for(unsigned eye=0;eye<2;++eye)receipt->copiedPhaseMasks[eye]=copiedPhaseMasks[eye];
         return receipt;
     } catch (...) { return {}; }
 }
@@ -557,7 +581,8 @@ bool FrameGenerationNgx::resetAfterQualification(
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.qualificationHealthy() || receipt->evaluationFence.Get() != s.fence.Get() ||
         receipt->sequence != s.lastSequence || receipt->history != s.lastGeneration ||
-        !s.ownsEvaluation(receipt->evaluation, receipt->evaluationValue) ||
+        !s.ownsEvaluation(receipt->evaluation, receipt->evaluationValue, receipt->generatedCount) ||
+        !s.completeReadback(receipt->generatedCount,receipt->copiedPhaseMasks) ||
         !receipt->readbackFence || receipt->readbackFence.Get() == s.fence.Get()) return false;
 
     const uint64_t completed = s.fence->GetCompletedValue();
@@ -643,6 +668,8 @@ FrameGenerationNgxQualificationObservation FrameGenerationNgx::testQualification
     local.status.failure = FrameGenerationNgxFailure::None;
     local.status.submitted = 2;
     local.config.uiRecomposition = true;
+    local.config.multiplier = fixture.multiplier;
+    if(fixture.fault==Fault::DisabledRecomposition)local.config.uiRecomposition=false;
     local.config.suppressionLayout = FrameGenerationNgxSuppressionLayout::SharedNativePair;
     local.fence = evaluation;
     local.lastFence = local.nextFence = 7;
@@ -654,6 +681,7 @@ FrameGenerationNgxQualificationObservation FrameGenerationNgx::testQualification
         slot.value = 6u + i;
         slot.lease = std::make_shared<FrameGenerationNgxLease>();
         slot.lease->value = slot.value;
+        slot.lease->count = fg_ngx::generatedCount(fixture.multiplier);
         slot.lease->inputLease = std::make_shared<unsigned>(i);
     }
     auto receipt = std::make_shared<FrameGenerationNgxQualification>();
@@ -664,10 +692,19 @@ FrameGenerationNgxQualificationObservation FrameGenerationNgx::testQualification
     receipt->readbackValue = 4;
     receipt->sequence = local.lastSequence - unsigned(fixture.fault == Fault::WrongSequence);
     receipt->history = local.lastGeneration - unsigned(fixture.fault == Fault::WrongGeneration);
+    receipt->generatedCount = fg_ngx::generatedCount(fixture.multiplier);
+    const unsigned count=receipt->generatedCount;
+    const uint32_t phases=count?((uint32_t(1)<<count)-1u)<<1:0;
+    receipt->copiedPhaseMasks[0]=receipt->copiedPhaseMasks[1]=phases;
+    if(fixture.fault==Fault::WrongCount)++receipt->generatedCount;
+    if(fixture.fault==Fault::MissingLeftPhase)receipt->copiedPhaseMasks[0]&=~(uint32_t(1)<<count);
+    if(fixture.fault==Fault::MissingRightPhase)receipt->copiedPhaseMasks[1]&=~(uint32_t(1)<<count);
+    if(fixture.fault==Fault::ExtraPhase)receipt->copiedPhaseMasks[1]|=1u;
     if (fixture.fault == Fault::ReusedSlot) {
         auto& slot = local.slots[1];
         slot.lease = std::make_shared<FrameGenerationNgxLease>();
         slot.lease->value = slot.value;
+        slot.lease->count = fg_ngx::generatedCount(fixture.multiplier);
         slot.lease->inputLease = std::make_shared<unsigned>(1);
     }
     if (fixture.fault == Fault::Expired) local.slots[0].lease->expired = true;
@@ -698,6 +735,10 @@ FrameGenerationNgxStatus FrameGenerationNgx::testFeaturePreparation(unsigned eye
     if(eye>1){local.fail(FrameGenerationNgxFailure::InvalidConfiguration);return local.status;}
     local.prepareFeature(eye);return local.status;
 }
+bool FrameGenerationNgx::testGuides(const FrameGenerationNgxInit& config,const FrameGenerationNgxInput& input){
+    Impl local;local.config=config;local.device=config.device;
+    return local.guidesValid(input);
+}
 unsigned frameGenerationNgxTestContextPaths(const FrameGenerationNgxInit& init,NVSDK_NGX_Result& result) {
     result=initializeDeviceContext(init);
     unsigned count=0;
@@ -713,15 +754,15 @@ FrameGenerationNgxTicket frameGenerationNgxTestTimedTicket(ID3D12Fence* fence) {
     ticket.lease->submittedMs=0;ticket.lease->timeoutMs=0;
     return ticket;
 }
-bool frameGenerationNgxTestEvaluation(unsigned multiplier,unsigned index,NVSDK_NGX_Parameter* params,NVSDK_NGX_DLSSG_Opt_Eval_Params* persistent,ID3D12Resource* disableOverride,const FrameGenerationCamera* camera,const FrameGenerationNgxEye* source){
+bool frameGenerationNgxTestEvaluation(unsigned multiplier,unsigned index,NVSDK_NGX_Parameter* params,NVSDK_NGX_DLSSG_Opt_Eval_Params* persistent,ID3D12Resource* disableOverride,const FrameGenerationCamera* camera,const FrameGenerationNgxEye* source,bool uiRecomposition){
     const auto count=fg_ngx::generatedCount(multiplier);if(!count||!index||index>count||!params||!persistent)return false;
     if(camera)*persistent=sdkCamera(*camera);
     persistent->multiFrameCount=count;persistent->multiFrameIndex=index;
     NVSDK_NGX_D3D12_DLSSG_Eval_Params resources{};
     resources.pBackbuffer=reinterpret_cast<ID3D12Resource*>(1);resources.pDepth=reinterpret_cast<ID3D12Resource*>(2);resources.pMVecs=reinterpret_cast<ID3D12Resource*>(3);
-    sdkRecompositionInputs(source, 1280, 720, resources, *persistent);
+    sdkRecompositionInputs(source, 1280, 720, 640, 360, resources, *persistent);
     resources.pOutputInterpFrame=reinterpret_cast<ID3D12Resource*>(4);resources.pOutputDisableInterpolation=disableOverride?disableOverride:reinterpret_cast<ID3D12Resource*>(5);
-    return ok(recordEvaluation(nullptr,nullptr,params,resources,*persistent));
+    return ok(recordEvaluation(nullptr,nullptr,params,resources,*persistent,uiRecomposition));
 }
 #endif
 #else
@@ -733,7 +774,7 @@ bool FrameGenerationNgx::initialize(const FrameGenerationNgxInit&){return false;
 FrameGenerationNgxTicket FrameGenerationNgx::submit(const FrameGenerationNgxInput&){return {};}
 bool FrameGenerationNgx::collect()noexcept{return true;}
 std::shared_ptr<const FrameGenerationNgxQualification> FrameGenerationNgx::recordQualificationReadback(
-    const FrameGenerationNgxTicket&, ID3D12Fence*, uint64_t) noexcept { return {}; }
+    const FrameGenerationNgxTicket&, ID3D12Fence*, uint64_t, const uint32_t (&)[2]) noexcept { return {}; }
 bool FrameGenerationNgx::resetAfterQualification(
     const std::shared_ptr<const FrameGenerationNgxQualification>&) noexcept { return false; }
 void FrameGenerationNgx::quarantineQualification() noexcept {}

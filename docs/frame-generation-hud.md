@@ -1,32 +1,21 @@
-# Native HUD with world-only frame generation
+# NVIDIA UI Recomposition for native frame generation
 
 ## Status
 
-The latest December 5 flight uses `8fae2a776`; both log versions match. The
-user confirms that ghosting is resolved, but the holo screen, an on-foot wall
-advertisement and ED-UP's FPS/CPU/GPU readout move during head turns with frame
-generation enabled. The readout itself shifts within the headset view, not only
-relative to the game scene. UI stability is not fixed.
+The December 5 `5deebe603` flight is a failed UI-stability test, as reported by
+the user; the graphics log version matches. The user requests replacing the
+independent native-HUD projection approach with NVIDIA UI Recomposition while
+preserving game settings. The advertisement's root cause remains unproved.
+Current work restores a single composed output per generated phase and feeds
+NVIDIA the full-color, HUD-less and premultiplied UI inputs. Full native
+Windows validation passes in 180.1 seconds. Headset stability of the
+replacement is still untested.
 
-Request 3 removed copied native-world background from the HUD export. The
-installed correction keeps the same independent alpha HUD for eligible native
-endpoints, generated frames and retained repeats. Complete native fallback
-remains available. Current work checks actual UI camera provenance, readout
-placement and submission transitions. Neither a HUD camera mismatch nor a
-runtime compositor defect is proved. World-generation math is unchanged.
-
-Fourteen desktop OpenXR assertions failed before the installed correction,
-including native HUD pixels/pose and FPS slot continuity, and passed afterward.
-Full Windows validation passed in 206.7 seconds, including 6,452 desktop OpenXR
-checks and 4,623 FG policy checks. The sanctioned installation and verification
-preserved all 95 protected settings paths. No new diagnostic configuration key
-has been added.
-
-The installed diagnostic adds read-only evidence at the final `xrEndFrame`
-dispatch and HUD draw bindings. The user reports unchanged motion and confirms
-the test was at the concourse advertisement. Its full Windows validation passed
-in 209.8 seconds (6,850 OpenXR and 226 UI-world checks); all 95 protected
-settings paths were unchanged by installation.
+The replacement supplies UI RGB from the game layer and alpha equal to one
+minus its transmittance, at the completed frame's resolution. It checks `full =
+UI.rgb + (1-UI.a) * HUDless`. Colored multiply cannot use this scalar alpha
+contract and keeps complete native fallback. NVIDIA-recomposed generated pixels
+are copied once, without separate HUD textures or another projection.
 
 Across 5,593 FPS-bearing submissions, the quad's placement-change count is
 zero. Changing raster width moves the fixed-center readout's leading edge: 1152
@@ -35,32 +24,49 @@ not the advertisement. The sampled camera families consume b0 clip constants,
 while the diagnostic captured b1; no effective HUD-camera mismatch has been
 proved. The on-foot world-screen route is inactive in this flight.
 
-The next candidate stabilizes the measured compact readout layout and makes one
-request for existing eye capture per graphics device/runtime generation after
-new generated delivery. This temporary instrument saves raw, model, pre-UI and
-final images plus the draw census to identify the advertisement's ownership.
-Optional input 19 adds the separate FG physical-motion guide at the same source
-frame's handoff; it does not prove backend acceptance. No diagnostic key or
-menu setting changes. The advertisement is not fixed. Full Windows validation
-including the FG motion capture passes in 178.8 seconds (402 menu raster, 909
-menu layout, 230 UI-world and 6,851 OpenXR checks). Headset evidence from this
-candidate is pending.
+The measured compact readout layout correction is retained. Automatic eye-run
+requests are removed; optional input 19 remains available through the normal
+manual capture. No diagnostic key or menu setting changes. GPU-determined
+hardware multiplier limits and Reflex integration are retained. Menu choices
+are temporarily capped at the verified 2x/3x modes; Auto stays within that
+range. These modes qualify every generated phase in both eyes, then reset and
+seed native history before publication. Higher multipliers explicitly entered
+in the config are honored within the driver's limits, with UI Recomposition but
+without the optional image-quality qualification. Their status is logged
+internally, without an extra UI warning. This exception is explicitly requested
+by the user. No saved setting is clamped or rewritten.
 
-NVIDIA UI Recomposition stays disabled. It would interpolate HUD and world
-separately; the current investigation retains the native HUD overlay.
+NVIDIA UI Recomposition is now explicitly authorized by the user. It processes
+world and UI separately before recomposing the output; its effect on this
+head-turn defect must still be tested.
 
-Earlier flights established the strict optical-center capture blocker on
-`d9bd140c2`, followed by worse world/HUD doubling on `6e214ff8c`. The
-`b925efa28` HUD-only export removed native-world backing and passed full
-Windows validation in 174.2 seconds (326 provider and 6,377 desktop OpenXR
-checks). Its focused publisher run passed 2,721,505 checks with synthetic NGX
-admission, including the world-dependent HUD regression that failed before
-correction. Those checks did not establish headset stability. A separate 6x
-late-delivery issue remains; see Remaining delivery issue and Offline NVIDIA
-geometry check below.
+Earlier flights fixed doubled world backing and HUD ghosting but did not solve
+head-turn instability. Their desktop assertions did not establish headset
+stability. A separate 6x late-delivery issue remains; see Remaining delivery
+issue and Offline NVIDIA geometry check below. See Evidence for the failed
+projection path and unresolved camera attribution.
 
 ## Evidence and ruled-out causes
 
+- Failed on headset: the independent native-HUD projection and compact readout
+  layout candidate `5deebe603`; the user reports the issue remains. The layout
+  regression proves a text-width defect, not a solution to head-turn
+  instability.
+- Full Windows validation of the replacement passes in 180.1 seconds, including
+  402 raster, 1,818 menu layout, 890 coordinator, 73,030 FG policy and 6,810
+  desktop OpenXR checks. The GPU publisher passes 2,799,421 pixel and lifetime
+  checks. An unchanged skin-join counter check failed once, then passed
+  unchanged in isolation and in both runs of the successful full build. No test
+  oracle or tolerance was weakened for that intermittent result.
+- Real NVIDIA execution on the RTX 5090 qualifies 2x and 3x, including the
+  headset's 3560x3560 outputs and 2314x2314 guides: two complete stereo phase
+  sets pass, followed by the guarded history reset and drain. At 4x, world and
+  world-through-HUD observations pass but HUD placement fails at phase 3 in
+  both eyes. At 1280x720, eye 0 expects HUD left 285.5 and measures 293; eye 1
+  expects 289.5 and measures 293. Opaque and neutral-UI controls retain that
+  failure. The 5x/6x qualification also fails its pixel witness. This is not a
+  proved vendor defect; higher modes remain an explicit config-only experiment
+  rather than offered menu choices. Pixel tolerances are unchanged.
 - In the actual GDI raster/metadata regression, 240 checks run with eight
   failures before the layout correction. Keeping the FPS value at 90 while
   changing CPU time from 1.4 to 11.4 ms changes width 1274 to 1300 and moves

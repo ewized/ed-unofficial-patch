@@ -1,5 +1,6 @@
 #pragma once
 #include "../../src/d3d11/frame_generation_recomposition_policy.h"
+#include "recomposition_qualification_cases.h"
 
 namespace edvr::fg_recomposition::test {
 template<class Check>
@@ -8,15 +9,29 @@ void activationCases(Check check) {
     auto changed = backend;
     ++changed.resourceEpoch;
     const FencePoint submitted{0x30, 9};
-    const StereoReadback covered{3, 3, 3, 3, 3, 0};
-    const StereoReadback mixed{3, 3, 3, 1, 1, 2};
+    const StereoReadback covered{3, 3, 3, 3, 3, 0, 2, 2};
+    const StereoReadback mixed{3, 3, 3, 1, 1, 2, 2, 2};
     const uint32_t firstReset = fg_ngx::kResetFirstSource | fg_ngx::kResetCaller;
+
+    for (unsigned multiplier = 2; multiplier <= kNativeFgMaxMultiplier; ++multiplier) {
+        auto key = backend;
+        key.multiplier = multiplier;
+        Activation supported;
+        const auto trial = supported.start(key);
+        check(bool(trial), "every fixed GPU-supported multiplier can begin its own UIR qualification");
+        if (trial) check(supported.retire(trial), "unsubmitted multiplier trial retires without a fence");
+    }
+    {
+        Activation partial;
+        const auto trial = partial.start(backend);
+        const StereoReadback missingPhaseEvidence{3, 3, 3, 3, 3, 0};
+        check(trial && partial.registerProof(trial, submitted, 3) &&
+            partial.finish(trial, backend, submitted, 1, missingPhaseEvidence) && partial.mode() == Mode::Legacy,
+            "eye masks without explicit complete-phase evidence cannot activate UIR");
+    }
 
     Activation policy;
     check(!policy.start(BackendKey{}), "UI recomposition refuses an unknown backend key");
-    auto beyondProof = backend;
-    beyondProof.multiplier = 3;
-    check(!policy.start(beyondProof), "one midpoint receipt cannot authorize a 3x backend");
     auto attempt = policy.start(backend);
     check(attempt && policy.mode() == Mode::Pending &&
         !policy.verified(attempt, backend) && !policy.canPublish(attempt, backend, 2),
@@ -116,5 +131,6 @@ void activationCases(Check check) {
     check(attempt && policy.quarantine(attempt) && policy.mode() == Mode::Unsafe &&
         !policy.selectLegacy(attempt, backend) && !policy.retire(attempt) &&
         !policy.start(changed), "unfenced accepted work keeps this coordinator quarantined");
+    qualificationCases(check);
 }
 } // namespace edvr::fg_recomposition::test

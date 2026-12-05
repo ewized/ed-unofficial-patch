@@ -13,6 +13,9 @@
 // Request 3 additionally accepts HUD-only RGBA, without a copied native-world
 // background. Colored multiply retains the complete native presentation.
 #define EDVR_NATIVE_FRAME_GENERATION_VERSION_3 3u
+// Single composed projection with qualified NVIDIA UI Recomposition. The
+// table layout is unchanged; generated images already contain their UI.
+#define EDVR_NATIVE_FRAME_GENERATION_VERSION_4 4u
 #define EDVR_FG_MAX_PHASES edvr::kNativeFgMaxMultiplier
 #define EDVR_FG_BATCH_VERSION_2 2u
 #define EDVR_FG_BATCH_VERSION_3 3u

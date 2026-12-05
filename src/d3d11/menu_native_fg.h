@@ -12,7 +12,7 @@ inline std::vector<std::string> nativeFgMenuChoices(unsigned maximum) {
     std::vector<std::string> choices{"off"};
     if (!nativeFgOptionEnabled("auto", maximum)) return choices;
     choices.push_back("auto");
-    const unsigned limit = maximum < kNativeFgMaxMultiplier ? maximum : kNativeFgMaxMultiplier;
+    const unsigned limit = maximum < kNativeFgVerifiedUiMultiplier ? maximum : kNativeFgVerifiedUiMultiplier;
     for (unsigned multiplier = 2; multiplier <= limit; ++multiplier)
         choices.push_back(std::to_string(multiplier) + "x");
     return choices;
@@ -37,7 +37,7 @@ inline std::string nativeFgMenuHint(unsigned maximum, std::string_view value) {
         text = "The maximum multiplier is set by your GPU. Only supported multipliers are shown.";
     if (!nativeFgOptionEnabled(value, maximum) && nativeFgSelection(value).enabled())
         text += maximum == 0 ? " The saved selection is retained until capability is known."
-                             : " The saved selection is unsupported and is retained until you change it.";
+                             : " The saved selection is retained until you change it.";
     return text;
 }
 

@@ -85,8 +85,8 @@ public:
     // Fenced suppression
     // or evaluation failure yields an explicitly native-only phaseMask=1.
     // Pending is unaccepted; accepted backend work without a completion fence
-    // is quarantined. Generated phases contain only world pixels and carry
-    // separate native HUD coverage for later composition by the runtime.
+    // is quarantined. NVIDIA UI-recomposed phases are copied exactly with no
+    // separate HUD. Legacy world-only phases carry native HUD coverage.
     // A negotiated independentUiProjection marks the HUD for its own native
     // projection; the default keeps legacy coverage composition.
     // transparentUiProjection exports layer RGB and 1-transmittance without
@@ -98,8 +98,9 @@ public:
         const FrameGenerationNgxTicket&, const FrameGenerationOutputUi (&)[2],
         const FrameGenerationOutputSource&, bool nativeOnly = false) noexcept;
     // Worker-only preparation for UI recomposition, with no XR publication.
-    // A covered UI texel contains the exact native composite with alpha 1.
-    // Uncovered pixels are transparent; HUD-less aliases the immutable source.
+    // UI contains layer RGB and opacity (1-transmittance), without world
+    // backing. Colored multiply cannot be encoded and is refused. HUD-less
+    // aliases the immutable source.
     FrameGenerationRecompositionTicket prepareRecomposition(const std::shared_ptr<FrameGenerationInteropLease>&,
         const FrameGenerationOutputUi (&)[2], const FrameGenerationOutputSource&) noexcept;
     // Worker loop calls collect even when capture has no free source slot:

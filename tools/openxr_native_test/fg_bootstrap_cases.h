@@ -53,7 +53,7 @@ extern "C" HRESULT WINAPI edvrAcquireNativeFrameGeneration(const EdvrFgRequest* 
   if(!provider.allowed)return E_NOINTERFACE;
   if(!request||request->size!=sizeof(*request)||
     (request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_1&&request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_2&&
-     request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_3))return E_INVALIDARG;
+     request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_3&&request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_4))return E_INVALIDARG;
   provider.requestVersion=request->version;
   if(provider.rejectRequest2&&request->version==EDVR_NATIVE_FRAME_GENERATION_VERSION_2)return E_NOINTERFACE;
   if(provider.rejectRequest3&&request->version==EDVR_NATIVE_FRAME_GENERATION_VERSION_3)return E_NOINTERFACE;
@@ -513,7 +513,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
   const auto create=systemD3D11CreateDevice();
   check(create&&SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context)),"FG bootstrap: WARP device");
   if(!device)return;
-  runFgIndependentProjectionCases(check,device.Get(),context.Get());
+  runFgComposedProjectionCases(check,device.Get(),context.Get());
   runFgFpsCases(check,device.Get(),context.Get());
   ComPtr<ID3D11Device> producer;ComPtr<ID3D11DeviceContext> producerContext;
   check(SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&producer,nullptr,&producerContext)),"FG bootstrap: separate producer device");
@@ -598,7 +598,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
     EdvrFgBatch b{};b.generation=epoch.generation;b.configGeneration=epoch.config;b.referenceGeneration=epoch.reference;b.historyGeneration=epoch.history;
     b.previousSequence=previous;b.currentSequence=current;b.previousPoseDisplayTime=1000000000+XrTime(previous)*22222222;
     b.currentPoseDisplayTime=1000000000+XrTime(current)*22222222;b.multiplier=2;b.generatedCount=1;b.phaseMask=3;
-    b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;return b;
+    return b;
   };
   auto& images=h.frameGeneration.images();const auto candidate=batch(69,70);
   for(unsigned variant=0;variant<8;++variant) {
@@ -747,7 +747,6 @@ template<class Check> void runFgBootstrapCases(Check check) {
     pending.format=DXGI_FORMAT_R8G8B8A8_UNORM;pending.readyFence=fenceHandle;pending.readyValue=1;
     pending.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;pending.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
     for(unsigned phase=0;phase<2;++phase)for(unsigned eye=0;eye<2;++eye)pending.textures[phase][eye]=textureHandles[phase*2+eye];
-    for(unsigned eye=0;eye<2;++eye){pending.uiTextures[eye]=textureHandles[uiRole+eye];pending.nativeWorldTextures[eye]=textureHandles[worldRole+eye];}
     for(auto* views:{&pending.previousViews,&pending.currentViews})for(auto& view:*views) {
       view.orientation[3]=1;view.fov[0]=view.fov[3]=-.7f;view.fov[1]=view.fov[2]=.7f;
     }
@@ -799,32 +798,31 @@ template<class Check> void runFgBootstrapCases(Check check) {
       {
         const auto valid=pending;const auto before=counts;
         const unsigned discarded=provider.discarded,released=provider.released,retired=provider.retired;
-        // Deliberately malformed: clearing every optional plane makes the
-        // missing generated-UI contract the sole reason for rejection.
-        pending.uiFlags=0;
-        for(auto& handle:pending.uiTextures)handle=nullptr;
-        for(auto& handle:pending.nativeWorldTextures)handle=nullptr;
+        // An old split-coverage batch must not be mistaken for a complete
+        // NVIDIA-recomposed image, including the behind-watermark route.
+        pending.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
+        for(unsigned eye=0;eye<2;++eye){pending.uiTextures[eye]=textureHandles[uiRole+eye];pending.nativeWorldTextures[eye]=textureHandles[worldRole+eye];}
         provider.taken=false;
         check(pollBatch(m,71)==E_INVALIDARG&&!images.ready&&!behind&&h.frameGeneration.healthy()&&
           counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies&&
           counts.imported==before.imported&&counts.behindBeforeCopy==before.behindBeforeCopy&&
           provider.discarded==discarded+1&&provider.released==released+1&&provider.retired==retired,
-          "FG import: every tested multiplier generated batch with zero UI flags reject before reads or behind evidence");
+          "FG import: every tested multiplier legacy split UI rejects before reads or behind evidence");
         pending=valid;
       }
       const auto before=counts;
       provider.taken=false;
-      check(pollBatch(m,71)==S_OK&&behind&&behind->uiFlags&&!behind->uiTextures[1]&&!behind->nativeWorldTextures[0]&&
+      check(pollBatch(m,71)==S_OK&&behind&&!behind->uiFlags&&!behind->uiTextures[1]&&!behind->nativeWorldTextures[0]&&
         !images.ready&&counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies&&
         counts.behindBeforeCopy==before.behindBeforeCopy+1,
-        "FG import: every tested multiplier already displayed split UI skips every world, UI and phase copy");
+        "FG import: every tested multiplier already displayed composed output skips every phase copy");
       provider.taken=false;
       check(pollBatch(m,70)==S_OK&&images.ready&&!behind&&images.metadata.generatedCount==m-1&&
-        images.metadata.uiFlags==EDVR_FG_UI_NATIVE_COVERAGE&&
-        counts.textureOpens==before.textureOpens+(priorMultiplier?2*(m-priorMultiplier):2*m+4)&&counts.eyeCopies==before.eyeCopies+2*m+4&&
-        counts.textureCacheHits==before.textureCacheHits+(priorMultiplier?2*priorMultiplier+4:0)&&
-        counts.imported==before.imported+1&&images.nativeUi.texture(vr::Eye_Right)&&images.nativeWorld.texture(vr::Eye_Left),
-        "FG import: both-empty transparent UI retains split stereo/UI/world copies and stable allocation reuse");
+        images.metadata.uiFlags==0&&
+        counts.textureOpens==before.textureOpens+(priorMultiplier?2*(m-priorMultiplier):2*m)&&counts.eyeCopies==before.eyeCopies+2*m&&
+        counts.textureCacheHits==before.textureCacheHits+(priorMultiplier?2*priorMultiplier:0)&&
+        counts.imported==before.imported+1,
+        "FG import: complete stereo phases retain exact private copies and stable allocation reuse");
       check(images.phases[m-1].texture(vr::Eye_Left)&&images.phases[m-1].texture(vr::Eye_Right),
         "FG import: highest generated phase has both real consumer images through phase31");
       retireImports();priorMultiplier=m;
@@ -840,7 +838,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
       if(availability!=1){pending.generatedCount=0;pending.phaseMask=1;pending.uiFlags=0;
         for(auto& handle:pending.uiTextures)handle=nullptr;
         for(auto& handle:pending.nativeWorldTextures)handle=nullptr;}
-      provider.taken=false;const auto before=counts;const unsigned copies=availability==1?12:2;
+      provider.taken=false;const auto before=counts;const unsigned copies=availability==1?8:2;
       check(pollBatch(4,70)==S_OK&&counts.textureOpens==before.textureOpens&&
         counts.textureCacheHits==before.textureCacheHits+copies&&counts.eyeCopies==before.eyeCopies+copies,
         "FG import cache: warmed allocation survives native-only/generated/native-only availability changes");
@@ -850,11 +848,11 @@ template<class Check> void runFgBootstrapCases(Check check) {
     {
       const auto before=counts;provider.taken=false;
       check(pollBatch(4,70)==S_OK&&counts.textureOpens==before.textureOpens&&
-        counts.textureCacheHits==before.textureCacheHits+12&&counts.eyeCopies==before.eyeCopies+12,
+        counts.textureCacheHits==before.textureCacheHits+8&&counts.eyeCopies==before.eyeCopies+8,
         "FG import cache: same allocation reuses all wrappers but preserves every private copy");
       retireImports();
       pending.textures[0][0]=textureHandles[spareRole];provider.taken=false;
-      check(pollBatch(4,70)==E_INVALIDARG&&counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies+12,
+      check(pollBatch(4,70)==E_INVALIDARG&&counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies+8,
         "FG import cache: same allocation cannot change its known role handle");
       pending=allocationOne;pending.allocationId=2;pending.textures[0][0]=textureHandles[badRole];provider.taken=false;
       const auto copied=counts.eyeCopies;
@@ -874,7 +872,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
     }
     for(uint64_t allocation=2;allocation<=4;++allocation) {
       pending=allocationOne;pending.allocationId=allocation;provider.taken=false;const auto before=counts;
-      check(pollBatch(4,70)==S_OK&&counts.textureOpens==before.textureOpens+12,
+      check(pollBatch(4,70)==S_OK&&counts.textureOpens==before.textureOpens+8,
         "FG import cache: new allocation with recycled numeric handles creates fresh wrappers");retireImports();
     }
     {
@@ -914,7 +912,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
       case 2:++pending.configGeneration;break;
       case 3:pending.phaseMask=1;break;
       case 4:pending.format=DXGI_FORMAT_R32_FLOAT;break;
-      case 5:pending.nativeWorldTextures[1]=pending.uiTextures[0];break;
+      case 5:pending.textures[3][1]=pending.textures[0][0];break;
       case 6:pending.textures[3][1]=nullptr;break;
       case 7:pending.currentPoseDisplayTime-=500000001;break;
       case 8:pending.allocationId=0;break;

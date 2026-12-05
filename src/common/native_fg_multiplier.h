@@ -5,6 +5,12 @@
 namespace edvr {
 // Synthetic phases use one bit each in the native output's uint32_t phase mask.
 constexpr unsigned kNativeFgMaxMultiplier = 32;
+// Temporary menu/Auto ceiling from the current UI-recomposition GPU witness.
+// Parsing explicit settings retains the wider native/driver-supported range.
+constexpr unsigned kNativeFgVerifiedUiMultiplier = 3;
+constexpr bool nativeFgVerifiedUiMultiplier(unsigned multiplier) noexcept {
+    return multiplier >= 2 && multiplier <= kNativeFgVerifiedUiMultiplier;
+}
 // Fixed native VR modes represent the native endpoint plus its intermediate
 // frames. The NGX runtime must support at least multiplier minus one
 // generated frames for the requested mode.

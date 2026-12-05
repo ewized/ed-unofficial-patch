@@ -164,7 +164,7 @@ int wmain(int argc,wchar_t** argv){
             else if (mode == L"control") hudFixture = HudFixture::Control;
             else { std::puts("expected --ui-recomposition alpha|opaque|neutral|control"); return 2; }
         }
-        else {std::puts("usage: probe [--run --multiplier 2|3|4 --feature-dir ABS --data-dir ABS [--official-fg-helper] [--shared-native-pair-suppression] [--width W --height H --guide-width GW --guide-height GH] [--native-frames N --warmup-frames N] [--diagnostic-suppressed-output] [--ui-recomposition alpha|opaque|neutral|control]]");return 2;}
+        else {std::puts("usage: probe [--run --multiplier N (2..32) --feature-dir ABS --data-dir ABS [--official-fg-helper] [--shared-native-pair-suppression] [--width W --height H --guide-width GW --guide-height GH] [--native-frames N --warmup-frames N] [--diagnostic-suppressed-output] [--ui-recomposition alpha|opaque|neutral|control]]");return 2;}
     }
     if(!guideWidth)guideWidth=width;if(!guideHeight)guideHeight=height;
     if(nativeFrames<2||nativeFrames>64||warmupFrames>=nativeFrames||width<256||height<64||
@@ -174,14 +174,14 @@ int wmain(int argc,wchar_t** argv){
     }
     const bool hudFixtureActive = hudFixture != HudFixture::None;
     const bool uirEnabled = hudFixtureActive && hudFixture != HudFixture::Control;
-    if (hudFixtureActive && multiplier != 2) {
-        std::puts("UI recomposition probe measures one 2x midpoint per pair");
+    if (hudFixtureActive && !nativeFgFixedMultiplier(multiplier)) {
+        std::puts("UI recomposition probe requires a supported fixed multiplier (2..32)");
         return 2;
     }
     if (!edgeCheckSelfTest() || !hudFixtureSelfTest() || !fg_fixture::test::qualificationFixtureSelfTest()) {
         std::puts("moving-edge probe image self-test failed"); return 10;
     }
-    if(!run){std::printf("DRY: moving-edge image self-test passed; method=%s layout=%s output=%ux%u guides=%ux%u nativeFrames=%u warmupFrames=%u suppressedReadback=%u ui_fixture=%s uir_enabled=%u no DXGI, device, NGX, GPU, game or XR calls. Explicit --run is required.\n",officialHelper?"official_fg_helper":"generic_scratch_query",sharedSuppression?"shared_native_pair":"private_per_index",width,height,guideWidth,guideHeight,nativeFrames,warmupFrames,diagnosticSuppressed,hudFixtureName(hudFixture),unsigned(uirEnabled));return 0;}
+    if(!run){std::printf("DRY: moving-edge image self-test passed; method=%s layout=%s output=%ux%u guides=%ux%u nativeFrames=%u warmupFrames=%u suppressedReadback=%u ui_fixture=%s uir_enabled=%u requested=%ux no DXGI, device, NGX, GPU, game or XR calls. Explicit --run is required.\n",officialHelper?"official_fg_helper":"generic_scratch_query",sharedSuppression?"shared_native_pair":"private_per_index",width,height,guideWidth,guideHeight,nativeFrames,warmupFrames,diagnosticSuppressed,hudFixtureName(hudFixture),unsigned(uirEnabled),multiplier);return 0;}
 #ifndef EDVR_HAVE_NGX
     std::puts("REFUSED: this build has no NGX/DLSS SDK support; no GPU or driver calls were made.");return 3;
 #endif
@@ -226,9 +226,10 @@ int wmain(int argc,wchar_t** argv){
     D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;readHeap.CreationNodeMask=readHeap.VisibleNodeMask=1;
     const UINT rowPitch=(width*4+D3D12_TEXTURE_DATA_PITCH_ALIGNMENT-1u)&~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT-1u);
     const UINT64 rowStride=(rowPitch+D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT-1u)&~(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT-1u);
-    const SIZE_T readbackBytes=SIZE_T(6*scanlines*rowStride);
+    const unsigned generatedCount=multiplier-1;
+    const SIZE_T readbackBytes=SIZE_T(2*generatedCount*scanlines*rowStride);
     const auto rowOffset = [&](unsigned eye, unsigned phase, unsigned scanline) {
-        return ((eye * 3 + phase) * scanlines + scanline) * rowStride;
+        return ((eye * generatedCount + phase) * scanlines + scanline) * rowStride;
     };
     D3D12_RESOURCE_DESC readDesc{};readDesc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;readDesc.Width=readbackBytes;readDesc.Height=1;
     readDesc.DepthOrArraySize=readDesc.MipLevels=1;readDesc.SampleDesc.Count=1;readDesc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -369,9 +370,9 @@ int wmain(int argc,wchar_t** argv){
         ticket={};
     }
     const bool drained=backend.drain(5000);
-    std::printf("probe result readyStereoBatches=%u postWarmupReady=%u warmupFrames=%u nativeFrames=%u suppressedNativeOnly=%u suppressedDiagnosticReadbacks=%u eligibleEyePhases=%u drain=%u ui_fixture=%s uir_enabled=%u hudEyePhases=%u hudThroughEyePhases=%u neutralEyePhases=%u translatedEyePhases=%u outputPixels=moving-edge-scanline GPUtiming=not-measured game=0 OpenXR=0 presentation=0; VR qualification remains separate\n",
+    std::printf("probe result readyStereoBatches=%u postWarmupReady=%u warmupFrames=%u nativeFrames=%u suppressedNativeOnly=%u suppressedDiagnosticReadbacks=%u eligibleEyePhases=%u drain=%u ui_fixture=%s uir_enabled=%u hudEyePhases=%u hudThroughEyePhases=%u neutralEyePhases=%u translatedEyePhases=%u requested=%ux outputPixels=moving-edge-scanline GPUtiming=not-measured game=0 OpenXR=0 presentation=0; VR qualification remains separate\n",
         readyBatches,postWarmupReady,warmupFrames,nativeFrames,suppressedBatches,suppressedReadbacks,eligiblePhases,drained,
-        hudFixtureName(hudFixture),unsigned(uirEnabled),hudPhases,throughPhases,neutralPhases,translatedPhases);
+        hudFixtureName(hudFixture),unsigned(uirEnabled),hudPhases,throughPhases,neutralPhases,translatedPhases,multiplier);
     const bool hudProof = !hudFixtureActive || (hudPhases && hudPhases == throughPhases &&
         hudPhases + neutralPhases == eligiblePhases && translatedPhases == eligiblePhases);
     return postWarmupReady && eligiblePhases && drained && hudProof ? 0 : 8;
