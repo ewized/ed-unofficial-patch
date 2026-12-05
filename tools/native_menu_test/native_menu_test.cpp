@@ -1,6 +1,7 @@
 #include "../../src/common/native_menu.h"
 #include "../../src/common/frame_flag.h"
 #include "../../src/common/native_fg_multiplier.h"
+#include "../../src/d3d11/menu_native_fg.h"
 #include "../../src/common/native_fg_readout.h"
 #include "../../src/common/parallel_projection_notice.h"
 #include "../../src/d3d11/menu_panel.h"
@@ -31,6 +32,7 @@
 #include <atomic>
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <cmath>
 using Microsoft::WRL::ComPtr;
 
@@ -311,21 +313,87 @@ int wmain(int argc, wchar_t** argv) {
                   "menu.cpp sets reserveHint in exactly one place (the pad block; the Monitor and prompt pages reserve none)");
 
             using edvr::nativeFgOptionEnabled;
-            check(nativeFgOptionEnabled("off", 1) && !nativeFgOptionEnabled("auto", 1) &&
-                  !nativeFgOptionEnabled("2x", 1), "F8 FG: an unsupported GPU still offers Off for recovery");
-            check(nativeFgOptionEnabled("auto", 2) && nativeFgOptionEnabled("2x", 2) &&
-                  !nativeFgOptionEnabled("3x", 2) && !nativeFgOptionEnabled("4x", 2),
-                  "F8 FG: a 2x GPU offers Auto and 2x while excluding higher choices");
-            check(nativeFgOptionEnabled("3x", 3) && !nativeFgOptionEnabled("4x", 3) &&
-                  nativeFgOptionEnabled("4x", 4), "F8 FG: exact GPU maxima are selectable");
-            check(nativeFgOptionEnabled("4x", 0) && nativeFgOptionEnabled("auto", 0) &&
-                  !nativeFgOptionEnabled("invalid", 0), "F8 FG: unknown capability allows initial requests only for valid modes");
-            check(edvr::nativeFgSelection("4X").multiplier == 4 && !nativeFgOptionEnabled("4X", 2),
-                  "F8 FG: a retained 4x setting stays 4x while the known 2x device prevents selecting it");
-            check(menu.find("isNativeFgRow(d) && !nativeFgOptionEnabled(c.value, fgMaximum)") != std::string::npos &&
-                  menu.find("isNativeFgRow(d) && !nativeFgOptionEnabled(fileValue, fgMaximum)") != std::string::npos &&
-                  menu.find("lastFgMaximum != fgMaximum") != std::string::npos,
-                  "F8 FG: wheel/step choices, final writes, and refresh follow live capability");
+            const std::string allFgChoices =
+                "off|auto|2x|3x|4x|5x|6x|7x|8x|9x|10x|11x|12x|13x|14x|15x|16x|"
+                "17x|18x|19x|20x|21x|22x|23x|24x|25x|26x|27x|28x|29x|30x|31x|32x";
+            struct FgCase { unsigned maximum; std::string expected; };
+            const FgCase fgCases[] = {
+                {0, "off"}, {1, "off"}, {2, "off|auto|2x"}, {3, "off|auto|2x|3x"},
+                {4, "off|auto|2x|3x|4x"}, {5, "off|auto|2x|3x|4x|5x"},
+                {6, "off|auto|2x|3x|4x|5x|6x"}, {32, allFgChoices},
+                {33, allFgChoices}, {(std::numeric_limits<unsigned>::max)(), allFgChoices}
+            };
+            const std::string saved = "6X";
+            for (const auto& fixture : fgCases) {
+                std::string offered;
+                for (const auto& word : edvr::nativeFgMenuChoices(fixture.maximum)) {
+                    if (!offered.empty()) offered += '|';
+                    offered += word;
+                    check(nativeFgOptionEnabled(word, fixture.maximum),
+                          "F8 FG: every generated choice passes the final write policy");
+                }
+                check(offered == fixture.expected, "F8 FG: exact ordered choices follow verified capability through 32x");
+                check(nativeFgOptionEnabled("auto", fixture.maximum) == (fixture.maximum >= 2),
+                      "F8 FG: Auto requires verified 2x support");
+                for (unsigned multiplier = 2; multiplier <= 33; ++multiplier) {
+                    const auto word = std::to_string(multiplier) + "x";
+                    check(nativeFgOptionEnabled(word, fixture.maximum) ==
+                              (multiplier <= fixture.maximum && multiplier <= 32),
+                          "F8 FG: final write policy refuses every unsupported or out-of-range multiplier");
+                }
+                check(saved == "6X" && edvr::nativeFgSelection(saved).multiplier == 6 &&
+                          edvr::nativeFgMenuLabel(saved) == "6x",
+                      "F8 FG: a saved multiplier retains its value and label across all capability limits");
+                check(edvr::nativeFgMenuLabel("auto") == "Auto" && edvr::nativeFgSelection("auto").automatic &&
+                          edvr::nativeFgMenuLabel("4X") == "4x" && edvr::nativeFgSelection("4X").multiplier == 4,
+                      "F8 FG: saved Auto and legacy fixed settings retain their labels independently of offered actions");
+            }
+            check(edvr::nativeFgMenuLabel("AUTO") == "Auto" && edvr::nativeFgMenuLabel("OFF") == "Off" &&
+                      edvr::nativeFgMenuLabel("32X") == "32x" && edvr::nativeFgMenuLabel("invalid") == "invalid" &&
+                      !nativeFgOptionEnabled("invalid", 32),
+                  "F8 FG: saved labels remain readable and invalid values never become offered actions");
+            check(edvr::nativeFgMenuHint(0, saved).find("while checking") != std::string::npos &&
+                      edvr::nativeFgMenuHint(0, saved).find("retained") != std::string::npos &&
+                      edvr::nativeFgMenuHint(1, saved).find("unavailable") != std::string::npos &&
+                      edvr::nativeFgMenuHint(2, saved).find("unsupported") != std::string::npos &&
+                      edvr::nativeFgMenuHint(6, saved).find("unsupported") == std::string::npos &&
+                      edvr::nativeFgMenuHint(33, "32x").find("supports up to 32x") != std::string::npos,
+                  "F8 FG: hints distinguish pending, unavailable, unsupported saved modes and the implementation cap");
+            unsigned lastMaximum = 0;
+            check(!edvr::nativeFgMenuMaximumChanged(lastMaximum, 0), "F8 FG: stable unknown capability does not invalidate");
+            for (unsigned maximum : {2u, 6u, 32u, 1u, 0u}) {
+                check(edvr::nativeFgMenuMaximumChanged(lastMaximum, maximum) && lastMaximum == maximum &&
+                          !edvr::nativeFgMenuMaximumChanged(lastMaximum, maximum),
+                      "F8 FG: rising, falling and reset limits invalidate once without changing saved settings");
+            }
+            // This rig links the panel rather than menu.cpp. Pin the production
+            // callers of the exercised helpers and the guard before enqueueing.
+            const auto choicesStart = menu.find("std::vector<ChoiceItem> choicesOf(");
+            const auto choicesEnd = menu.find("bool twoChoiceSwitch(", choicesStart);
+            const auto choicesBody = choicesStart == std::string::npos ? std::string() :
+                menu.substr(choicesStart, choicesEnd - choicesStart);
+            check(choicesBody.find("nativeFgMenuChoices(nativeFgMaximumMultiplier())") != std::string::npos &&
+                      choicesBody.find("out.push_back({value, nativeFgMenuLabel(value), false});") != std::string::npos &&
+                      menu.find("if (d.kind != MenuKind::Choice || isNativeFgRow(d)) return false;") != std::string::npos &&
+                      menu.find("if (isNativeFgRow(d)) return nativeFgMenuLabel(v);") != std::string::npos,
+                  "F8 FG: production uses dynamic choices and retained labels and always keeps the choice control");
+            const auto applyStart = menu.find("void applyChange(int defIndex,");
+            const auto writeStart = menu.find("WriteJob job;", applyStart);
+            const auto applyGuard = applyStart == std::string::npos ? std::string() : menu.substr(applyStart, writeStart - applyStart);
+            check(applyGuard.find("isNativeFgRow(d) && !nativeFgOptionEnabled(fileValue, fgMaximum)") != std::string::npos &&
+                      applyGuard.find("return;") != std::string::npos &&
+                      menu.find("if (nativeFgMenuMaximumChanged(lastFgMaximum, fgMaximum)) {\n"
+                                "                s.contentDirty = true;") != std::string::npos,
+                  "F8 FG: final edits recheck capability before a write job and limit changes dirty the raster");
+            const auto tickStart = menu.find("void menuTick(ID3D11Device* dev)");
+            const auto worldStart = menu.find("if (world) {", tickStart);
+            const std::string requestGuard = "if (s.open) nativeFgRequestCapability(dev);";
+            const auto request = menu.find(requestGuard, worldStart);
+            const auto readMaximum = menu.find("const unsigned fgMaximum = nativeFgMaximumMultiplier();", worldStart);
+            check(tickStart != std::string::npos && worldStart != std::string::npos &&
+                      request != std::string::npos && readMaximum != std::string::npos && request < readMaximum &&
+                      menu.find("nativeFgRequestCapability(", request + requestGuard.size()) == std::string::npos,
+                  "F8 FG: only the open VR menu requests capability on the game device before reading the limit");
 
             const size_t fgRule = menu.find("bool frameGenerationRequiresReflex(");
             const auto rule = fgRule == std::string::npos ? std::string() : menu.substr(fgRule, menu.find('}', fgRule) - fgRule);

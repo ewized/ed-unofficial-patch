@@ -50,6 +50,7 @@
 #include "joy_watch.h"
 #include "menu_edit_hold.h"
 #include "menu_write.h"
+#include "menu_native_fg.h"
 #include "menu_aim_prompt.h"    // F177: the aiming choice at start: the page's words, the trigger, the writes
 #include "menu_flat_rows.h"
 #include "menu_flat_status.h"
@@ -592,13 +593,7 @@ bool isNativeFgRow(const MenuRowDef& d) {
 }
 
 std::string nativeFgCapabilityHint(unsigned maximum, const std::string& value) {
-    if (maximum == 0) return "The GPU's Frame Generation limit is not known yet.";
-    if (maximum == 1)
-        return "Frame Generation is unavailable on this GPU. Off is available.";
-    std::string text = "GPU Frame Generation limit: " + std::to_string(maximum) + "x.";
-    if (!nativeFgOptionEnabled(value, maximum))
-        text += " This selection is unsupported.";
-    return text;
+    return nativeFgMenuHint(maximum, value);
 }
 
 const char* reflexChoiceWord(const MenuRowDef& d, const std::string& saved) {
@@ -1326,9 +1321,13 @@ bool nvidiaLowLatencyChoiceOffered() {
 
 std::vector<ChoiceItem> choicesOf(const MenuRowDef& d) {
     std::vector<ChoiceItem> out;
+    if (isNativeFgRow(d)) {
+        for (const auto& value : nativeFgMenuChoices(nativeFgMaximumMultiplier()))
+            out.push_back({value, nativeFgMenuLabel(value), false});
+        return out;
+    }
     const bool unavailableNvidiaLowLatency = isNvidiaLowLatencyRow(d) && !nvidiaLowLatencyChoiceOffered();
     const bool requiresReflex = frameGenerationRequiresReflex(d);
-    const unsigned fgMaximum = isNativeFgRow(d) ? nativeFgMaximumMultiplier() : 0;
     std::string packed(d.choices);
     size_t pos = 0;
     while (pos <= packed.size()) {
@@ -1360,7 +1359,6 @@ std::vector<ChoiceItem> choicesOf(const MenuRowDef& d) {
             // DLSS/DLAA on an NVIDIA adapter, FSR 4.1 on an AMD adapter. A disabled choice is skipped by stepping and left
             // out of the choice list. The stored value still displays, so an ini that already names one keeps its label.
             if (temporalAaRow(d) && !edvr::temporalAaChoiceOffered(c.value.c_str(), g_menuGpu)) c.disabled = true;
-            if (isNativeFgRow(d) && !nativeFgOptionEnabled(c.value, fgMaximum)) c.disabled = true;
             if (unavailableNvidiaLowLatency && c.value != "off") c.disabled = true;
             if (!requiresReflex || c.value != "off") out.push_back(c);
         }
@@ -1375,7 +1373,7 @@ std::vector<ChoiceItem> choicesOf(const MenuRowDef& d) {
 // settings windows agree about which rows are switches. The value written
 // is still the choice string; only the control changes.
 bool twoChoiceSwitch(const MenuRowDef& d, std::string* onValue, std::string* offValue) {
-    if (d.kind != MenuKind::Choice) return false;
+    if (d.kind != MenuKind::Choice || isNativeFgRow(d)) return false;
     const std::vector<ChoiceItem> items = choicesOf(d);
     if (items.size() != 2) return false;
     int off = -1;
@@ -1403,6 +1401,7 @@ std::string switchWord(const MenuRowDef& d, const std::string& value) {
 }
 
 std::string displayValue(const MenuRowDef& d, const std::string& v) {
+    if (isNativeFgRow(d)) return nativeFgMenuLabel(v);
     // The saved and shipped labels still need Off while it is omitted from
     // the available choices.
     if (isNvidiaLowLatencyRow(d) && native_reflex::parseMode(v) == native_reflex::Mode::Off) return "Off";
@@ -5801,9 +5800,9 @@ void menuTick(ID3D11Device* dev) {
                 s.contentDirty = true;
             }
             static unsigned lastFgMaximum = 0;
+            if (s.open) nativeFgRequestCapability(dev);
             const unsigned fgMaximum = nativeFgMaximumMultiplier();
-            if (lastFgMaximum != fgMaximum) {
-                lastFgMaximum = fgMaximum;
+            if (nativeFgMenuMaximumChanged(lastFgMaximum, fgMaximum)) {
                 s.contentDirty = true;
             }
             static uint64_t lastNativeRevision = 0;

@@ -18,8 +18,8 @@ int main(){
     check(texture.use_count()==1&&ready.use_count()==1);
   }
   {
-    Owner owner;check(owner.begin(ready));for(unsigned i=0;i<12;++i)check(owner.add(texture));
-    check(owner.count()==12&&!owner.add(texture));check(owner.cancelBeforeReads());check(texture.use_count()==1);
+    Owner owner;check(owner.begin(ready));for(unsigned i=0;i<2*edvr::kNativeFgMaxMultiplier+4;++i)check(owner.add(texture));
+    check(owner.count()==2*edvr::kNativeFgMaxMultiplier+4&&!owner.add(texture));check(owner.cancelBeforeReads());check(texture.use_count()==1);
   }
   {
     Owner owner;owner.begin(ready);owner.add(texture);owner.readsMayStart();owner.signal(9);
@@ -63,6 +63,14 @@ int main(){
     check(cache.resolve(1,signature,10,21,open,describe,again)==Cache::Result::Opened);
     const unsigned beforeSubset=opens;
     check(cache.resolve(1,signature,0,17,open,describe,again)==Cache::Result::Reused&&opens==beforeSubset);
+    // Exercise every phase and both separate HUD roles at the common maximum.
+    for(unsigned role=0;role<2*edvr::kNativeFgMaxMultiplier+4;++role)
+      check(cache.resolve(9,signature,role,100+role,open,describe,again)==Cache::Result::Opened);
+    const auto beforeReuse=opens;
+    for(unsigned role=0;role<2*edvr::kNativeFgMaxMultiplier+4;++role)
+      check(cache.resolve(9,signature,role,100+role,open,describe,again)==Cache::Result::Reused);
+    check(opens==beforeReuse);
+    check(cache.resolve(9,signature,2*edvr::kNativeFgMaxMultiplier+4,999,open,describe,again)==Cache::Result::Invalid);
     cache.clear();check(cache.size()==0);
   }
   {

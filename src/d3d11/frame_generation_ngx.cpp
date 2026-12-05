@@ -148,14 +148,58 @@ NVSDK_NGX_Result initializeDeviceContext(const FrameGenerationNgxInit& in) {
     return result;
 }
 
+struct CapabilityQuery {
+    FrameGenerationNgxCapability value{};
+    FrameGenerationNgxFailure failure=FrameGenerationNgxFailure::None;
+    bool available=false,needsDriver=false;
+    unsigned maximumGenerated=0;
+};
+struct CapabilityParameters {
+    NVSDK_NGX_Parameter* value=nullptr;
+    ~CapabilityParameters(){if(value)NVSDK_NGX_D3D12_DestroyParameters(value);}
+};
+CapabilityQuery queryDeviceCapability(const FrameGenerationNgxInit& in) {
+    CapabilityQuery out;
+    if(!in.device||!in.featureDirectory||!in.dataDirectory||in.privateNgxDevice==in.ngxAlreadyInitialized){
+        out.failure=FrameGenerationNgxFailure::InvalidConfiguration;return out;
+    }
+    auto result=initializeDeviceContext(in);
+    out.value.lastNgxResult=uint32_t(result);
+    if(!ok(result)){out.failure=FrameGenerationNgxFailure::NgxInitialize;return out;}
+    out.value.contextInitialized=true;
+    CapabilityParameters caps;
+    result=NVSDK_NGX_D3D12_GetCapabilityParameters(&caps.value);
+    out.value.lastNgxResult=uint32_t(result);
+    if(!ok(result)||!caps.value){out.failure=FrameGenerationNgxFailure::Capability;return out;}
+    int available=0,needsDriver=0;
+    result=caps.value->Get(NVSDK_NGX_Parameter_FrameGeneration_Available,&available);
+    out.value.lastNgxResult=uint32_t(result);
+    if(!ok(result)){out.failure=FrameGenerationNgxFailure::Capability;return out;}
+    if(available){
+        result=caps.value->Get(NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,&needsDriver);
+        out.value.lastNgxResult=uint32_t(result);
+        if(!ok(result)){out.failure=FrameGenerationNgxFailure::Capability;return out;}
+    }
+    unsigned reported=0;
+    const bool hasMaximum=ok(caps.value->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,&reported));
+    const auto limits=fg_ngx::capability(true,available!=0,needsDriver!=0,hasMaximum,reported);
+    out.available=available!=0;out.needsDriver=needsDriver!=0;
+    out.maximumGenerated=limits.maximumGenerated;
+    out.value.knownMaximumMultiplier=limits.maximumMultiplier;
+    return out;
+}
+}
+
+FrameGenerationNgxCapability frameGenerationNgxQueryCapability(const FrameGenerationNgxInit& in) {
+    return queryDeviceCapability(in).value;
 }
 
 struct FrameGenerationNgxLease {
     static constexpr unsigned inputCount = 5;
     ComPtr<ID3D12Fence> fence,producer;
-    ComPtr<ID3D12Resource> outputs[2][3],disable[2][3],readback[2][3],inputs[2][inputCount];
-    uint8_t* mapped[2][3]{};
-    uint32_t evaluationResult[2][3]{};
+    ComPtr<ID3D12Resource> outputs[2][fg_ngx::kMaxGenerated],disable[2][fg_ngx::kMaxGenerated],readback[2][fg_ngx::kMaxGenerated],inputs[2][inputCount];
+    uint8_t* mapped[2][fg_ngx::kMaxGenerated]{};
+    uint32_t evaluationResult[2][fg_ngx::kMaxGenerated]{};
     std::shared_ptr<void> inputLease;
     uint64_t value=0,submittedMs=0;unsigned count=0;uint32_t timeoutMs=0;
     FrameGenerationNgxSuppressionLayout layout=FrameGenerationNgxSuppressionLayout::PrivatePerIndex;
@@ -167,7 +211,7 @@ struct FrameGenerationNgxLease {
     }
     ~FrameGenerationNgxLease(){
         const D3D12_RANGE noWrites{0,0};
-        for(unsigned e=0;e<2;++e)for(unsigned i=0;i<3;++i)if(mapped[e][i])readback[e][i]->Unmap(0,&noWrites);
+        for(unsigned e=0;e<2;++e)for(unsigned i=0;i<fg_ngx::kMaxGenerated;++i)if(mapped[e][i])readback[e][i]->Unmap(0,&noWrites);
     }
 };
 struct FrameGenerationNgxQualification {
@@ -223,8 +267,8 @@ struct FrameGenerationNgx::Impl {
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;ComPtr<ID3D12GraphicsCommandList> list;
         std::shared_ptr<FrameGenerationNgxLease> lease;
-        NVSDK_NGX_Parameter* params[2][3]{};
-        NVSDK_NGX_DLSSG_Opt_Eval_Params options[2][3]{};
+        NVSDK_NGX_Parameter* params[2][fg_ngx::kMaxGenerated]{};
+        NVSDK_NGX_DLSSG_Opt_Eval_Params options[2][fg_ngx::kMaxGenerated]{};
         uint64_t value=0;bool counted=false;
     } slots[fg_ngx::kSlots];
     void stage(FrameGenerationNgxInitStage next,unsigned eye=2)noexcept {status.initStage=next;status.initEye=eye;}
@@ -386,21 +430,15 @@ bool FrameGenerationNgx::initialize(const FrameGenerationNgxInit& in){
        !in.featureDirectory||!in.dataDirectory||in.uiRecomposition)return s.fail(FrameGenerationNgxFailure::InvalidConfiguration);
     s.device=in.device;
     if(in.privateNgxDevice)s.stage(FrameGenerationNgxInitStage::NgxInitialize);
-    const auto context=initializeDeviceContext(in);
-    if(!ok(context))return s.fail(FrameGenerationNgxFailure::NgxInitialize,context);
-    s.stage(FrameGenerationNgxInitStage::Capabilities);
-    NVSDK_NGX_Parameter* caps=nullptr;auto r=NVSDK_NGX_D3D12_GetCapabilityParameters(&caps);
-    if(!ok(r)||!caps)return s.fail(FrameGenerationNgxFailure::Capability,r);
-    int available=0,needsDriver=0;
-    const auto queried=caps->Get(NVSDK_NGX_Parameter_FrameGeneration_Available,&available);
-    caps->Get(NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,&needsDriver);
-    unsigned queriedMaximum=0;
-    const bool maximumKnown=ok(caps->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,&queriedMaximum));
-    const auto limits=fg_ngx::capability(ok(queried),available!=0,needsDriver!=0,maximumKnown,queriedMaximum);
-    NVSDK_NGX_D3D12_DestroyParameters(caps);
-    s.status.available=ok(queried)&&available!=0;s.status.maximumGenerated=limits.maximumGenerated;
-    s.status.knownMaximumMultiplier=limits.maximumMultiplier;
-    if(!fg_ngx::supported(in.multiplier,s.status.available,needsDriver!=0,limits.maximumGenerated))return s.fail(FrameGenerationNgxFailure::MultiplierUnsupported,queried);
+    const auto capability=queryDeviceCapability(in);
+    s.status.contextInitialized=capability.value.contextInitialized;
+    if(s.status.contextInitialized)s.stage(FrameGenerationNgxInitStage::Capabilities);
+    s.status.lastNgxResult=capability.value.lastNgxResult;
+    s.status.available=capability.available;s.status.maximumGenerated=capability.maximumGenerated;
+    s.status.knownMaximumMultiplier=capability.value.knownMaximumMultiplier;
+    const auto queryResult=static_cast<NVSDK_NGX_Result>(capability.value.lastNgxResult);
+    if(capability.failure!=FrameGenerationNgxFailure::None)return s.fail(capability.failure,queryResult);
+    if(!fg_ngx::supported(in.multiplier,s.status.available,capability.needsDriver,capability.maximumGenerated))return s.fail(FrameGenerationNgxFailure::MultiplierUnsupported,queryResult);
     s.stage(FrameGenerationNgxInitStage::GraphicsSetup);
     D3D12_COMMAND_QUEUE_DESC q{};q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;q.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     HRESULT hr=in.device->CreateCommandQueue(&q,IID_PPV_ARGS(&s.queue));
@@ -689,6 +727,7 @@ bool frameGenerationNgxTestEvaluation(unsigned multiplier,unsigned index,NVSDK_N
 #else
 // SDK-absent development builds keep the optional interface but cannot create
 // NGX resources, accept input ownership, or publish generated pixels.
+FrameGenerationNgxCapability frameGenerationNgxQueryCapability(const FrameGenerationNgxInit&){return {};}
 FrameGenerationNgx::~FrameGenerationNgx()=default;
 bool FrameGenerationNgx::initialize(const FrameGenerationNgxInit&){return false;}
 FrameGenerationNgxTicket FrameGenerationNgx::submit(const FrameGenerationNgxInput&){return {};}

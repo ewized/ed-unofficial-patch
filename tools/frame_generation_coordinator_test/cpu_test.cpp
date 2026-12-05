@@ -37,6 +37,7 @@ Log& Log::get() {static Log* instance = new Log; return *instance;}
 void Log::note(const char*, ...) {}
 FrameGenerationNgx::~FrameGenerationNgx() {if (impl_) std::abort();}
 bool FrameGenerationNgx::initialize(const FrameGenerationNgxInit&) {std::abort();}
+FrameGenerationNgxCapability frameGenerationNgxQueryCapability(const FrameGenerationNgxInit&) {std::abort();}
 FrameGenerationNgxTicket FrameGenerationNgx::submit(const FrameGenerationNgxInput&) {std::abort();}
 bool FrameGenerationNgx::collect() noexcept {std::abort();}
 bool FrameGenerationNgx::drain(uint32_t) noexcept {std::abort();}

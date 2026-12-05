@@ -66,7 +66,7 @@ template<class Check> void runFgLatePhaseCases(Check check) {
     b.generation=h.runtimeGeneration;b.referenceGeneration=h.poses.read().originGeneration;
     b.configGeneration=h.fgConfig;b.historyGeneration=status.historyGeneration;
     b.previousSequence=70;b.currentSequence=71;b.previousPoseDisplayTime=sourceTime-multiplier*period;
-    b.currentPoseDisplayTime=sourceTime;b.multiplier=multiplier;b.generatedCount=multiplier-1;b.phaseMask=(1u<<multiplier)-1u;
+    b.currentPoseDisplayTime=sourceTime;b.multiplier=multiplier;b.generatedCount=multiplier-1;b.phaseMask=edvrFgFullPhaseMask(multiplier);
     b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
     h.fgBootstrap.sync({b.generation,b.configGeneration,b.referenceGeneration,b.historyGeneration});
   };
@@ -104,6 +104,15 @@ template<class Check> void runFgLatePhaseCases(Check check) {
     "FG late phases: obsolete history cannot supply a later phase");
   check(h.fgPhaseSalvaged==4&&h.fgPhasesExhausted==2,
     "FG late phases: count rescued selections and expired series separately from rejected owners and epochs");
+  for(unsigned multiplier:{5u,6u}) {
+    prepare(multiplier);
+    check(choose((2*multiplier-1)*period,true)==Outcome::Generated&&images.next==multiplier-1&&
+      fgschedule::phaseTime(images.metadata,images.next)==sourceTime-period,
+      "FG late phases: 5x/6x salvage the last original SDK image with its own pose");
+    prepare(multiplier);
+    check(choose((2*multiplier-1)*period+1,true)==Outcome::Late&&!images.next,
+      "FG late phases: 5x/6x final deadline falls back to the native endpoint");
+  }
   for(bool ledger:{false,true})for(unsigned gap:{4u,20u,40u}) {
     h.fgBootstrap.clear();prepare(4);
     images.metadata.previousPoseDisplayTime=sourceTime-gap*period;
@@ -705,12 +714,14 @@ template<class Check> void runFgBootstrapCases(Check check) {
   ComPtr<ID3D11Device5> device5;ComPtr<ID3D11Fence> fence;HANDLE fenceHandle=nullptr;
   bool shared=SUCCEEDED(device.As(&device5))&&SUCCEEDED(device5->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&fence)))&&
     SUCCEEDED(fence->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&fenceHandle));
-  ComPtr<ID3D11Texture2D> sharedTextures[14];HANDLE textureHandles[14]{};
+  constexpr unsigned uiRole=2*EDVR_FG_MAX_PHASES,worldRole=uiRole+2;
+  constexpr unsigned spareRole=worldRole+2,badRole=spareRole+1,resourceCount=badRole+1;
+  ComPtr<ID3D11Texture2D> sharedTextures[resourceCount];HANDLE textureHandles[resourceCount]{};
   auto sharedDesc=td;sharedDesc.MiscFlags=D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
   const uint32_t transparentUi[16]{};const D3D11_SUBRESOURCE_DATA transparentUiData{transparentUi,16,0};
-  for(unsigned i=0;i<14&&shared;++i) {
-    ComPtr<IDXGIResource1> resource;auto description=sharedDesc;if(i==13)description.Width=8;
-    shared=SUCCEEDED(device->CreateTexture2D(&description,(i==8||i==9)?&transparentUiData:nullptr,&sharedTextures[i]))&&SUCCEEDED(sharedTextures[i].As(&resource))&&
+  for(unsigned i=0;i<resourceCount&&shared;++i) {
+    ComPtr<IDXGIResource1> resource;auto description=sharedDesc;if(i==badRole)description.Width=8;
+    shared=SUCCEEDED(device->CreateTexture2D(&description,(i==uiRole||i==uiRole+1)?&transparentUiData:nullptr,&sharedTextures[i]))&&SUCCEEDED(sharedTextures[i].As(&resource))&&
       SUCCEEDED(resource->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,nullptr,&textureHandles[i]));
   }
   check(shared,"FG bootstrap: real pending fence and texture handles");
@@ -719,11 +730,11 @@ template<class Check> void runFgBootstrapCases(Check check) {
     const bool adapterKnown=SUCCEEDED(device.As(&dxgi))&&SUCCEEDED(dxgi->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&adapterDesc));
     check(adapterKnown,"FG bootstrap: import adapter identity");
     provider.batch=batch(70,71);auto& pending=provider.batch;
-    pending.size=sizeof(pending);pending.version=EDVR_FG_BATCH_VERSION_4;pending.allocationId=1;pending.token=&provider;pending.width=pending.height=4;
+    pending.size=sizeof(pending);pending.version=EDVR_FG_BATCH_VERSION_5;pending.allocationId=1;pending.token=&provider;pending.width=pending.height=4;
     pending.format=DXGI_FORMAT_R8G8B8A8_UNORM;pending.readyFence=fenceHandle;pending.readyValue=1;
     pending.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;pending.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
     for(unsigned phase=0;phase<2;++phase)for(unsigned eye=0;eye<2;++eye)pending.textures[phase][eye]=textureHandles[phase*2+eye];
-    for(unsigned eye=0;eye<2;++eye){pending.uiTextures[eye]=textureHandles[8+eye];pending.nativeWorldTextures[eye]=textureHandles[10+eye];}
+    for(unsigned eye=0;eye<2;++eye){pending.uiTextures[eye]=textureHandles[uiRole+eye];pending.nativeWorldTextures[eye]=textureHandles[worldRole+eye];}
     for(auto* views:{&pending.previousViews,&pending.currentViews})for(auto& view:*views) {
       view.orientation[3]=1;view.fov[0]=view.fov[3]=-.7f;view.fov[1]=view.fov[2]=.7f;
     }
@@ -768,8 +779,9 @@ template<class Check> void runFgBootstrapCases(Check check) {
       while((collected=h.frameGeneration.collectImportPins())==S_FALSE&&GetTickCount64()<deadline)Sleep(1);
       check(collected==S_OK,"FG import: queued copies retire before the next token");
     };
-    for(unsigned m=2;m<=4;++m) {
-      pending.multiplier=m;pending.generatedCount=m-1;pending.phaseMask=(1u<<m)-1u;
+    unsigned priorMultiplier=0;
+    for(unsigned m:{2u,3u,4u,5u,6u,32u}) {
+      pending.multiplier=m;pending.generatedCount=m-1;pending.phaseMask=edvrFgFullPhaseMask(m);
       for(unsigned phase=0;phase<m;++phase)for(unsigned eye=0;eye<2;++eye)pending.textures[phase][eye]=textureHandles[phase*2+eye];
       {
         const auto valid=pending;const auto before=counts;
@@ -784,7 +796,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
           counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies&&
           counts.imported==before.imported&&counts.behindBeforeCopy==before.behindBeforeCopy&&
           provider.discarded==discarded+1&&provider.released==released+1&&provider.retired==retired,
-          "FG import: 2x/3x/4x generated batches with zero UI flags reject before reads or behind evidence");
+          "FG import: every tested multiplier generated batch with zero UI flags reject before reads or behind evidence");
         pending=valid;
       }
       const auto before=counts;
@@ -792,16 +804,21 @@ template<class Check> void runFgBootstrapCases(Check check) {
       check(pollBatch(m,71)==S_OK&&behind&&behind->uiFlags&&!behind->uiTextures[1]&&!behind->nativeWorldTextures[0]&&
         !images.ready&&counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies&&
         counts.behindBeforeCopy==before.behindBeforeCopy+1,
-        "FG import: 2x/3x/4x already displayed split UI skips every world, UI and phase copy");
+        "FG import: every tested multiplier already displayed split UI skips every world, UI and phase copy");
       provider.taken=false;
       check(pollBatch(m,70)==S_OK&&images.ready&&!behind&&images.metadata.generatedCount==m-1&&
         images.metadata.uiFlags==EDVR_FG_UI_NATIVE_COVERAGE&&
-        counts.textureOpens==before.textureOpens+(m==2?2*m+4:2)&&counts.eyeCopies==before.eyeCopies+2*m+4&&
-        counts.textureCacheHits==before.textureCacheHits+(m==2?0:2*m+2)&&
+        counts.textureOpens==before.textureOpens+(priorMultiplier?2*(m-priorMultiplier):2*m+4)&&counts.eyeCopies==before.eyeCopies+2*m+4&&
+        counts.textureCacheHits==before.textureCacheHits+(priorMultiplier?2*priorMultiplier+4:0)&&
         counts.imported==before.imported+1&&images.nativeUi.texture(vr::Eye_Right)&&images.nativeWorld.texture(vr::Eye_Left),
         "FG import: both-empty transparent UI retains split stereo/UI/world copies and stable allocation reuse");
-      retireImports();
+      check(images.phases[m-1].texture(vr::Eye_Left)&&images.phases[m-1].texture(vr::Eye_Right),
+        "FG import: highest generated phase has both real consumer images through phase31");
+      retireImports();priorMultiplier=m;
     }
+    // Continue cache lifetime fixtures at their original 4x cadence after all
+    // phases, including 5x/6x and 32x, have exercised the real importer.
+    pending.multiplier=4;pending.generatedCount=3;pending.phaseMask=edvrFgFullPhaseMask(4);
     const auto allocationOne=pending;
     // Once every plane exists, batch availability flags are not allocation
     // identity. Warmed native-only/generated/native-only imports reuse it.
@@ -823,24 +840,24 @@ template<class Check> void runFgBootstrapCases(Check check) {
         counts.textureCacheHits==before.textureCacheHits+12&&counts.eyeCopies==before.eyeCopies+12,
         "FG import cache: same allocation reuses all wrappers but preserves every private copy");
       retireImports();
-      pending.textures[0][0]=textureHandles[12];provider.taken=false;
+      pending.textures[0][0]=textureHandles[spareRole];provider.taken=false;
       check(pollBatch(4,70)==E_INVALIDARG&&counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies+12,
         "FG import cache: same allocation cannot change its known role handle");
-      pending=allocationOne;pending.allocationId=2;pending.textures[0][0]=textureHandles[13];provider.taken=false;
+      pending=allocationOne;pending.allocationId=2;pending.textures[0][0]=textureHandles[badRole];provider.taken=false;
       const auto copied=counts.eyeCopies;
       check(pollBatch(4,70)==E_INVALIDARG&&counts.eyeCopies==copied,
         "FG import cache: a newly opened resource still requires the exact real texture descriptor");
       pending=allocationOne;
     }
-    // Exact legacy prefixes carry no allocation proof and always open anew.
-    for(unsigned version:{EDVR_FG_BATCH_VERSION_3,EDVR_FG_BATCH_VERSION_2}) {
-      pending=allocationOne;pending.version=version;pending.size=edvrFgBatchSize(version);pending.allocationId=0;
-      if(version==EDVR_FG_BATCH_VERSION_2){pending.generatedCount=0;pending.phaseMask=1;pending.uiFlags=0;
-        for(auto& handle:pending.uiTextures)handle=nullptr;for(auto& handle:pending.nativeWorldTextures)handle=nullptr;}
-      const unsigned opened=version==EDVR_FG_BATCH_VERSION_3?12:2;
-      for(unsigned repeat=0;repeat<2;++repeat){const auto before=counts;provider.taken=false;
-        check(pollBatch(4,70)==S_OK&&counts.textureOpens==before.textureOpens+opened&&counts.textureCacheHits==before.textureCacheHits,
-          "FG import cache: validated legacy batch remains an uncached import");retireImports();}
+    // A legacy producer response must be rejected before any texture read.
+    for(unsigned version:{EDVR_FG_BATCH_VERSION_2,EDVR_FG_BATCH_VERSION_3,EDVR_FG_BATCH_VERSION_4}) {
+      for(unsigned size:{version==2?392u:version==3?408u:416u,unsigned(sizeof(EdvrFgBatch))}) {
+        pending=allocationOne;pending.version=version;pending.size=size;provider.taken=false;
+        const auto before=counts;
+        check(pollBatch(4,70)==E_INVALIDARG&&!images.ready&&!behind&&
+          counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies,
+          "FG import: legacy version rejects with either old or new size before reads");
+      }
     }
     for(uint64_t allocation=2;allocation<=4;++allocation) {
       pending=allocationOne;pending.allocationId=allocation;provider.taken=false;const auto before=counts;
@@ -876,7 +893,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
     }
     pending=allocationOne;
     const auto valid=pending;
-    for(unsigned invalid=0;invalid<10;++invalid) {
+    for(unsigned invalid=0;invalid<13;++invalid) {
       pending=valid;provider.taken=false;
       switch(invalid) {
       case 0:++pending.historyGeneration;break;
@@ -889,6 +906,9 @@ template<class Check> void runFgBootstrapCases(Check check) {
       case 7:pending.currentPoseDisplayTime-=500000001;break;
       case 8:pending.allocationId=0;break;
       case 9:pending.version=EDVR_FG_BATCH_VERSION_3;break;
+      case 10:pending.generatedCount=EDVR_FG_MAX_PHASES;break;
+      case 11:pending.generatedCount=UINT32_MAX;break;
+      case 12:pending.multiplier=EDVR_FG_MAX_PHASES+1;break;
       }
       const auto before=counts;
       check(pollBatch(4,71)==E_INVALIDARG&&!behind&&!images.ready&&counts.behindBeforeCopy==before.behindBeforeCopy&&

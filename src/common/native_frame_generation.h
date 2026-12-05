@@ -6,10 +6,11 @@
 #include <stdint.h>
 
 #define EDVR_NATIVE_FRAME_GENERATION_VERSION_1 1u
-#define EDVR_FG_MAX_PHASES 4u
+#define EDVR_FG_MAX_PHASES edvr::kNativeFgMaxMultiplier
 #define EDVR_FG_BATCH_VERSION_2 2u
 #define EDVR_FG_BATCH_VERSION_3 3u
 #define EDVR_FG_BATCH_VERSION_4 4u
+#define EDVR_FG_BATCH_VERSION_5 5u
 #define EDVR_FG_UI_NATIVE_COVERAGE 1u
 // Camera guides failed validation. This wire value is shared by the provider
 // and the XR owner's native-only handoff.
@@ -45,7 +46,7 @@ enum EdvrFgState : uint32_t {
 };
 struct EdvrFgStatus {
   uint32_t size, version;
-  uint32_t requestedMultiplier, activeMultiplier; // exactly 0, 2, 3 or 4
+  uint32_t requestedMultiplier, activeMultiplier; // zero or a fixed multiplier through kNativeFgMaxMultiplier
   uint32_t state, lastFailure;
   uint64_t generation, configGeneration, historyGeneration;
   uint64_t sourcePairs, generatedPairs, suppressedPairs, refusedPairs, busyPairs;
@@ -68,6 +69,7 @@ struct EdvrFgBatch {
   // interpolations in SDK index order between previous and current. A mask bit
   // is set only for a completely ready stereo pair. Native-only warmup/fallback
   // batches have phaseMask=1; no unavailable generated image is invented.
+  // V5 uses the common multiplier capacity; all later fields move with it.
   HANDLE textures[EDVR_FG_MAX_PHASES][2];
   HANDLE readyFence;
   uint64_t readyValue;
@@ -88,15 +90,25 @@ struct EdvrFgBatch {
   uint64_t allocationId;
 };
 
-// Legacy callers own only their version's prefix. Never read/write past it.
+// V5 expands the phase array. V2/V3/V4 have different offsets after textures;
+// reject them before touching any payload or exporting a token. There is no
+// legacy prefix in this layout, even when the caller supplies its old size.
 constexpr uint32_t edvrFgBatchSize(uint32_t version) noexcept {
-  return version==EDVR_FG_BATCH_VERSION_2?uint32_t(offsetof(EdvrFgBatch,nativeWorldTextures)):
-    version==EDVR_FG_BATCH_VERSION_3?uint32_t(offsetof(EdvrFgBatch,allocationId)):
-    version==EDVR_FG_BATCH_VERSION_4?uint32_t(sizeof(EdvrFgBatch)):0u;
+  return version==EDVR_FG_BATCH_VERSION_5?uint32_t(sizeof(EdvrFgBatch)):0u;
 }
 constexpr bool edvrFgBatchProtocol(uint32_t size,uint32_t version) noexcept {
   return size&&size==edvrFgBatchSize(version);
 }
+// Phase masks have exactly 32 bits. Never shift a 32-bit one by 32.
+constexpr uint32_t edvrFgFullPhaseMask(unsigned phases) noexcept {
+  return phases==32u?UINT32_MAX:phases&&phases<32u?(uint32_t(1)<<phases)-1u:0u;
+}
+constexpr bool edvrFgBatchPhases(unsigned multiplier,unsigned generatedCount,uint32_t phaseMask) noexcept {
+  return edvr::nativeFgFixedMultiplier(multiplier)&&generatedCount<EDVR_FG_MAX_PHASES&&
+    ((generatedCount==0&&phaseMask==1u)||
+     (generatedCount==multiplier-1u&&phaseMask==edvrFgFullPhaseMask(multiplier)));
+}
+static_assert(EDVR_FG_MAX_PHASES<=32u,"FG wire phase mask capacity");
 
 typedef HRESULT (WINAPI *EdvrFgGetStatus)(void*, EdvrFgStatus*);
 // CPU-only, XR owner, before releasing the native source credit. This metadata
@@ -136,5 +148,6 @@ extern "C" HRESULT WINAPI edvrAcquireNativeFrameGeneration(const EdvrFgRequest*,
 #ifdef _WIN64
 static_assert(sizeof(EdvrFgView)==44, "FG view ABI");
 static_assert(sizeof(EdvrFgRequest)==24, "FG request ABI");
+static_assert(sizeof(EdvrFgBatch)==864&&offsetof(EdvrFgBatch,allocationId)==856, "FG batch V5 ABI");
 static_assert(sizeof(EdvrFgTable)==88, "FG table ABI");
 #endif

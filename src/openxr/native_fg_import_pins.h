@@ -1,4 +1,5 @@
 #pragma once
+#include "../common/native_fg_multiplier.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +51,7 @@ template<class Pin,class Descriptor,size_t Capacity=3> class NativeFgImportCache
   void clear(){for(auto& entry:entries_)entry=Entry{};next_=0;}
   size_t size()const{size_t count=0;for(const auto& entry:entries_)if(entry.allocation)++count;return count;}
  private:
-  static constexpr size_t kResources=12; // four stereo phases, UI and native world
+  static constexpr size_t kResources=2*kNativeFgMaxMultiplier+4; // stereo phases, UI and native world
   struct Resource {uintptr_t handle=0;Pin pin{};Descriptor description{};};
   struct Entry {uint64_t allocation=0;Signature signature{};std::array<Resource,kResources> resources{};};
   std::array<Entry,Capacity> entries_{};size_t next_=0;
@@ -94,6 +95,6 @@ template<class Pin> class NativeFgImportPins {
  private:
   static constexpr uint64_t max(){return (std::numeric_limits<uint64_t>::max)();}
   void clear(){for(auto& pin:pins_)pin=Pin{};ready_=Pin{};count_=0;value_=0;phase_=Phase::Empty;}
-  std::array<Pin,12> pins_{};Pin ready_{};size_t count_=0;uint64_t value_=0;Phase phase_=Phase::Empty;
+  std::array<Pin,2*kNativeFgMaxMultiplier+4> pins_{};Pin ready_{};size_t count_=0;uint64_t value_=0;Phase phase_=Phase::Empty;
 };
 } // namespace edvr::openxr

@@ -1,4 +1,5 @@
 #pragma once
+#include "../common/native_frame_generation.h"
 #include "../common/native_fg_multiplier.h"
 #include "native_fg_timeline.h"
 #include <cstdint>
@@ -167,7 +168,7 @@ public:
        batch.currentSequence!=displayed_)return;
     if(lastTrialSource_) {
       if(batch.currentSequence<=lastTrialSource_||!previousDisplayedTick_||previousDisplayedTick_>=displayedTick_||
-         tick<=displayedTick_||tick-displayedTick_!=1||batch.phaseMask!=((1u<<batch.multiplier)-1u)||
+         tick<=displayedTick_||tick-displayedTick_!=1||batch.phaseMask!=edvrFgFullPhaseMask(batch.multiplier)||
          batch.previousPoseDisplayTime<=0||batch.previousPoseDisplayTime>=batch.currentPoseDisplayTime)return;
       const auto slots=timeline_.opportunities(batch.currentPoseDisplayTime,displayTime,period,0);
       if(!slots||!*slots||*slots>batch.multiplier+1)return;

@@ -133,7 +133,10 @@ struct Fixture {
   OwnerService owner;
   RenderThreadDispatcher dispatcher{owner};
   RenderRoute route{dispatcher};
-  NativeRuntimeHost host{owner,dispatcher,route};
+  // The host owns phase/import storage. Keep it on the heap, as production
+  // does, so nested fixtures do not consume the Windows test thread's stack.
+  std::unique_ptr<NativeRuntimeHost> hostStorage=std::make_unique<NativeRuntimeHost>(owner,dispatcher,route);
+  NativeRuntimeHost& host=*hostStorage;
   bool initialized=false;
   explicit Fixture(bool useStage=false) {
     active=&fake;fake.naturalType=useStage?XR_REFERENCE_SPACE_TYPE_STAGE:XR_REFERENCE_SPACE_TYPE_LOCAL;

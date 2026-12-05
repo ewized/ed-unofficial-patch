@@ -56,6 +56,7 @@ std::mutex ngxContextMutex;
 // Exactly the contexts this integration successfully initialized. Retained
 // for process life: the backend never performs a global NGX shutdown.
 std::array<ID3D12Device*, 16> ownedNgxDevices{};
+std::array<HMODULE, 16> ownedNgxModules{};
 unsigned ownedNgxCount = 0;
 
 struct Matrix {double m[4][4]{};};
@@ -217,6 +218,8 @@ struct Coordinator {
     const uint64_t generation;
     const bool recomposeUi;
     std::atomic<bool> closed{false}, workerStarted{false};
+    std::atomic<bool> capabilityRunning{false};
+    std::atomic<uint64_t> capabilityRetryAfter{0};
     // The host retains the game device until close reports completion.
     // acquireMutex serializes these shutdown fields with the next acquisition.
     bool retired = false, quarantined = false;
@@ -262,6 +265,8 @@ struct Coordinator {
     bool captureAllowed = false, observedAdjacent = false;
     ID3D11Texture2D* submitted[2]{};
     ID3D11Texture2D* temporalOutput[2]{};
+    std::mutex pathsMutex;
+    bool pathsReady = false;
     std::wstring features, data;
 };
 std::atomic<Coordinator*> current{nullptr};
@@ -522,6 +527,8 @@ void temporalUnsupported(Coordinator& c) noexcept {
         clearWork(c, EDVR_FG_UNAVAILABLE);
 }
 bool paths(Coordinator& c) {
+    std::lock_guard<std::mutex> lock(c.pathsMutex);
+    if (c.pathsReady) return true;
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
         reinterpret_cast<LPCWSTR>(&nativeFgAcquire), &module)) return false;
@@ -536,7 +543,78 @@ bool paths(Coordinator& c) {
     c.data = std::wstring(local) + L"\\" + kAppDataDirNameW;
     if (!CreateDirectoryW(c.data.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
     c.data += L"\\NGX-FG";
-    return CreateDirectoryW(c.data.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    c.pathsReady = CreateDirectoryW(c.data.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    return c.pathsReady;
+}
+
+// This query is independent of cadence and capture admission. It runs only
+// after F8 asks, on the exact adapter used by the game, without creating an FG
+// feature, queues, output textures or an interpolation worker.
+void capabilityWorker(Coordinator* c, ComPtr<ID3D11Device> gameDevice) noexcept {
+    HMODULE module = nullptr;
+    ComPtr<ID3D12Device> device;
+    try {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC description{};
+        HRESULT hr = gameDevice.As(&dxgi);
+        if (SUCCEEDED(hr)) hr = dxgi->GetAdapter(&adapter);
+        if (SUCCEEDED(hr)) hr = adapter->GetDesc(&description);
+        if (SUCCEEDED(hr) && description.VendorId != 0x10de) {
+            c->maximumMultiplier.store(1, std::memory_order_release);
+        } else if (SUCCEEDED(hr) && !c->closed.load() && paths(*c)) {
+            wchar_t file[32768]{};
+            const UINT length = GetSystemDirectoryW(file, 32768);
+            if (length && length + 12 < 32768 && !wcscat_s(file, L"\\d3d12.dll"))
+                module = LoadLibraryExW(file, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            using CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+            const auto create = module ? reinterpret_cast<CreateDevice>(GetProcAddress(module, "D3D12CreateDevice")) : nullptr;
+            hr = create ? create(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)) : E_NOINTERFACE;
+            if (SUCCEEDED(hr)) {
+                const auto luid = device->GetAdapterLuid();
+                if (luid.LowPart != description.AdapterLuid.LowPart || luid.HighPart != description.AdapterLuid.HighPart)
+                    hr = E_INVALIDARG;
+            }
+            if (SUCCEEDED(hr) && !c->closed.load()) {
+                FrameGenerationNgxInit init;
+                init.device = device.Get();
+                init.featureDirectory = c->features.c_str(); init.dataDirectory = c->data.c_str();
+                std::lock_guard<std::mutex> contextLock(ngxContextMutex);
+                bool known = false;
+                for (unsigned i = 0; i < ownedNgxCount; ++i) if (ownedNgxDevices[i] == device.Get()) known = true;
+                init.ngxAlreadyInitialized = known; init.privateNgxDevice = !known;
+                if (known || ownedNgxCount < ownedNgxDevices.size()) {
+                    const auto capability = frameGenerationNgxQueryCapability(init);
+                    if (!known && capability.contextInitialized) {
+                        device->AddRef(); ownedNgxDevices[ownedNgxCount] = device.Get();
+                        ownedNgxModules[ownedNgxCount++] = module; module = nullptr;
+                    }
+                    // A later live feature query remains authoritative. Never
+                    // replace its verified answer with an inconclusive probe.
+                    uint32_t unknown = 0;
+                    if (capability.knownMaximumMultiplier)
+                        c->maximumMultiplier.compare_exchange_strong(unknown, capability.knownMaximumMultiplier,
+                            std::memory_order_release, std::memory_order_relaxed);
+                    Log::get().note("native fg: adapter capability query maximum_multiplier=%u ngx=0x%08x; settings unchanged.",
+                        capability.knownMaximumMultiplier, capability.lastNgxResult);
+                }
+            }
+        }
+    } catch (...) {
+        Log::get().note("native fg: adapter capability query failed; supported choices remain unknown.");
+    }
+    device.Reset();
+    if (module) FreeLibrary(module);
+    gameDevice.Reset();
+    c->capabilityRetryAfter.store(GetTickCount64() + 10000, std::memory_order_release);
+    c->capabilityRunning.store(false, std::memory_order_release);
+}
+template<class Launch> bool launchCapability(Coordinator& c, uint64_t now, Launch&& launch) {
+    if (c.closed.load() || c.capabilityRunning.load() || c.maximumMultiplier.load() ||
+        now < c.capabilityRetryAfter.load()) return false;
+    c.capabilityRunning = true;
+    try { launch(); return true; }
+    catch (...) { c.capabilityRetryAfter = now + 10000; c.capabilityRunning = false; return false; }
 }
 bool retireBackendOnly(Work& work, const FrameGenerationNgxTicket& ticket,
     const FrameGenerationRecompositionTicket& prepared) noexcept {
@@ -754,7 +832,8 @@ void worker(Coordinator* c) noexcept {
                     init.ngxAlreadyInitialized = known; init.privateNgxDevice = !known;
                     if (known || ownedNgxCount < ownedNgxDevices.size()) {
                         initialized = ngx->initialize(init);
-                        c->maximumMultiplier=ngx->status().knownMaximumMultiplier;
+                        const auto maximum = ngx->status().knownMaximumMultiplier;
+                        if (maximum) c->maximumMultiplier.store(maximum, std::memory_order_release);
                         if (!known && ngx->status().initStage >= FrameGenerationNgxInitStage::Capabilities) {
                             init.device->AddRef(); ownedNgxDevices[ownedNgxCount++] = init.device;
                         }
@@ -1141,7 +1220,7 @@ HRESULT WINAPI close(void* pointer) {
         }
         c->wake.notify_all();
     }
-    if (c->workerStarted.load(std::memory_order_acquire)) return E_PENDING;
+    if (c->workerStarted.load(std::memory_order_acquire) || c->capabilityRunning.load(std::memory_order_acquire)) return E_PENDING;
 
     // NativeModule closes its producer gates before the XR owner gets here.
     // An exceptional worker exit can leave work it never submitted in the queue.
@@ -1228,6 +1307,18 @@ void nativeFgAutoObserve(const fg_auto::Sample& sample) noexcept {
 uint32_t nativeFgMaximumMultiplier() noexcept {
     auto* c=current.load(std::memory_order_acquire);
     return c&&!c->closed.load(std::memory_order_acquire)?c->maximumMultiplier.load(std::memory_order_acquire):0;
+}
+void nativeFgRequestCapability(ID3D11Device* device) noexcept {
+    if (!device) return;
+    try {
+        std::lock_guard<std::mutex> lock(acquireMutex);
+        auto* c = current.load(std::memory_order_acquire);
+        if (!c || c->device != device) return;
+        launchCapability(*c, GetTickCount64(), [&] {
+            ComPtr<ID3D11Device> retained = device;
+            std::thread(capabilityWorker, c, std::move(retained)).detach();
+        });
+    } catch (...) {}
 }
 bool nativeFgRequested() noexcept {return requested.load(std::memory_order_relaxed) != 0;}
 bool nativeFgManualOff() noexcept {
@@ -1806,11 +1897,11 @@ void testFencedBootstrap(Coordinator& c, const EdvrFgTable& table, Check check) 
         pins[i] = std::shared_ptr<FrameGenerationInteropLease>(identity,
             reinterpret_cast<FrameGenerationInteropLease*>(identity.get()));
         auto& batch = batches[i];
-        batch.size=sizeof(batch);batch.version=EDVR_FG_BATCH_VERSION_4;batch.allocationId=i+1;batch.generation=c.generation;
+        batch.size=sizeof(batch);batch.version=EDVR_FG_BATCH_VERSION_5;batch.allocationId=i+1;batch.generation=c.generation;
         batch.configGeneration=config;batch.historyGeneration=history;batch.currentSequence=c.captureSequence+i+1;
         batch.previousSequence=batch.currentSequence-1;
         batch.multiplier=multiplier;batch.generatedCount=i ? multiplier-1 : 0;
-        batch.phaseMask=i ? (1u<<multiplier)-1u : 1u;
+        batch.phaseMask=i ? edvrFgFullPhaseMask(multiplier) : 1u;
     }
     const bool seeded = output.testSeedRetirement(&fence,pins,batches,tickets);
     check(seeded);
@@ -1828,7 +1919,7 @@ void testFencedBootstrap(Coordinator& c, const EdvrFgTable& table, Check check) 
     fence.Signal(1);
     promoteReady(c);
     check(table.getStatus(table.context,&report)==S_OK && !openxr::fgadmission::providerReady(report,c.generation));
-    EdvrFgBatch tooSoon{sizeof(tooSoon),EDVR_FG_BATCH_VERSION_4};
+    EdvrFgBatch tooSoon{sizeof(tooSoon),EDVR_FG_BATCH_VERSION_5};
     check(table.poll(table.context,&tooSoon)==S_FALSE && !tooSoon.token);
     c.ready.pop_front(); // Ordinary native already presented this seed.
 
@@ -1871,7 +1962,7 @@ void testFencedBootstrap(Coordinator& c, const EdvrFgTable& table, Check check) 
         c.latestReady.load()==batches[2].currentSequence && !report.latestReadySequence);
     EdvrFgBatch unsupported{sizeof(EdvrFgBatch),EDVR_FG_BATCH_VERSION_3};
     check(table.poll(table.context,&unsupported)==E_INVALIDARG&&!unsupported.token&&c.ready.size()==2&&!c.latestExported.load());
-    EdvrFgBatch claimed{sizeof(claimed),EDVR_FG_BATCH_VERSION_4};
+    EdvrFgBatch claimed{sizeof(claimed),EDVR_FG_BATCH_VERSION_5};
     check(table.poll(table.context,&claimed)==S_OK && claimed.token && claimed.generatedCount==multiplier-1 && claimed.phaseMask==batches[1].phaseMask);
     check(table.getStatus(table.context,&report)==S_OK && report.latestReadySequence==batches[1].currentSequence &&
         report.latestReadySequence==claimed.currentSequence);
@@ -1920,7 +2011,10 @@ void testUiRecompositionSelection(EdvrFgRequest request, Check check) {
 
 unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     unsigned failures = 0, checks = 0;
-    const auto check = [&](bool pass) {++checks; if (!pass) ++failures;};
+    const auto check = [&](bool pass) {
+        ++checks;
+        if (!pass) {++failures; std::printf("FAIL coordinator CPU check=%u\n", checks);}
+    };
     const auto closeFloat = [](float a, float b) {return std::fabs(a - b) < 1e-5f;};
     {
         struct Recorder {
@@ -2027,6 +2121,26 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     EdvrFgTable table{};table.size=sizeof(table);table.version=1;
     check(nativeFgAcquire(&request,&table)==S_OK);
     check(nativeFgMaximumMultiplier()==0);
+    nativeFgRequestCapability(nullptr);
+    nativeFgRequestCapability(reinterpret_cast<ID3D11Device*>(uintptr_t(2)));
+    check(!current.load()->capabilityRunning && !current.load()->capabilityRetryAfter.load());
+    Coordinator probe(reinterpret_cast<ID3D11Device*>(uintptr_t(1)), 19);
+    unsigned launches = 0;
+    check(!launchCapability(probe, 100, [] { throw std::bad_alloc(); }) &&
+        !probe.capabilityRunning && probe.capabilityRetryAfter.load() == 10100);
+    check(!launchCapability(probe, 10100-1, [&] { ++launches; }) && launches == 0);
+    check(launchCapability(probe, 10100, [&] { ++launches; }) && probe.capabilityRunning);
+    check(!launchCapability(probe, 20100, [&] { ++launches; }) && launches == 1);
+    // An inconclusive result backs off; the next open-menu request can
+    // recover a verified 6x answer without changing the saved Off setting.
+    probe.capabilityRetryAfter = 20100; probe.capabilityRunning = false;
+    check(!launchCapability(probe, 20100-1, [&] { ++launches; }) && launches == 1);
+    check(launchCapability(probe, 20100, [&] {
+        ++launches; probe.maximumMultiplier = 6; probe.capabilityRunning = false;
+    }) && launches == 2 && probe.maximumMultiplier.load() == 6 && !nativeFgRequested());
+    check(!launchCapability(probe, 30100, [&] { ++launches; }) && launches == 2);
+    probe.maximumMultiplier = 0; probe.closed = true;
+    check(!launchCapability(probe, 30100, [&] { ++launches; }) && launches == 2);
     current.load()->maximumMultiplier=2;check(nativeFgMaximumMultiplier()==2);
     EdvrFgStatus report{};report.size=sizeof(report);report.version=1;
     check(table.getStatus(table.context,&report)==S_OK && report.state==EDVR_FG_OFF);
@@ -2103,7 +2217,7 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         VirtualFree(pages,0,MEM_RELEASE);
     }
     const auto before=c->history.load();check(table.invalidate(table.context,9)==S_OK && c->history.load()==before+1);
-    EdvrFgBatch batch{};batch.size=sizeof(batch);batch.version=EDVR_FG_BATCH_VERSION_4;check(table.poll(table.context,&batch)==S_FALSE && !batch.token);
+    EdvrFgBatch batch{};batch.size=sizeof(batch);batch.version=EDVR_FG_BATCH_VERSION_5;check(table.poll(table.context,&batch)==S_FALSE && !batch.token);
     FrameGenerationOutputStatus outputStatus;outputStatus.initialized=true;
     outputStatus.failure=FrameGenerationOutputFailure::Busy;outputStatus.lastHresult=S_FALSE;
     for (const auto state : {EDVR_FG_ARMING,EDVR_FG_READY}) {
@@ -2134,7 +2248,12 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     check(table.getStatus(table.context,&report)==S_OK && report.state==EDVR_FG_FAILED);
     auto fatalOutput=outputStatus;fatalOutput.quarantined=true;refuseOutput(*c,fatalOutput);
     check(table.getStatus(table.context,&report)==S_OK && report.state==EDVR_FG_FAILED);
-    nativeFgSetRequestedMultiplier(5);table.getStatus(table.context,&report);check(report.requestedMultiplier==0 && report.state==EDVR_FG_OFF);
+    for (unsigned multiplier : {5u, 6u, kNativeFgMaxMultiplier}) {
+        nativeFgSetRequestedMultiplier(multiplier); table.getStatus(table.context,&report);
+        check(report.requestedMultiplier==multiplier && report.state!=EDVR_FG_OFF);
+    }
+    nativeFgSetRequestedMultiplier(kNativeFgMaxMultiplier+1);table.getStatus(table.context,&report);
+    check(report.requestedMultiplier==0 && report.state==EDVR_FG_OFF);
     nativeFgSetRequestedMultiplier(3);table.getStatus(table.context,&report);
     check(report.requestedMultiplier==3 && report.state==EDVR_FG_ARMING && !report.activeMultiplier);
     FrameGenerationNgxStatus ngxStatus;
@@ -2308,6 +2427,9 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     EdvrFgTable retry{}; retry.size=sizeof(retry); retry.version=1;
     check(nativeFgAcquire(&request,&retry)==E_PENDING);
     c->workerStarted=false;
+    c->capabilityRunning=true;
+    check(table.close(table.context)==E_PENDING && !producerLease.expired());
+    c->capabilityRunning=false;
     check(table.close(table.context)==S_OK && producerLease.expired() && c->retired);
     refuseOutput(*c,outputStatus);
     check(c->state.load()==EDVR_FG_CLOSING && table.getStatus(table.context,&report)==S_OK &&

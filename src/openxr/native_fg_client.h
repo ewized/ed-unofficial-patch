@@ -82,6 +82,8 @@ class NativeFgClient final {
     hr=device5->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&retired));if(FAILED(hr))return hr;
     HANDLE handle=nullptr;hr=retired->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&handle);if(FAILED(hr))return hr;
     device_=device;context_=context;device5_=device5;context4_=context4;retired_=retired;retiredHandle_=handle;luid_=desc.AdapterLuid;
+    // EyeCapture initialization stores the device/context only. Full-eye
+    // textures are allocated lazily by capture for the advertised phases.
     for(auto& image:images_.phases) {hr=image.initialize(device);if(FAILED(hr))return hr;}
     hr=images_.nativeUi.initialize(device);if(FAILED(hr))return hr;
     hr=images_.nativeWorld.initialize(device);if(FAILED(hr))return hr;
@@ -102,17 +104,16 @@ class NativeFgClient final {
     if(collected!=S_OK)return collected;
     if(images_.ready)return S_FALSE;
     if(!pending_.token) {
-      pending_={sizeof(pending_),EDVR_FG_BATCH_VERSION_4};
+      pending_={sizeof(pending_),EDVR_FG_BATCH_VERSION_5};
       const HRESULT hr=table_.poll(table_.context,&pending_);
       if(hr!=S_OK){if(hr==S_FALSE)++counts_.noExport;pending_={};return hr;}
     }
     const auto& b=pending_;
-    const unsigned full=(1u<<multiplier)-1u;
     if(!edvrFgBatchProtocol(b.size,b.version)||!b.token||
-       (b.version==EDVR_FG_BATCH_VERSION_4&&!b.allocationId)||
+       !b.allocationId||
        b.generation!=generation||b.referenceGeneration!=reference||b.configGeneration!=config||!history||b.historyGeneration!=history||
        !b.currentSequence||(b.generatedCount&&b.currentSequence<=b.previousSequence)||b.multiplier!=multiplier||
-       (b.phaseMask!=1u&&b.phaseMask!=full)||b.generatedCount!=((b.phaseMask==1u)?0u:multiplier-1u)||
+       !edvrFgBatchPhases(b.multiplier,b.generatedCount,b.phaseMask)||
        b.width!=width||b.height!=height||!width||!height||b.format!=DXGI_FORMAT_R8G8B8A8_UNORM||
        b.adapterLuidLow!=luid_.LowPart||b.adapterLuidHigh!=luid_.HighPart||
        !b.readyFence||!b.readyValue||b.currentPoseDisplayTime<=0||
@@ -121,7 +122,7 @@ class NativeFgClient final {
        !validViews(b.currentViews)|| (b.generatedCount&&!validViews(b.previousViews))||
        (b.uiFlags!=0&&b.uiFlags!=EDVR_FG_UI_NATIVE_COVERAGE)||b.reserved||
        (b.generatedCount&&b.uiFlags!=EDVR_FG_UI_NATIVE_COVERAGE)||
-       (b.uiFlags&&(b.version==EDVR_FG_BATCH_VERSION_2||!b.generatedCount||!b.uiTextures[0]||!b.uiTextures[1]))||
+       (b.uiFlags&&(!b.generatedCount||!b.uiTextures[0]||!b.uiTextures[1]))||
        (b.uiFlags&&(!b.nativeWorldTextures[0]||!b.nativeWorldTextures[1]))||
        (!b.uiFlags&&(b.uiTextures[0]||b.uiTextures[1]||b.nativeWorldTextures[0]||b.nativeWorldTextures[1])))return discardPending(E_INVALIDARG);
     if(!validTextureHandles(b))return discardPending(E_INVALIDARG);
@@ -290,20 +291,13 @@ class NativeFgClient final {
         desc.SampleDesc.Count,desc.SampleDesc.Quality,uint32_t(desc.Usage),desc.BindFlags,desc.CPUAccessFlags,desc.MiscFlags};
       return true;
     };
-    if(batch.version==EDVR_FG_BATCH_VERSION_4) {
-      const ImportCache::Signature signature{batch.width,batch.height,batch.format,
-        batch.adapterLuidLow,uint32_t(batch.adapterLuidHigh)};
-      const auto result=importCache_.resolve(batch.allocationId,signature,role,reinterpret_cast<uintptr_t>(handle),
-        open,describe,output);
-      if(result==ImportCache::Result::OpenFailed)return FAILED(opened)?opened:E_FAIL;
-      if(result==ImportCache::Result::Invalid)return E_INVALIDARG;
-      if(result==ImportCache::Result::Reused)++counts_.textureCacheHits;
-    } else {
-      // An exact legacy prefix has no allocation-incarnation proof. Opening
-      // every image is the safe route; never derive an identity from handles.
-      output=open();if(FAILED(opened)||!output)return FAILED(opened)?opened:E_FAIL;
-      TextureDescription descriptor{};if(!describe(output,descriptor))return E_INVALIDARG;
-    }
+    const ImportCache::Signature signature{batch.width,batch.height,batch.format,
+      batch.adapterLuidLow,uint32_t(batch.adapterLuidHigh)};
+    const auto result=importCache_.resolve(batch.allocationId,signature,role,reinterpret_cast<uintptr_t>(handle),
+      open,describe,output);
+    if(result==ImportCache::Result::OpenFailed)return FAILED(opened)?opened:E_FAIL;
+    if(result==ImportCache::Result::Invalid)return E_INVALIDARG;
+    if(result==ImportCache::Result::Reused)++counts_.textureCacheHits;
     return importPins_.add(Microsoft::WRL::ComPtr<IUnknown>(output.Get()))?S_OK:E_OUTOFMEMORY;
   }
   static bool validTextureHandles(const EdvrFgBatch& batch) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "../common/native_fg_multiplier.h"
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -11,9 +12,9 @@ namespace edvr::openxr::fgbootstrap {
 // Require exact owner wait timestamps within one epoch and panel rate.
 // The aggregate interval check catches drift that would add an opportunity.
 class Timeline {
-  // The longest horizon is 4x plus three intermediate phases, and one entry
-  // is needed for the original source pose.
-  static constexpr unsigned capacity=8;
+  // Retain the longest source horizon, every intermediate phase, and the
+  // original source pose for any supported fixed multiplier.
+  static constexpr unsigned capacity=2*kNativeFgMaxMultiplier;
   struct Slot {uint64_t tick=0;int64_t time=0,nextPeriod=0;};
   Slot slots_[capacity]{};
   unsigned latest_=0,size_=0;

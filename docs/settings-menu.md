@@ -17,7 +17,7 @@
     `advanced.ui_replay` (retired 48ad7689), the Foveation centre row
     (`experimental.foveation_centre`) and the three `Trim view` rows (ini-only
     since 2026-09-29). Its `Settlement detail` row: removed 2026-10-08 (claude/remove-settlement-detail).
-  - **NVIDIA low latency:** [Reflex frame timing](input-latency.md#reflex-frame-timing) describes how the native VR session qualifies its source.
+  - **NVIDIA low latency:** [Reflex frame timing](input-latency.md#reflex-frame-timing) describes how the native VR session qualifies its source. 2026-12-05: native FG menu choices follow verified GPU/driver limits through 32x, retaining saved settings; not built or tested. See "Frame generation in native OpenXR VR" below.
   - Monitor page: no rows the compositor's frame timing filled (frame_flag v34).
   - Single-line overlay: fits text, keeps font size across OpenXR resolutions,
     and shows application GPU/CPU timings. Full desktop gates passed;
@@ -369,8 +369,10 @@ flat view only. `flat_sharpen_test` holds the tables and the menu.cpp wiring.
 
 On the headset's Performance page, **Frame generation (experimental)**
 (`fix.frame_generation`) defaults to **Off**. With DLSS or DLAA and a compatible
-NVIDIA GPU, **2x**, **3x** and **4x** request one, two and three intermediate
-world images per native stereo pair. HUD content updates with the native pair.
+NVIDIA GPU, a fixed multiplier from **2x** through **32x** requests intermediate
+world images per native stereo pair: one less than the multiplier. For
+example, **6x** requests five intermediate images. The GPU and driver must
+support the requested number of frames. HUD content updates with the native pair.
 The runtime keeps presenting native frames when it lacks a complete pair or
 the GPU cannot generate the selected number of frames. Generated frames also
 require the driver to confirm effective NVIDIA low latency. **Auto** starts at
@@ -379,9 +381,18 @@ application timing. You can change the multiplier during a session. If both
 frame generation and NVIDIA low latency were Off at launch, select frame
 generation and restart Elite to start Reflex.
 
-Once the GPU's supported multiplier is known, the menu disables choices above
-that limit. An unsupported saved value remains visible until you change it;
-ED-UP does not replace it with a lower multiplier. **Off** stays available.
+Opening the VR menu requests a background capability query on the game's
+adapter, including while frame generation is Off. The menu offers **Off**,
+**Auto** when verified 2x support is available, and each fixed multiplier from
+**2x** through the verified GPU/driver limit, capped at **32x**. It does not
+infer support from a GPU name. While capability is unknown or unavailable,
+only **Off** is offered, with a hint explaining why. The row remains a choice
+control. The choices and hint refresh when capability changes.
+
+A saved unsupported multiplier or **Auto** remains visible until you change
+it; the hint explains that the saved selection is retained. Capability
+queries, opening the menu and refreshing its choices do not rewrite the INI
+or replace the selection with a lower multiplier. **Off** stays available.
 
 Frame generation processes only the HUD-free world. The runtime overlays the
 captured real HUD afterward, using its native content and resolution. NVIDIA

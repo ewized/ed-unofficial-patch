@@ -84,10 +84,18 @@ void lifecycle() {
   check(churn.observe(1,true,key).emit,"clock reversal cannot strand reporting");
 }
 void schedule() {
-  for(unsigned multiplier:{2u,3u,4u}) {
+  for(unsigned multiplier=2;multiplier<=edvr::kNativeFgMaxMultiplier;++multiplier) {
     uint64_t next=0;unsigned credits=0;
     for(uint64_t tick=1;tick<=360;++tick)if(tick>=next){++credits;next=fgschedule::nextCredit(tick,multiplier);}
-    check(credits==360/multiplier,"native credits follow the selected ratio to independent XR ticks");
+    check(credits==(360+multiplier-1)/multiplier,"native credits follow the selected ratio to independent XR ticks");
+    const uint32_t mask=edvrFgFullPhaseMask(multiplier);
+    check(edvrFgBatchPhases(multiplier,multiplier-1,mask),"every fixed multiplier accepts its exact full mask");
+    check(edvrFgBatchPhases(multiplier,0,1),"every fixed multiplier permits native fallback");
+    check(!edvrFgBatchPhases(multiplier,multiplier,mask)&&
+      !edvrFgBatchPhases(multiplier,UINT32_MAX,mask)&&!edvrFgBatchPhases(multiplier,multiplier-1,mask^1u),
+      "malformed count or incomplete mask is rejected before phase indexing");
+    for(unsigned phase=0;phase<32;++phase)
+      check(bool(mask&(uint32_t(1)<<phase))==(phase<multiplier),"full mask includes exactly the requested phases through bit31");
     EdvrFgBatch b{};b.multiplier=multiplier;b.generatedCount=multiplier-1;b.previousSequence=10;b.currentSequence=11;
     check(fgschedule::firstPhase(b,10)==1,"matched endpoint arms earliest generated phase");
     check(fgschedule::firstPhase(b,11)==0,"already displayed endpoint never followed by its interpolations");
@@ -99,6 +107,16 @@ void schedule() {
     }
     check(order.size()==multiplier&&order.back()==0,"all generated phases precede current native endpoint");
     for(unsigned i=0;i+1<order.size();++i)check(order[i]==i+1,"SDK index order retained");
+    for(unsigned phase=1;phase<multiplier;++phase)
+      check(edvr::fg_coverage::fits(b.previousViews,b.currentViews,multiplier,phase),
+        "stationary native HUD coverage accepts each generated phase through the common maximum");
+    b.previousPoseDisplayTime=100;b.currentPoseDisplayTime=100+10*multiplier;
+    for(unsigned phase=1;phase<multiplier;++phase)
+      check(fgschedule::phaseTime(b,phase)==100+10*phase,"late SDK phase retains its original pose time through 32x");
+    fgbootstrap::Timeline timeline;
+    for(unsigned tick=1;tick<=2*multiplier;++tick)timeline.note(tick,1000+10*tick,10,10);
+    const auto slots=timeline.opportunities(1010,1000+20*multiplier,10,0);
+    check(slots&&*slots==2*multiplier-1,"timeline retains the full multiplier and intermediate-phase horizon");
     b.generatedCount=0;b.previousSequence=b.currentSequence;
     check(fgschedule::firstPhase(b,10)==0,"native-only warmup ignores previous sequence");
   }

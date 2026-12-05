@@ -332,8 +332,8 @@ void run() {
     hr(consumer5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&retired)), "consumer retirement fence");
     keep(retired.Get());
     Handle retiredHandle; hr(retired->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &retiredHandle.value), "consumer NT fence handle");
-    Shared generated[2][3];
-    for (unsigned e = 0; e < 2; ++e) for (unsigned p = 0; p < 3; ++p) {
+    Shared generated[2][5];
+    for (unsigned e = 0; e < 2; ++e) for (unsigned p = 0; p < 5; ++p) {
         std::vector<Pixel> pixels(width * height);
         for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) pixels[y * width + x] = world(p + 1, e, x, y);
         openImage(device12, runtime.producer.Get(), generated[e][p], pixels);
@@ -370,12 +370,12 @@ void run() {
     while (syntheticReady->GetCompletedValue() < 1 && GetTickCount64() - syntheticStart < 3000) Sleep(1);
     check(syntheticReady->GetCompletedValue() == 1, "synthetic inputs ready before admission stub");
     uint64_t previousAllocation=0;
-    for (unsigned route = 0; route < 12; ++route) {
+    for (unsigned route = 0; route < 14; ++route) {
         const uint64_t sequence = route + 2;
         admission = route == 1 ? FrameGenerationNgxCompletion::Suppressed :
             route == 2 ? FrameGenerationNgxCompletion::FailedEvaluation :
             route == 9 ? FrameGenerationNgxCompletion::Stale : FrameGenerationNgxCompletion::Ready;
-        const unsigned multiplier = route == 5 ? 3 : route >= 6 ? 4 : route >= 3 ? 2 : 4;
+        const unsigned multiplier = route == 12 ? 5 : route == 13 ? 6 : route == 5 ? 3 : route >= 6 ? 4 : route >= 3 ? 2 : 4;
         const bool nativeOnly=route==0||route==8;
         const bool recomposed = route == 10;
         Gate producerGate;
@@ -483,11 +483,7 @@ void run() {
         }
         check(ticket.accepted && !ticket.unsafe && ticket.finalFence && ticket.finalValue, "actual output command submission and final fence");
         check(captured->retire(ticket.finalFence, ticket.finalValue), "source retires ONCE after final HUD fence, never NGX-only");
-        EdvrFgBatch batch{};batch.version=route==7?EDVR_FG_BATCH_VERSION_3:route==8?EDVR_FG_BATCH_VERSION_2:EDVR_FG_BATCH_VERSION_4;
-        batch.size=edvrFgBatchSize(batch.version);
-        constexpr uint64_t suffixSentinel=0x5a5a5a5a5a5a5a5aull;
-        if(batch.version!=EDVR_FG_BATCH_VERSION_4)batch.allocationId=suffixSentinel;
-        if(batch.version==EDVR_FG_BATCH_VERSION_2){batch.nativeWorldTextures[0]=HANDLE(uintptr_t(13));batch.nativeWorldTextures[1]=HANDLE(uintptr_t(14));}
+        EdvrFgBatch batch{sizeof(EdvrFgBatch),EDVR_FG_BATCH_VERSION_5};
         auto pending = ticket;
         ++pending.finalValue; // The next output submission has not been queued.
         check(pending.exportStatus() == S_FALSE && pending.acquireBatch(&batch) == S_FALSE && !batch.token,
@@ -496,33 +492,39 @@ void run() {
         HRESULT exportReady = S_FALSE; const auto started = GetTickCount64();
         while (exportReady == S_FALSE && GetTickCount64() - started < 3000) { exportReady = ticket.exportStatus(); if (exportReady == S_FALSE) Sleep(1); }
         check(exportReady == S_OK && ticket.exportStatus() == S_OK && !batch.token, "repeated readiness polls leave the batch available");
+        for(unsigned version:{EDVR_FG_BATCH_VERSION_2,EDVR_FG_BATCH_VERSION_3,EDVR_FG_BATCH_VERSION_4}) {
+            struct alignas(EdvrFgBatch) Legacy {uint32_t size,version;unsigned char canary[416];} old{};
+            old.size=version==2?392:version==3?408:416;old.version=version;
+            std::memset(old.canary,0xa5,sizeof(old.canary));const auto before=old;
+            check(ticket.acquireBatch(reinterpret_cast<EdvrFgBatch*>(&old))==E_INVALIDARG&&
+                old.size==before.size&&old.version==before.version&&
+                !std::memcmp(before.canary,old.canary,sizeof(old.canary))&&ticket.exportStatus()==S_OK,
+                "legacy-sized export is rejected without a canary write or token transfer");
+        }
         const HRESULT acquired = ticket.acquireBatch(&batch);
         hr(acquired, "acquire actually fenced output"); check(acquired == S_OK && batch.token, "one retained ABI batch transferred");
         check(ticket.exportStatus() == S_FALSE && ticket.acquireBatch(&batch) == S_FALSE, "transferred batch cannot advertise readiness or a second initial token");
         const bool hasGenerated = !nativeOnly&&(route == 0 || route >= 3);
         const bool hasSeparateUi = hasGenerated;
         check(ticket.generatedCount==(hasGenerated?multiplier-1:0),"internal ticket counts exactly the phases actually submitted");
-        if(batch.version==EDVR_FG_BATCH_VERSION_4) {
-            check(batch.allocationId!=0,"v4 exports a nonzero allocation-set incarnation");
-            if(route==0||route==3||route==5||route==6)
-                check(batch.allocationId>previousAllocation,"later generated/UI texture allocation refreshes the whole set identity");
-            else check(batch.allocationId==previousAllocation,"plain output slot reuse preserves allocation identity");
-            previousAllocation=batch.allocationId;
-        } else {
-            check(batch.allocationId==suffixSentinel,"legacy export does not write the appended v4 field");
-            if(batch.version==EDVR_FG_BATCH_VERSION_2) {
-                check(batch.nativeWorldTextures[0]==HANDLE(uintptr_t(13))&&batch.nativeWorldTextures[1]==HANDLE(uintptr_t(14)),
-                    "v2 export does not write the v3 suffix");
-                batch.nativeWorldTextures[0]=batch.nativeWorldTextures[1]=nullptr;
-            }
-            batch.allocationId=0;
-        }
+        check(batch.allocationId!=0,"v5 exports a nonzero allocation-set incarnation");
+        if(route==0||route==3||route==5||route==6||route==12||route==13)
+            check(batch.allocationId>previousAllocation,"later generated/UI texture allocation refreshes the whole set identity");
+        else check(batch.allocationId==previousAllocation,"plain output slot reuse preserves allocation identity");
+        previousAllocation=batch.allocationId;
         check(batch.uiFlags == (hasSeparateUi ? EDVR_FG_UI_NATIVE_COVERAGE : 0u),
             "every generated pair carries the separate real HUD for composition afterward");
-        check(batch.phaseMask == (hasGenerated ? (1u << multiplier) - 1 : 1u), "suppression/error never invents generated readiness");
+        check(batch.phaseMask == (hasGenerated ? edvrFgFullPhaseMask(multiplier) : 1u), "suppression/error never invents generated readiness");
         check(batch.generatedCount == (hasGenerated ? multiplier - 1 : 0u), "native-only batches advertise zero available generated frames");
         if (multiplier == 3) check(!batch.textures[3][0] && !batch.textures[3][1],
             "3x publishes both intermediate stereo phases without a fourth phase");
+        const unsigned submittedPhases=hasGenerated?multiplier:1;
+        for(unsigned p=submittedPhases;p<EDVR_FG_MAX_PHASES;++p)
+            check(!batch.textures[p][0]&&!batch.textures[p][1],"unrequested phases never advertise allocated output textures");
+        if(hasGenerated)for(unsigned eye=0;eye<2;++eye)
+            check(batch.textures[multiplier-1][eye]&&batch.textures[multiplier-1][eye]!=batch.uiTextures[eye]&&
+                batch.textures[multiplier-1][eye]!=batch.nativeWorldTextures[eye],
+                "last requested SDK phase retains its own image independently of HUD and native-world roles");
         check(!std::memcmp(batch.currentViews, source.current.views, sizeof(batch.currentViews)) &&
             batch.currentPoseDisplayTime == source.current.poseDisplayTime, "physical endpoint pose metadata copied exactly");
         ComPtr<ID3D11Fence> ready; hr(consumer5->OpenSharedFence(batch.readyFence, IID_PPV_ARGS(&ready)), "XR-style shared ready fence import");
@@ -534,12 +536,13 @@ void run() {
         hr(consumer5->OpenSharedFence(gateHandle.value, IID_PPV_ARGS(&gate11)), "consumer gate import");
         hr(context4->Wait(gate11.Get(), 1), "private consumer queue blocked for early-reuse falsifier");
         hr(context4->Wait(ready.Get(), batch.readyValue), "private consumer waits actual publication fence");
-        std::array<std::array<ComPtr<ID3D11Texture2D>, 2>, 6> staging;
         const unsigned phases = hasGenerated ? multiplier : 1;
-        for (unsigned p = 0; p < 6; ++p) for (unsigned e = 0; e < 2; ++e) {
-            if(p>=phases&&!(hasSeparateUi&&p>=4))continue;
+        const unsigned uiImage=phases,nativeWorldImage=phases+1;
+        const unsigned imageCount=phases+(hasSeparateUi?2u:0u);
+        std::vector<std::array<ComPtr<ID3D11Texture2D>, 2>> staging(imageCount);
+        for (unsigned p = 0; p < imageCount; ++p) for (unsigned e = 0; e < 2; ++e) {
             ComPtr<ID3D11Texture2D> imported;
-            const HANDLE image=p==5?batch.nativeWorldTextures[e]:p==4?batch.uiTextures[e]:batch.textures[p][e];
+            const HANDLE image=p==nativeWorldImage?batch.nativeWorldTextures[e]:p==uiImage?batch.uiTextures[e]:batch.textures[p][e];
             hr(consumer1->OpenSharedResource1(image, IID_PPV_ARGS(&imported)), "same-adapter output texture import");
             keep(imported.Get());
             D3D11_TEXTURE2D_DESC desc{}; imported->GetDesc(&desc);
@@ -561,8 +564,7 @@ void run() {
         std::printf("route=%u consumerFenceTarget=%llu consumerFenceCompleted=%llu\n", route,
             static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(retired->GetCompletedValue()));
         const auto readbackStarted = GetTickCount64(); unsigned readbackRetries = 0;
-        for (unsigned p = 0; p < 6; ++p) for (unsigned e = 0; e < 2; ++e) {
-            if(p>=phases&&!(hasSeparateUi&&p>=4))continue;
+        for (unsigned p = 0; p < imageCount; ++p) for (unsigned e = 0; e < 2; ++e) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             HRESULT mappedResult = DXGI_ERROR_WAS_STILL_DRAWING;
             do {
@@ -575,7 +577,7 @@ void run() {
             } while (true);
             hr(mappedResult, "bounded fenced nonblocking pixel readback");
             for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
-                const auto expectedWorld = world(p>=4?0:p, e, x, y);
+                const auto expectedWorld = world(p>=phases?0:p, e, x, y);
                 const bool supersampled = supersampledHud(route, e), empty = route == 11 || (route == 4 && e == 1);
                 const auto expectedLayer = filterHud(x, y, supersampled, [&](unsigned sx, unsigned sy) {
                     return empty ? emptyLayer : layer(e, sx, sy, supersampled);
@@ -585,20 +587,20 @@ void run() {
                 });
                 const bool covered = expectedLayer != FilteredPixel{0, 0, 0, 255} ||
                     mult != FilteredPixel{255, 255, 255, 255};
-                if (p == 4 && supersampled && x == hudEdge)
+                if (p == uiImage && supersampled && x == hudEdge)
                     check(expectedLayer[3] > layer(e, supersampledHudEdge, 0, true)[3] && expectedLayer[3] < 255.f,
                         "native coverage edge crosses only one third of a scene texel");
                 const auto* actual = static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch + x * 4;
                 for (unsigned c = 0; c < 3; ++c) {
                     float result = expectedLayer[c] + expectedWorld[c] * (expectedLayer[3] / 255.f) * (mult[c] / 255.f);
-                    if((p>0&&p<4)||p==5)result=expectedWorld[c];
-                    if (p == 4 && !covered) result = 0;
+                    if((p>0&&p<phases)||p==nativeWorldImage)result=expectedWorld[c];
+                    if (p == uiImage && !covered) result = 0;
                     check(std::abs(int(actual[c]) - int(std::lround(result))) <= 1,
-                        p==5?"raw native world supports matching HUD composition":p==4?"native-pose UI coverage retains exact production color":
+                        p==nativeWorldImage?"raw native world supports matching HUD composition":p==uiImage?"native-pose UI coverage retains exact production color":
                         p ? "generated world contains no native HUD"
                           : "native endpoint preserves original UI blend");
                 }
-                check(actual[3] == (p == 4 ? (covered ? 255 : 0) : expectedWorld[3]),
+                check(actual[3] == (p == uiImage ? (covered ? 255 : 0) : expectedWorld[3]),
                     "native UI footprint alpha is opaque or transparent; world alpha is preserved");
             }
             runtime.consumerContext->Unmap(staging[p][e].Get(), 0);

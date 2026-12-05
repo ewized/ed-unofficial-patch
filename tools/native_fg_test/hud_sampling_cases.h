@@ -1,4 +1,5 @@
 #pragma once
+#include "../../src/common/native_fg_multiplier.h"
 #include "../../src/openxr/native_fg_projection_policy.h"
 #include <cmath>
 
@@ -32,7 +33,7 @@ template<class Check> void runFgHudSamplingCases(Check check) {
   const auto native=select(0,true,false);
   check(native.separateUi&&native.nativeWorld,
     "native phase uses separate UI over raw native world, never a second copy over composited UI");
-  for(unsigned phase=1;phase<=3;++phase) {
+  for(unsigned phase=1;phase<kNativeFgMaxMultiplier;++phase) {
     const auto generated=select(phase,true,false);
     check(generated.separateUi&&!generated.nativeWorld,
       "every generated phase uses separate UI over its generated world");
@@ -44,7 +45,7 @@ template<class Check> void runFgHudSamplingCases(Check check) {
   check(equal(presented(0,native,.5),.75)&&!equal(presented(0,native,.5),oldNative),
     "consistent split filtering still differs from legacy combined filtering at the edge");
 
-  for(unsigned phase=0;phase<=3;++phase) {
+  for(unsigned phase=0;phase<kNativeFgMaxMultiplier;++phase) {
     const auto missing=select(phase,false,false);
     check(!missing.separateUi&&!missing.nativeWorld,
       "missing UI retains the normal native or generated image without auxiliary projection");

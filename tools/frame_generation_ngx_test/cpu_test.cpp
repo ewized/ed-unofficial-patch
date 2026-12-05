@@ -1,6 +1,7 @@
 #include "../../src/d3d11/frame_generation_ngx.h"
 #include "../../src/d3d11/frame_generation_ngx_policy.h"
 #include "../../src/d3d11/frame_generation_interop.h"
+#include "../../src/common/native_frame_generation.h"
 #ifdef EDVR_HAVE_NGX
 #include "nvsdk_ngx_defs_dlssg.h"
 #endif
@@ -11,6 +12,7 @@
 #include <string>
 #include <limits>
 #include <cstring>
+#include <climits>
 
 namespace {
 unsigned checks=0,failures=0;
@@ -24,6 +26,10 @@ unsigned evaluations=0;NVSDK_NGX_Result evaluationResult=NVSDK_NGX_Result_Succes
 bool initFixture=false;NVSDK_NGX_Parameter* fixtureParameters=nullptr;unsigned allocationCalls=0;
 NVSDK_NGX_Result scratchResult=NVSDK_NGX_Result_Success,createResult=NVSDK_NGX_Result_Success;
 size_t scratchSize=0;unsigned scratchCalls=0,createCalls=0;
+bool capabilityFixture=false,returnCapabilityParameters=true;
+NVSDK_NGX_Parameter* capabilityParameters=nullptr;
+NVSDK_NGX_Result capabilityResult=NVSDK_NGX_Result_Success;
+unsigned capabilityCalls=0,capabilityDestroys=0;
 struct Parameters:NVSDK_NGX_Parameter {
     std::map<std::string,unsigned long long> ui;std::map<std::string,float> floats;std::map<std::string,void*> pointers;
     void Set(const char* n,unsigned long long v)override{ui[n]=v;}
@@ -37,8 +43,13 @@ struct Parameters:NVSDK_NGX_Parameter {
     NVSDK_NGX_Result Get(const char*,unsigned long long*)const override{return fail;}
     NVSDK_NGX_Result Get(const char*,float*)const override{return fail;}
     NVSDK_NGX_Result Get(const char*,double*)const override{return fail;}
-    NVSDK_NGX_Result Get(const char*,unsigned*)const override{return fail;}
-    NVSDK_NGX_Result Get(const char*,int*)const override{return fail;}
+    NVSDK_NGX_Result Get(const char* name,unsigned* out)const override{
+        const auto it=ui.find(name);if(it==ui.end())return fail;
+        *out=static_cast<unsigned>(it->second);return NVSDK_NGX_Result_Success;
+    }
+    NVSDK_NGX_Result Get(const char* name,int* out)const override{
+        unsigned value=0;const auto result=Get(name,&value);*out=static_cast<int>(value);return result;
+    }
     NVSDK_NGX_Result Get(const char*,ID3D11Resource**)const override{return fail;}
     NVSDK_NGX_Result Get(const char*,ID3D12Resource**)const override{return fail;}
     NVSDK_NGX_Result Get(const char*,void**)const override{return fail;}
@@ -74,6 +85,72 @@ void contextPathLifetime() {
     check(frameGenerationNgxTestContextPaths(init,result)==1&&pathCalls==2&&retainedPath&&std::wstring(retainedPath)==L"retained-data",
         "borrowed reinitialization leaves the original NGX context paths valid with no extra owner");
     pathFixture=false;
+}
+void capabilityProbe() {
+    using namespace edvr;
+    Parameters params;
+    params.Set(NVSDK_NGX_Parameter_FrameGeneration_Available,1u);
+    params.Set(NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,0u);
+    params.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,5u);
+    FrameGenerationNgxInit init;
+    init.device=reinterpret_cast<ID3D12Device*>(uintptr_t(1));
+    init.featureDirectory=init.dataDirectory=L"probe";
+    init.ngxAlreadyInitialized=true;
+    capabilityFixture=true;capabilityParameters=&params;pathFixture=true;
+    const auto priorPaths=pathCalls,priorAllocations=allocationCalls,priorScratch=scratchCalls;
+    const auto priorCreate=createCalls,priorEvaluations=evaluations;
+    auto probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&probe.knownMaximumMultiplier==6&&probe.lastNgxResult==uint32_t(NVSDK_NGX_Result_Success)&&pathCalls==priorPaths,
+        "borrowed capability probe reports max5 as 6x without initializing another context");
+    params.ui.erase(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax);
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&probe.knownMaximumMultiplier==2,
+        "actual capability reader permits only 2x when the legacy maximum is absent");
+    params.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,UINT_MAX);
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.knownMaximumMultiplier==kNativeFgMaxMultiplier,
+        "actual SDK maximum clamps before addition can overflow");
+    params.Set(NVSDK_NGX_Parameter_FrameGeneration_Available,0u);
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&probe.knownMaximumMultiplier==1,"unavailable hardware reports known unsupported");
+    params.Set(NVSDK_NGX_Parameter_FrameGeneration_Available,1u);
+    params.Set(NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,1u);
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&probe.knownMaximumMultiplier==1,"required driver update reports known unsupported");
+    params.ui.erase(NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver);
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&!probe.knownMaximumMultiplier&&probe.lastNgxResult==uint32_t(fail),
+        "failed required driver query leaves capability unknown");
+    params.ui.erase(NVSDK_NGX_Parameter_FrameGeneration_Available);
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&!probe.knownMaximumMultiplier&&probe.lastNgxResult==uint32_t(fail),
+        "failed availability query retains context ownership and leaves maximum unknown");
+    capabilityResult=fail;
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&!probe.knownMaximumMultiplier&&probe.lastNgxResult==uint32_t(fail),
+        "failed capability fetch retains borrowed context and destroys a returned parameter object");
+    capabilityResult=NVSDK_NGX_Result_Success;returnCapabilityParameters=false;
+    const auto destroysBefore=capabilityDestroys;
+    init.ngxAlreadyInitialized=false;init.privateNgxDevice=true;
+    probe=frameGenerationNgxQueryCapability(init);
+    check(probe.contextInitialized&&!probe.knownMaximumMultiplier&&pathCalls==priorPaths+1&&capabilityDestroys==destroysBefore,
+        "private init success is retained even when successful caps fetch returns null");
+    pathResult=fail;
+    const auto queriesBefore=capabilityCalls;
+    probe=frameGenerationNgxQueryCapability(init);
+    check(!probe.contextInitialized&&!probe.knownMaximumMultiplier&&probe.lastNgxResult==uint32_t(fail)&&capabilityCalls==queriesBefore,
+        "private init failure reports unknown and never reads capabilities");
+    pathResult=NVSDK_NGX_Result_Success;
+    init.ngxAlreadyInitialized=true;
+    probe=frameGenerationNgxQueryCapability(init);
+    check(!probe.contextInitialized&&!probe.knownMaximumMultiplier&&capabilityCalls==queriesBefore&&pathCalls==priorPaths+2,
+        "ambiguous context ownership is refused before NGX initialization");
+    check(capabilityCalls==capabilityDestroys+1,
+        "every returned capability parameter object is destroyed exactly once including failed queries");
+    check(allocationCalls==priorAllocations&&scratchCalls==priorScratch&&createCalls==priorCreate&&evaluations==priorEvaluations,
+        "capability probe performs no feature parameter allocation, scratch query, creation or evaluation");
+    // The sentinel device would fault if the probe touched queues or textures.
+    capabilityFixture=false;capabilityParameters=nullptr;returnCapabilityParameters=true;pathFixture=false;
 }
 void lateObservation() {
     using namespace edvr;
@@ -196,22 +273,22 @@ void qualificationRetirement() {
     check(ready.firstLiveResetReasons == expected,
         "the next real sequence may start below the synthetic sequence and receives native reset flags");
 }
-struct FlagTrace {unsigned initializations[2]{};uintptr_t pointer[2][3]{};bool allAllowed=true;};
-FlagTrace recordFlags(bool shared,bool reused,int leftWrite,int rightWrite,bool laterTrue=false){
+struct FlagTrace {unsigned initializations[2]{};uintptr_t pointer[2][edvr::fg_ngx::kMaxGenerated]{};bool allAllowed=true;};
+FlagTrace recordFlags(bool shared,bool reused,int leftWrite,int rightWrite,bool laterTrue=false,unsigned multiplier=4){
     using namespace edvr;using namespace edvr::fg_ngx;FlagTrace trace;
     for(unsigned eye=0;eye<2;++eye){
-        uint8_t flags[3][4]{};SuppressionState states[3];
+        uint8_t flags[kMaxGenerated][4]{};SuppressionState states[kMaxGenerated];
         for(auto& state:states)state=reused?SuppressionState::CopySource:SuppressionState::CopyDestination;
-        Parameters params;NVSDK_NGX_DLSSG_Opt_Eval_Params options[3]{};
-        for(unsigned i=0;i<3;++i){
+        Parameters params;NVSDK_NGX_DLSSG_Opt_Eval_Params options[kMaxGenerated]{};
+        for(unsigned i=0;i<generatedCount(multiplier);++i){
             const unsigned owner=suppressionOwner(shared,i);
             prepareSuppressionFlag(shared,i,reused,
                 [&](SuppressionState a,SuppressionState b){check(states[owner]==a,"production flag command plan has correct before-state");states[owner]=b;},
                 [&]{++trace.initializations[eye];for(auto& byte:flags[owner])byte=255;});
             check(states[owner]==SuppressionState::UnorderedAccess,"flag reaches UAV before evaluation");
-            trace.pointer[eye][i]=uintptr_t(0x1000+eye*0x1000+owner*0x100);
+            trace.pointer[eye][i]=uintptr_t(0x1000+eye*0x10000+owner*0x100);
             auto* resource=reinterpret_cast<ID3D12Resource*>(trace.pointer[eye][i]);
-            check(frameGenerationNgxTestEvaluation(4,i+1,&params,&options[i],resource)&&
+            check(frameGenerationNgxTestEvaluation(multiplier,i+1,&params,&options[i],resource)&&
                 params.pointers[NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation]==resource,
                 "actual official evaluation adapter binds planned flag identity");
             const int driverWrite=eye==0?leftWrite:rightWrite;
@@ -231,11 +308,17 @@ FlagTrace recordFlags(bool shared,bool reused,int leftWrite,int rightWrite,bool 
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Init_with_ProjectID(const char*,NVSDK_NGX_EngineType,const char*,const wchar_t* data,ID3D12Device*,const NVSDK_NGX_FeatureCommonInfo*,NVSDK_NGX_Version){
     if(!pathFixture)std::abort();++pathCalls;if(pathResult==NVSDK_NGX_Result_Success)retainedPath=data;return pathResult;
 }
-NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetCapabilityParameters(NVSDK_NGX_Parameter**){std::abort();}
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetCapabilityParameters(NVSDK_NGX_Parameter** out){
+    if(!capabilityFixture)std::abort();++capabilityCalls;
+    *out=returnCapabilityParameters?capabilityParameters:nullptr;return capabilityResult;
+}
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_AllocateParameters(NVSDK_NGX_Parameter** out){
     if(!initFixture)std::abort();++allocationCalls;*out=fixtureParameters;return NVSDK_NGX_Result_Success;
 }
-NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_DestroyParameters(NVSDK_NGX_Parameter*){std::abort();}
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_DestroyParameters(NVSDK_NGX_Parameter* params){
+    if(!capabilityFixture||params!=capabilityParameters)std::abort();
+    ++capabilityDestroys;return NVSDK_NGX_Result_Success;
+}
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetScratchBufferSize(NVSDK_NGX_Feature feature,const NVSDK_NGX_Parameter* p,size_t* out){
     if(!initFixture||feature!=NVSDK_NGX_Feature_FrameGeneration||p!=fixtureParameters)std::abort();
     ++scratchCalls;*out=scratchSize;return scratchResult;
@@ -256,8 +339,11 @@ int main(){
     using namespace edvr;using namespace edvr::fg_ngx;
     FrameGenerationNgx untouched;check(!untouched.status().initialized,"default backend creates no device");
     check(untouched.collect(),"cold OFF collection creates no backend");
+    const auto coldProbe=frameGenerationNgxQueryCapability({});
+    check(!coldProbe.contextInitialized&&!coldProbe.knownMaximumMultiplier,
+        "capability probe without a device or context ownership stays unknown");
 #ifdef EDVR_HAVE_NGX
-    contextPathLifetime();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();
+    contextPathLifetime();capabilityProbe();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();
     for (const auto mode : {FrameGenerationNgxCreationMode::GenericScratchQuery,
                            FrameGenerationNgxCreationMode::OfficialFgHelper}) {
         FrameGenerationNgx backend;
@@ -272,8 +358,34 @@ int main(){
             "public initialization rejects UI recomposition before touching a device or NGX context");
     }
 #endif
-    check(generatedCount(2)==1&&generatedCount(3)==2&&generatedCount(4)==3&&
-        !generatedCount(0)&&!generatedCount(1)&&!generatedCount(5),"2x to 4x request one to three generated frames");
+    check(generatedCount(2)==1&&generatedCount(3)==2&&generatedCount(4)==3&&generatedCount(5)==4&&generatedCount(6)==5&&
+        generatedCount(kNativeFgMaxMultiplier)==kNativeFgMaxMultiplier-1&&
+        !generatedCount(0)&&!generatedCount(1)&&!generatedCount(kNativeFgMaxMultiplier+1)&&!generatedCount(UINT_MAX),
+        "fixed multipliers accept 2x through the phase mask ceiling");
+    check(nativeFgSelection("5x").multiplier==5&&nativeFgSelection("6X").multiplier==6&&
+        nativeFgSelection("32x").multiplier==kNativeFgMaxMultiplier&&nativeFgSelection("aUtO").automatic,
+        "generic decimal multipliers and case-insensitive suffix preserve setting interpretation");
+    for(const auto invalid:{"", "x", "0x", "1x", "33x", "-2x", "+2x", "2.5x", " 5x", "5x ", "5xx",
+        "4294967296x", "18446744073709551616x"})
+        check(!nativeFgSelection(invalid).enabled(),"malformed or overflowing multiplier stays disabled");
+    const std::string saved="06X";
+    check(nativeFgSelection(saved).multiplier==6&&saved=="06X","selection parses decimal without rewriting saved case or digits");
+    for(unsigned maximum:{0u,1u})
+        check(nativeFgOptionEnabled("oFf",maximum)&&!nativeFgOptionEnabled("Auto",maximum)&&
+            !nativeFgOptionEnabled("2x",maximum)&&!nativeFgOptionEnabled("5x",maximum),
+            "unknown and unavailable capability enable only Off");
+    check(nativeFgOptionEnabled("Auto",2)&&nativeFgOptionEnabled("5x",5)&&!nativeFgOptionEnabled("6x",5)&&
+        nativeFgOptionEnabled("6X",6)&&nativeFgOptionEnabled("32x",UINT_MAX)&&!nativeFgOptionEnabled("33x",UINT_MAX),
+        "option eligibility respects reported capacity and the common ceiling");
+    check(kNativeFgMaxMultiplier==std::numeric_limits<uint32_t>::digits&&
+        edvrFgFullPhaseMask(kNativeFgMaxMultiplier)==UINT32_MAX&&
+        edvrFgFullPhaseMask(kNativeFgMaxMultiplier-1)==(UINT32_MAX>>1)&&
+        !edvrFgFullPhaseMask(kNativeFgMaxMultiplier+1)&&!edvrFgFullPhaseMask(UINT_MAX),
+        "production phase mask handles the uint32 ceiling and adjacent invalid counts without overflow");
+    check(edvrFgBatchPhases(kNativeFgMaxMultiplier,kMaxGenerated,UINT32_MAX)&&
+        !edvrFgBatchPhases(kNativeFgMaxMultiplier,kMaxGenerated,UINT32_MAX>>1)&&
+        !edvrFgBatchPhases(kNativeFgMaxMultiplier+1,kNativeFgMaxMultiplier,UINT32_MAX),
+        "maximum generated count requires every production phase bit and rejects a count beyond the ceiling");
     check(supported(2,true,false,1)&&!supported(4,true,false,1)&&supported(4,true,false,3),"capability limits have no silent downgrade");
     check(!supported(3,true,false,1)&&supported(3,true,false,2)&&!supported(4,true,false,2),
         "3x requires capacity for two generated frames and never degrades to 2x");
@@ -283,7 +395,15 @@ int main(){
     check(capability(true,true,false,false,0).maximumGenerated==1&&capability(true,true,false,false,0).maximumMultiplier==2,
         "missing legacy multi-frame capability permits precisely 2x");
     check(capability(true,true,false,true,0).maximumMultiplier==1&&capability(true,true,false,true,2).maximumMultiplier==3&&
-        capability(true,true,false,true,99).maximumMultiplier==4,"known maximum clamps only to implemented multipliers");
+        capability(true,true,false,true,5).maximumMultiplier==6&&
+        capability(true,true,false,true,kMaxGenerated).maximumMultiplier==kNativeFgMaxMultiplier&&
+        capability(true,true,false,true,kMaxGenerated+1).maximumMultiplier==kNativeFgMaxMultiplier&&
+        capability(true,true,false,true,99).maximumMultiplier==kNativeFgMaxMultiplier&&
+        capability(true,true,false,true,UINT_MAX).maximumMultiplier==kNativeFgMaxMultiplier,
+        "known maximum clamps to the common ceiling before overflow");
+    check(supported(5,true,false,4)&&!supported(6,true,false,4)&&supported(6,true,false,5)&&
+        supported(kNativeFgMaxMultiplier,true,false,kMaxGenerated)&&
+        !supported(kNativeFgMaxMultiplier+1,true,false,UINT_MAX),"extended capacity never silently downgrades a fixed multiplier");
     check(!supported(2,false,false,3)&&!supported(4,true,true,3),"unavailable and old driver refuse");
     check(!completed(UINT64_MAX,1)&&!completed(0,1)&&completed(7,7),"device-removed sentinel is not completion");
     check(!reusable(6,7,1)&&!reusable(7,7,2)&&reusable(7,7,1),"GPU and consumer leases both gate reuse");
@@ -344,9 +464,23 @@ int main(){
         check(frameGenerationNgxTestEvaluation(4,index,&p,&storage),"4x indexed evaluation succeeds");
         check(p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameCount]==3&&p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex]==index,"actual SDK adapter count3 indexed1..3");
     }
+    for(unsigned multiplier:{5u,6u,kNativeFgMaxMultiplier}){
+        const unsigned count=multiplier-1;
+        for(unsigned index=1;index<=count;++index){
+            check(frameGenerationNgxTestEvaluation(multiplier,index,&p,&storage),
+                "extended multiplier evaluates every SDK index including the last");
+            check(p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameCount]==count&&
+                p.ui[NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex]==index,
+                "actual SDK adapter writes the full extended count and exact phase index");
+        }
+    }
     check(p.ui.count(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID)==0,
-        "2x through 4x evaluations leave the optional backbuffer frame ID unset");
-    const auto before=evaluations;check(!frameGenerationNgxTestEvaluation(4,0,&p,&storage)&&!frameGenerationNgxTestEvaluation(4,4,&p,&storage)&&!frameGenerationNgxTestEvaluation(3,3,&p,&storage)&&!frameGenerationNgxTestEvaluation(5,1,&p,&storage)&&evaluations==before,"malformed modes and indices never evaluate");
+        "all supported evaluations leave the optional backbuffer frame ID unset");
+    const auto before=evaluations;check(!frameGenerationNgxTestEvaluation(4,0,&p,&storage)&&!frameGenerationNgxTestEvaluation(4,4,&p,&storage)&&
+        !frameGenerationNgxTestEvaluation(3,3,&p,&storage)&&!frameGenerationNgxTestEvaluation(5,5,&p,&storage)&&
+        !frameGenerationNgxTestEvaluation(6,6,&p,&storage)&&!frameGenerationNgxTestEvaluation(kNativeFgMaxMultiplier,kNativeFgMaxMultiplier,&p,&storage)&&
+        !frameGenerationNgxTestEvaluation(kNativeFgMaxMultiplier+1,1,&p,&storage)&&!frameGenerationNgxTestEvaluation(UINT_MAX,1,&p,&storage)&&
+        evaluations==before,"malformed modes and indices never evaluate");
     evaluationResult=fail;check(!frameGenerationNgxTestEvaluation(2,1,&p,&storage),"NGX failure never reports evaluation success");
     check(uint32_t(NVSDK_NGX_Result_FAIL_PlatformError)==0xbad00002&&uint32_t(NVSDK_NGX_Result_FAIL_FeatureNotSupported)==0xbad00001,"PlatformError is distinct from unsupported hardware");
     initFixture=true;fixtureParameters=&p;scratchResult=NVSDK_NGX_Result_FAIL_PlatformError;scratchSize=0;scratchCalls=createCalls=0;
@@ -407,6 +541,18 @@ int main(){
     flags=recordFlags(true,true,0,0);
     check(flags.initializations[0]==1&&flags.initializations[1]==1&&flags.allAllowed,
         "reused shared resource resets once then returns COPY_SOURCE to UAV without reinitializing");
+    for(unsigned multiplier:{5u,6u,kNativeFgMaxMultiplier}){
+        const auto extended=recordFlags(true,true,0,0,false,multiplier);
+        const unsigned last=generatedCount(multiplier)-1;
+        check(extended.allAllowed&&extended.initializations[0]==1&&extended.initializations[1]==1&&
+            extended.pointer[0][last]==extended.pointer[0][0]&&extended.pointer[1][last]==extended.pointer[1][0]&&
+            extended.pointer[0][last]!=extended.pointer[1][last],
+            "extended shared suppression initializes once and preserves both eyes through the last index");
+        const auto privateFlags=recordFlags(false,false,0,0,false,multiplier);
+        check(!privateFlags.allAllowed&&privateFlags.initializations[0]==generatedCount(multiplier)&&
+            privateFlags.initializations[1]==generatedCount(multiplier)&&privateFlags.pointer[0][last]!=privateFlags.pointer[0][0],
+            "extended private suppression keeps every later sentinel and per-index resource");
+    }
     flags=recordFlags(true,false,1,0);check(!flags.allAllowed,"one eye's real suppression blocks entire pair");
     flags=recordFlags(true,false,-1,-1);check(!flags.allAllowed,"an untouched shared sentinel remains forbidden");
     flags=recordFlags(true,false,0,0,true);check(!flags.allAllowed,"later true suppression is retained and blocks the batch");

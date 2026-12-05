@@ -17,6 +17,9 @@ bool nativeFgRequested() noexcept;
 // Passive per-device/session capability. 0 before a verified query, 1 when
 // unavailable, otherwise the maximum fixed multiplier verified by NGX.
 uint32_t nativeFgMaximumMultiplier() noexcept;
+// F8 may request capability discovery even while FG is Off. This only starts
+// a background adapter/runtime query; it never enables FG or edits settings.
+void nativeFgRequestCapability(ID3D11Device*) noexcept;
 // Explicit Off excludes Auto's native cadence while it measures or recovers.
 bool nativeFgManualOff() noexcept;
 // Passive CPU snapshot for menu/monitor consumers; no resource creation or worker startup.

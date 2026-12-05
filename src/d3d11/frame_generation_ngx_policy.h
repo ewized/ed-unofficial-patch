@@ -5,7 +5,7 @@
 #include <limits>
 
 namespace edvr::fg_ngx {
-constexpr unsigned kSlots=3,kEyes=2,kMaxGenerated=3;
+constexpr unsigned kSlots=3,kEyes=2,kMaxGenerated=kNativeFgMaxMultiplier-1;
 constexpr uint32_t kMaxTimeoutMs=5000;
 constexpr uint32_t kResetFirstSource=1,kResetSequenceGap=2,kResetGenerationChanged=4,kResetCaller=8,kResetUnknownGeneration=16;
 inline uint32_t resetHistoryReasons(uint64_t previous,uint64_t current,uint64_t priorGeneration,uint64_t generation,bool requested)noexcept {
@@ -38,8 +38,10 @@ struct Capability {
 };
 inline Capability capability(bool queried,bool available,bool needsDriver,bool hasMaximum,unsigned reported) noexcept {
     // NGX predating MultiFrameCountMax supports one generated frame.
-    const unsigned maximum=hasMaximum?reported:1u;
-    return {maximum,!queried?0u:(!available||needsDriver?1u:1u+(maximum<3u?maximum:3u))};
+    const unsigned maximum=hasMaximum?(reported<kMaxGenerated?reported:kMaxGenerated):1u;
+    if(!queried)return {0,0};
+    if(!available||needsDriver)return {0,1};
+    return {maximum,1u+maximum};
 }
 inline bool supported(unsigned multiplier,bool available,bool needsDriver,unsigned maximum) noexcept {
     const auto count=generatedCount(multiplier);return count&&available&&!needsDriver&&maximum>=count;

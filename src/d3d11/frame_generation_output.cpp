@@ -18,9 +18,8 @@ namespace edvr {
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr unsigned kSlots = 3, kUiImage = EDVR_FG_MAX_PHASES,
-    kNativeWorldImage = EDVR_FG_MAX_PHASES + 1,
-    kDescriptors = (EDVR_FG_MAX_PHASES + 2) * 2 * 4;
-constexpr unsigned imageBit(unsigned phase) noexcept { return 1u << phase; }
+    kNativeWorldImage = EDVR_FG_MAX_PHASES + 1;
+constexpr uint64_t imageBit(unsigned image) noexcept { return uint64_t(1) << image; }
 enum Consumer : unsigned { Discarded, Unsubmitted, Attaching, Submitted };
 // Shared by every publisher/ring in this process. Exhaustion latches instead
 // of wrapping an allocation incarnation onto a still-cached old identity.
@@ -132,6 +131,8 @@ struct FrameGenerationOutputLease {
     std::atomic<bool> exported{false};
     uint64_t value = 0, consumerValue = 0, submittedMs = 0, allocationId = 0;
     uint32_t timeoutMs = 0;
+    unsigned descriptorImages = 0;
+    uint64_t imageMask = 0;
     bool unsafe = false, counted = false;
     std::shared_ptr<FrameGenerationInteropLease> input;
     FrameGenerationNgxTicket backend;
@@ -195,7 +196,7 @@ HRESULT FrameGenerationOutputTicket::acquireBatch(EdvrFgBatch* output) const noe
     const auto wireSize=output->size,wireVersion=output->version;
     const auto status = exportStatus();
     if (status != S_OK) return status;
-    if(wireVersion==EDVR_FG_BATCH_VERSION_4&&!lease->batch.allocationId)return E_UNEXPECTED;
+    if(!lease->batch.allocationId)return E_UNEXPECTED;
     try {
         auto* token = new Token(lease);
         bool expected = false;
@@ -300,21 +301,31 @@ struct FrameGenerationOutput::Impl {
         hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline));
         return SUCCEEDED(hr) || fail(FrameGenerationOutputFailure::Shader, hr);
     }
-    bool prepare(FrameGenerationOutputLease& slot, unsigned imageMask, bool shared) noexcept {
+    bool prepare(FrameGenerationOutputLease& slot, uint64_t imageMask, bool shared) noexcept {
         HRESULT hr = S_OK;
         bool changed=false;
         if (!slot.allocator) {
             if (FAILED(hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator))) ||
                 FAILED(hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                     IID_PPV_ARGS(&slot.list))) || FAILED(hr = slot.list->Close())) return fail(FrameGenerationOutputFailure::Allocation, hr);
-            D3D12_DESCRIPTOR_HEAP_DESC heap{};
-            heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; heap.NumDescriptors = kDescriptors;
-            heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-            if (FAILED(hr = device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&slot.descriptors)))) return fail(FrameGenerationOutputFailure::Allocation, hr);
             slot.device = device; slot.ready = fence;
             if (shared && FAILED(hr = device->CreateSharedHandle(fence.Get(), nullptr, GENERIC_ALL, nullptr, &slot.readyHandle)))
                 return fail(FrameGenerationOutputFailure::Allocation, hr);
         }
+        // Pack descriptors for only the requested images, including separate
+        // HUD roles. Their resource indices remain stable across slot reuse.
+        unsigned descriptorImages=0;
+        for(unsigned image=0;image<=kNativeWorldImage;++image)
+            if(imageMask&imageBit(image))++descriptorImages;
+        if(slot.descriptorImages!=descriptorImages) {
+            D3D12_DESCRIPTOR_HEAP_DESC heap{};
+            heap.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;heap.NumDescriptors=descriptorImages*2*4;
+            heap.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            if(FAILED(hr=device->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&slot.descriptors))))
+                return fail(FrameGenerationOutputFailure::Allocation,hr);
+            slot.descriptorImages=descriptorImages;
+        }
+        slot.imageMask=imageMask;
         for (unsigned p = 0; p <= kNativeWorldImage; ++p) for (unsigned e = 0; e < 2; ++e) {
             if (!(imageMask & imageBit(p))) continue;
             auto& image = slot.images[p][e];
@@ -372,7 +383,7 @@ struct FrameGenerationOutput::Impl {
     }
     void metadata(FrameGenerationOutputLease& slot, const FrameGenerationOutputSource& source, bool generated) noexcept {
         auto& batch = slot.batch; batch = {};
-        batch.size = sizeof(batch); batch.version = EDVR_FG_BATCH_VERSION_4;
+        batch.size = sizeof(batch); batch.version = EDVR_FG_BATCH_VERSION_5;
         batch.allocationId=slot.allocationId;
         const auto& previous = source.previous; const auto& current = source.current;
         batch.generation = current.generation; batch.referenceGeneration = current.referenceGeneration;
@@ -382,7 +393,7 @@ struct FrameGenerationOutput::Impl {
         std::memcpy(batch.previousViews, previous.views, sizeof(batch.previousViews));
         std::memcpy(batch.currentViews, current.views, sizeof(batch.currentViews));
         batch.multiplier = source.multiplier; batch.generatedCount = generated ? source.multiplier - 1 : 0;
-        batch.phaseMask = generated ? (1u << source.multiplier) - 1 : 1;
+        batch.phaseMask = generated ? edvrFgFullPhaseMask(source.multiplier) : 1;
         batch.width = width; batch.height = height; batch.format = DXGI_FORMAT_R8G8B8A8_UNORM;
         const auto luid = device->GetAdapterLuid(); batch.adapterLuidLow = luid.LowPart; batch.adapterLuidHigh = luid.HighPart;
         const unsigned phases = generated ? source.multiplier : 1;
@@ -402,7 +413,9 @@ struct FrameGenerationOutput::Impl {
         }
         transition(list, world, worldState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transition(list, output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const unsigned base = (phase * 2 + eye) * 4;
+        unsigned descriptorImage=0;
+        for(unsigned image=0;image<phase;++image)if(slot.imageMask&imageBit(image))++descriptorImage;
+        const unsigned base = (descriptorImage * 2 + eye) * 4;
         auto cpu = slot.descriptors->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(base) * stride;
         auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += UINT64(base) * stride;
         ID3D12Resource* resources[3] = {world, slot.inputs[eye][1].Get(), slot.inputs[eye][2].Get()};
@@ -532,7 +545,7 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         // Every generated batch carries the real native HUD separately. Even
         // an empty HUD exports transparent coverage, keeping one topology.
         const bool separateUi = generated;
-        const unsigned images = (imageBit(phases) - 1u) |
+        const uint64_t images = uint64_t(edvrFgFullPhaseMask(phases)) |
             (separateUi ? imageBit(kUiImage) | imageBit(kNativeWorldImage) : 0u);
         if (!data.prepare(slot, images, true) || !data.bindInputs(slot, *input, ui)) return ticket;
         if (generated) for (unsigned e = 0; e < 2; ++e) for (unsigned i = 0; i < backend.generatedCount; ++i)
@@ -748,9 +761,22 @@ unsigned frameGenerationOutputTestProtocol() noexcept {
     try {
         const auto firstAllocation=nextAllocationId(),secondAllocation=nextAllocationId();
         check(firstAllocation&&secondAllocation>firstAllocation);
-        check(edvrFgBatchSize(EDVR_FG_BATCH_VERSION_2)==392&&edvrFgBatchSize(EDVR_FG_BATCH_VERSION_3)==408&&
-            edvrFgBatchSize(EDVR_FG_BATCH_VERSION_4)==416);
-        check(!edvrFgBatchProtocol(416,EDVR_FG_BATCH_VERSION_3)&&!edvrFgBatchProtocol(0,0));
+        check(edvrFgBatchSize(EDVR_FG_BATCH_VERSION_5)==sizeof(EdvrFgBatch));
+        for(unsigned version:{EDVR_FG_BATCH_VERSION_2,EDVR_FG_BATCH_VERSION_3,EDVR_FG_BATCH_VERSION_4}) {
+            check(!edvrFgBatchSize(version)&&!edvrFgBatchProtocol(sizeof(EdvrFgBatch),version));
+            // Old caller owns only a header and canary. Rejection must happen
+            // before readiness, allocation identity, token transfer or writes.
+            struct alignas(EdvrFgBatch) Legacy {uint32_t size,version;unsigned char canary[416];} old{};
+            old.size=version==2?392:version==3?408:416;old.version=version;
+            std::memset(old.canary,0xa5,sizeof(old.canary));
+            FrameGenerationOutputTicket empty;
+            check(empty.acquireBatch(reinterpret_cast<EdvrFgBatch*>(&old))==E_INVALIDARG);
+            check(old.size==(version==2?392u:version==3?408u:416u)&&old.version==version);
+            for(auto byte:old.canary)check(byte==0xa5);
+        }
+        check(!edvrFgBatchProtocol(0,0)&&!edvrFgBatchProtocol(416,EDVR_FG_BATCH_VERSION_5));
+        check(edvrFgFullPhaseMask(32)==UINT32_MAX&&!edvrFgFullPhaseMask(33)&&!edvrFgFullPhaseMask(0));
+        check(imageBit(kUiImage)==(uint64_t(1)<<32)&&imageBit(kNativeWorldImage)==(uint64_t(1)<<33));
         auto lease = std::make_shared<FrameGenerationOutputLease>();
         lease->consumer.store(Unsubmitted);
         auto* token = new Token(lease);

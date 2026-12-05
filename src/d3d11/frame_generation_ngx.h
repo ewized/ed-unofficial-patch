@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d12.h>
 #include "frame_generation_camera.h"
+#include "../common/native_fg_multiplier.h"
 #include <cstdint>
 #include <memory>
 #if defined(EDVR_FRAME_GENERATION_NGX_TEST) && defined(EDVR_HAVE_NGX)
@@ -50,6 +51,16 @@ struct FrameGenerationNgxInit {
     bool uiRecomposition=false;
     uint32_t timeoutMs=2000;
 };
+struct FrameGenerationNgxCapability {
+    unsigned knownMaximumMultiplier=0; // 0 unknown, 1 unavailable, 2..32 supported
+    bool contextInitialized=false; // Successful context initialization survives later failure/cleanup.
+    uint32_t lastNgxResult=0;
+};
+// Initializes/borrows only the NGX context and reads capability parameters.
+// No feature, queue or texture allocation. Successful context initialization
+// stays observable even when the subsequent query fails; its owner must retain
+// the device. The caller supplies the same exclusive context mode as initialize.
+FrameGenerationNgxCapability frameGenerationNgxQueryCapability(const FrameGenerationNgxInit&);
 struct FrameGenerationNgxEye {
     // HUD-free world only. Native HUD pixels are retained by the compositor.
     ID3D12Resource* color=nullptr;
@@ -87,9 +98,9 @@ struct FrameGenerationNgxSuppressionSnapshot {
     unsigned generatedCount=0;
     uint32_t historyResetReasons=0;
     FrameGenerationNgxSuppressionLayout layout=FrameGenerationNgxSuppressionLayout::PrivatePerIndex;
-    uint8_t raw[2][3][4]{};
-    uint32_t evaluationResult[2][3]{};
-    uintptr_t resourceIdentity[2][3]{};
+    uint8_t raw[2][kNativeFgMaxMultiplier-1][4]{};
+    uint32_t evaluationResult[2][kNativeFgMaxMultiplier-1]{};
+    uintptr_t resourceIdentity[2][kNativeFgMaxMultiplier-1]{};
 };
 struct FrameGenerationNgxTicket {
     uint64_t sequence=0,completionValue=0;
@@ -98,7 +109,7 @@ struct FrameGenerationNgxTicket {
     bool uiRecomposed=false; // Must stay false; the publisher rejects HUD-bearing outputs.
     uint32_t historyResetReasons=0;
     ID3D12Fence* completionFence=nullptr;
-    ID3D12Resource* generated[2][3]{};
+    ID3D12Resource* generated[2][kNativeFgMaxMultiplier-1]{};
     D3D12_RESOURCE_STATES outputState=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     std::shared_ptr<FrameGenerationNgxLease> lease;
     // A nonempty lease means ownership was accepted, including a failed GPU
@@ -112,7 +123,8 @@ struct FrameGenerationNgxTicket {
 };
 struct FrameGenerationNgxStatus {
     bool initialized=false,available=false,failed=false,quarantined=false;
-    unsigned knownMaximumMultiplier=0; // 0 unknown, 1 unavailable, 2..4 supported
+    bool contextInitialized=false;
+    unsigned knownMaximumMultiplier=0; // 0 unknown, 1 unavailable, 2..32 supported
     unsigned requestedMultiplier=0,maximumGenerated=0;
     FrameGenerationNgxCreationMode creationMode=FrameGenerationNgxCreationMode::GenericScratchQuery;
     FrameGenerationNgxSuppressionLayout suppressionLayout=FrameGenerationNgxSuppressionLayout::PrivatePerIndex;

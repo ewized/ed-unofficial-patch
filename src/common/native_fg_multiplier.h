@@ -3,11 +3,13 @@
 #include <string_view>
 
 namespace edvr {
+// Synthetic phases use one bit each in the native output's uint32_t phase mask.
+constexpr unsigned kNativeFgMaxMultiplier = 32;
 // Fixed native VR modes represent the native endpoint plus its intermediate
 // frames. The NGX runtime must support at least multiplier minus one
 // generated frames for the requested mode.
 constexpr bool nativeFgFixedMultiplier(unsigned multiplier) noexcept {
-    return multiplier >= 2 && multiplier <= 4;
+    return multiplier >= 2 && multiplier <= kNativeFgMaxMultiplier;
 }
 
 struct NativeFgSelection {
@@ -32,16 +34,24 @@ constexpr bool equalSetting(std::string_view value, std::string_view lower) noex
 // or temporary suspension. Unknown values keep native presentation.
 constexpr NativeFgSelection nativeFgSelection(std::string_view value) noexcept {
     if (native_fg_detail::equalSetting(value, "auto")) return {true, 0};
-    if (value.size() == 2 && (value[1] == 'x' || value[1] == 'X') &&
-        value[0] >= '2' && value[0] <= '4') return {false, unsigned(value[0] - '0')};
+    if (value.size() < 2 || (value.back() != 'x' && value.back() != 'X')) return {};
+    unsigned multiplier = 0;
+    for (std::size_t i = 0; i + 1 < value.size(); ++i) {
+        if (value[i] < '0' || value[i] > '9') return {};
+        const unsigned digit = unsigned(value[i] - '0');
+        if (multiplier > (kNativeFgMaxMultiplier - digit) / 10) return {};
+        multiplier = multiplier * 10 + digit;
+    }
+    if (nativeFgFixedMultiplier(multiplier)) return {false, multiplier};
     return {};
 }
 // A zero maximum means the session has not reported its capability yet.
-// Auto may request 2x, and Off must remain available even without support.
+// Only Off is selectable until the session reports support.
 constexpr bool nativeFgOptionEnabled(std::string_view value, unsigned maximum) noexcept {
     if (native_fg_detail::equalSetting(value, "off")) return true;
     const auto selection = nativeFgSelection(value);
     if (!selection.enabled()) return false;
-    return maximum == 0 || (selection.automatic ? 2u : selection.multiplier) <= maximum;
+    const unsigned limit = maximum < kNativeFgMaxMultiplier ? maximum : kNativeFgMaxMultiplier;
+    return (selection.automatic ? 2u : selection.multiplier) <= limit;
 }
 } // namespace edvr

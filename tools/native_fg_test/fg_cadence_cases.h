@@ -46,6 +46,19 @@ template<class Check> void runFgRuntimeOpportunityCases(Check check) {
   check(later.phaseFits(poseTime+7007,poseTime,testPeriod,4,3)&&!later.phaseFits(poseTime+7007,poseTime,testPeriod,4,2),
     "FG bounded history retains the last legal 4x phase and enforces each phase's horizon");
 
+  for(unsigned multiplier=2;multiplier<=kNativeFgMaxMultiplier;++multiplier) {
+    Bootstrap extended;extended.sync(epoch);
+    const unsigned horizon=2*multiplier-1;
+    for(unsigned step=0;step<=horizon;++step)
+      extended.noteSlot(step+1,poseTime+int64_t(step)*1001,testPeriod,testPeriod);
+    const auto display=poseTime+int64_t(horizon)*1001;
+    check(extended.phaseFits(display,poseTime,testPeriod,multiplier,multiplier-1)&&
+      !interpolationFits(display,poseTime,testPeriod,multiplier,multiplier-1),
+      "FG every multiplier retains the final original opportunity despite runtime timestamp rounding");
+    if(multiplier>2)check(!extended.phaseFits(display,poseTime,testPeriod,multiplier,multiplier-2),
+      "FG larger timeline never grants an expired earlier SDK phase");
+  }
+
   const Epoch cuts[]{{2,2,3,4},{1,5,3,4},{1,2,6,4},{1,2,3,7}};
   for(const auto& cut:cuts) {
     capture(timeline);timeline.sync(cut);timeline.noteSlot(861,due,runtimePeriod,period);
