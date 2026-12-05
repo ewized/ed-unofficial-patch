@@ -48,17 +48,18 @@ template<class Check> void runUiSubmissionCases(Check check) {
   views[0].pose.position.x=3;quad.pose.position.x=2;
   check(snapshot.views[0][0].pose.position.x==0&&snapshot.fps.pose.position.x==0,
     "UI submission probe: later renderer mutations cannot change a captured snapshot");
-  for(unsigned i=1;i<uisubmission::Probe::kSamplesPerSecond;++i)check(probe.observe(100+i,info,snapshot),"UI submission probe: bounded sample budget available");
+  for(unsigned i=1;i<uisubmission::Probe::kSamplesPerWindow;++i)check(probe.observe(100+i,info,snapshot),"UI submission probe: bounded sample budget available");
   quad.pose.position.x=4;quad.subImage.imageRect.extent.width=123;
   check(!probe.observe(900,info,snapshot)&&probe.fpsPlacementChanges==2&&probe.fpsImageChanges==1,
     "UI submission probe: records changed placement and crop even after formatted samples are exhausted");
-  check(probe.observe(1100,info,snapshot)&&snapshot.fps.pose.position.x==4&&snapshot.fps.subImage.imageRect.extent.width==123,
+  check(!probe.observe(1100,info,snapshot),"UI submission probe: detailed sampling stays quiet after its first second to preserve flight-log capacity");
+  check(probe.observe(10100,info,snapshot)&&snapshot.fps.pose.position.x==4&&snapshot.fps.subImage.imageRect.extent.width==123,
     "UI submission probe: renews its fixed budget and exposes latest metadata");
   info.layerCount=0;info.layers=nullptr;
-  check(probe.observe(1101,info,snapshot)&&probe.layoutChanges==1&&snapshot.quads==0,
+  check(probe.observe(10101,info,snapshot)&&probe.layoutChanges==1&&snapshot.quads==0,
     "UI submission probe: records empty-layer transitions instead of reusing a previous quad");
   info.layerCount=99;
-  check(probe.observe(1102,info,snapshot)&&probe.invalid==1&&snapshot.layers==99,
+  check(probe.observe(10102,info,snapshot)&&probe.invalid==1&&snapshot.layers==99,
     "UI submission probe: reports unexpected counts without dereferencing an unbounded array");
 
   // A caller can carry an old source time. The observer must see the

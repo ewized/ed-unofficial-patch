@@ -128,6 +128,14 @@ constexpr int kMenuMaxGraphs = 3;
 constexpr uint8_t kSlotOwnerNone = 0;      // the menu's slot, or untagged
 constexpr uint8_t kSlotOwnerMonitorPanel = 1;
 
+// Byte ranges in the compact readout's original line, with measured raster
+// cells. Even consecutive three-space separators fit this many entries.
+constexpr int kMenuMaxOverlayCells = sizeof(MenuLine::left) / 3;
+struct MenuOverlayCell {
+    int offset = 0, length = 0;
+    int xPx = 0, widthPx = 0;
+};
+
 struct MenuContent {
     uint8_t  slotOwner = kSlotOwnerNone;   // monitor slot only: who built this content; carried through the worker to the uploaded raster
     // A one-line FPS readout drawn at the top of the menu card when the user
@@ -146,6 +154,10 @@ struct MenuContent {
     // Zero uses the ordinary Row face; overlay content supplies a smaller
     // fixed reference face here so measurement and rasterisation match.
     int      rowFontPx = 0;
+    // Only the floating compact FPS row uses these. Keep lines[0].left as
+    // the producer's complete text; cells change placement, not formatting.
+    MenuOverlayCell overlayCells[kMenuMaxOverlayCells];
+    int      overlayCellCount = 0;
     // Information rows' caption column, in pixels from the card's left edge. Zero keeps the fixed 26 % split; the flat Status page sets it from its widest
     // caption (menu_flat_status_layout.h).
     int      infoSplitPx = 0;
@@ -203,8 +215,10 @@ struct MenuContent {
 
 // Build the floating performance readout from the line produced by
 // perfMonitorOverlayLine. FPS, GPU, CPU, and any dropped-frame suffix stay on
-// one measured line. The raster uses fixed reference typography, so its pixel
-// dimensions do not follow the current eye texture. The returned angle
+// one line with measured minimum columns. Wider values expand the canvas
+// symmetrically and retain the text's head-locked leading edge. The raster
+// uses fixed reference typography, independent of the current eye texture.
+// The returned angle
 // is the width of the card (and is also copied into `c.angularWidthDeg`) so
 // the caller can use the same geometry as the ready raster.
 bool menuPanelBuildOverlayContent(MenuContent& c, const char* line, float textDegrees,

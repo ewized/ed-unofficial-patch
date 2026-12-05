@@ -2,11 +2,11 @@
 
 ## Status
 
-The latest December 5 flight uses `cccd3935a`; the native log version matches.
-The user confirms that ghosting is resolved, but the holo screen, an on-foot
-wall advertisement and ED-UP's FPS/CPU/GPU readout move during head turns with
-frame generation enabled. The readout itself shifts within the headset view,
-not only relative to the game scene. UI stability is not fixed.
+The latest December 5 flight uses `8fae2a776`; both log versions match. The
+user confirms that ghosting is resolved, but the holo screen, an on-foot wall
+advertisement and ED-UP's FPS/CPU/GPU readout move during head turns with frame
+generation enabled. The readout itself shifts within the headset view, not only
+relative to the game scene. UI stability is not fixed.
 
 Request 3 removed copied native-world background from the HUD export. The
 installed correction keeps the same independent alpha HUD for eligible native
@@ -22,11 +22,26 @@ checks and 4,623 FG policy checks. The sanctioned installation and verification
 preserved all 95 protected settings paths. No new diagnostic configuration key
 has been added.
 
-The next candidate adds read-only evidence at the final `xrEndFrame` dispatch
-and at HUD draw bindings. It changes no camera, pixels, interpolation or game
-settings and is not a visual correction. Full Windows validation passed in
-209.8 seconds, including 6,850 desktop OpenXR and 226 UI-world checks. The next
-flight should include the cyan concourse advertisement during a head turn.
+The installed diagnostic adds read-only evidence at the final `xrEndFrame`
+dispatch and HUD draw bindings. The user reports unchanged motion and confirms
+the test was at the concourse advertisement. Its full Windows validation passed
+in 209.8 seconds (6,850 OpenXR and 226 UI-world checks); all 95 protected
+settings paths were unchanged by installation.
+
+Across 5,593 FPS-bearing submissions, the quad's placement-change count is
+zero. Changing raster width moves the fixed-center readout's leading edge: 1152
+to 1300 pixels shifts it by 40.254 mm. This explains one text-layout defect,
+not the advertisement. The sampled camera families consume b0 clip constants,
+while the diagnostic captured b1; no effective HUD-camera mismatch has been
+proved. The on-foot world-screen route is inactive in this flight.
+
+The next candidate stabilizes the measured compact readout layout and requests
+one existing eye-capture request per graphics device/runtime generation after
+new generated delivery. This temporary instrument saves raw, model, pre-UI and
+final images plus the draw census to identify the advertisement's ownership. It
+changes no diagnostic key or menu setting. The advertisement is not fixed. Full
+Windows validation passes in 185.9 seconds, including 402 menu raster, 909 menu
+layout, 230 UI-world and 6,851 desktop OpenXR checks.
 
 NVIDIA UI Recomposition stays disabled, deferred by the user as a fallback if
 the next native-HUD test fails. It would interpolate HUD and world separately.
@@ -43,6 +58,32 @@ geometry check below.
 
 ## Evidence and ruled-out causes
 
+- In the actual GDI raster/metadata regression, 240 checks run with eight
+  failures before the layout correction. Keeping the FPS value at 90 while
+  changing CPU time from 1.4 to 11.4 ms changes width 1274 to 1300 and moves
+  the common prefix by 7.072 mm at the configured 1.4 m distance. FG state
+  changes produce larger shifts. This establishes text placement, not a change
+  in the quad's physical pose or depth.
+- A read-only OpenVR background client captured both eyes from the live SteamVR
+  mirror, including the readout and concourse panels. A second capture overlaps
+  a 23.56-degree turn from its initial pose; the user confirms the
+  advertisement jumped. The sparse mirror pairs do not isolate an ad-only
+  displacement, contain some mixed/stale image bands, and read the two eyes
+  20-29 ms apart. They are not proof of a stereo or runtime compositor bug.
+- Ruled out in source: feeding SR history-invalidated UI vectors directly to
+  FG. `FGPhysicalMotion` is a separate plane written before SR's `hidden`
+  history invalidation. This does not establish the actual advert's vectors.
+- Ruled out in the verified `8fae2a776` flight: the application changing the
+  FPS quad's pose or reference space during the reported movement. All 5,593
+  observed FPS submissions retain its pose and `VIEW` handle; 264 sampled quads
+  retain flags, eye visibility and backing too. Text width still varies.
+- Ruled out in that flight: the legacy on-foot world-screen route causing the
+  current mismatch. Its reports show `state=observing`, `gate=no`, zero frames,
+  injections, ownership and eye takes while the journal says on foot.
+- Not established by camera sampling: the effective draw transform. All 384
+  samples cover the dust/flight-HUD shader families, whose owner recipes read
+  VS b0 constants 4-7. The sampled b1 rows and announced head pose are not that
+  effective clip transform. Family labels alone do not identify scene content.
 - Ruled out as a complete explanation: alternating native/generated HUD blend
   models. The verified `cccd3935a` flight retains independent alpha composition
   while generated and native counters advance, yet head-turn movement remains.
@@ -111,8 +152,9 @@ views. `ui_sequence` and `ui_time` identify the independent HUD's native
 source; the separately labelled phase/source hints are not frame-end times.
 Kind 0 denotes the ordinary boundary; other values are the existing
 `NativePresentationKind` plus one. Counts observe every submission; detailed
-samples are limited to four per second. The diagnostic changes no layer, pose,
-image, source admission or setting.
+samples are limited to four per ten seconds to preserve the native flight log's
+8 MB capacity. The diagnostic changes no layer, pose, image, source admission
+or setting.
 
 The graphics-side camera probe records actual VS/PS b1 bindings and exact
 buffer-matched CPU writes. It never borrows the latest unrelated buffer or

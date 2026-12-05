@@ -5,6 +5,7 @@
 #include "../../src/common/native_fg_readout.h"
 #include "../../src/common/parallel_projection_notice.h"
 #include "../../src/d3d11/menu_panel.h"
+#include "../../src/d3d11/frame_span_tile.h"
 #include "../../src/d3d11/menu_flat_layout.h"
 #include "../../src/d3d11/menu_flat_status.h"
 #include "../../src/d3d11/menu_flat_status_layout.h"
@@ -132,6 +133,133 @@ static bool changedBounds(const std::vector<UINT>& pixels, UINT width, UINT heig
 
 // The panel's ruler at a fixed em, as menu.cpp's flatWarnMeasure gives it.
 static int statusRuler(const char* text, void* context) { return edvr::menuPanelMeasureLine(text, *static_cast<int*>(context)); }
+
+template<class Check> static void compactFpsAnchorCases(ID3D11Device* device, Check check) {
+    EdvrNativeMenuTable table{sizeof(table), EDVR_NATIVE_MENU_VERSION_2};
+    EdvrNativeMenuRequest request{sizeof(request), EDVR_NATIVE_MENU_VERSION_2, device, 33};
+    if (edvrAcquireNativeMenu(&request, &table) != S_OK || !table.readFpsOverlay) {
+        check(false, "compact FPS anchor: acquire production raster reader"); return;
+    }
+    edvr::menuPanelSetNativeFpsOverlayPose(true, 0.f, 0.f, 1.4f);
+    struct Case { double gpu, cpu; bool missing; unsigned mode; };
+    const Case cases[] = {{13.3,1.4,false,0},{13.3,11.4,false,0},{9.9,9.9,false,0},
+        {100.0,100.0,false,0},{0,0,true,0},{13.3,1.4,false,1},{13.3,1.4,false,2},
+        {13.3,1.4,false,3},{100000.0,600000.0,false,0},{13.3,1.4,false,4},
+        {13.3,1.4,false,5},{13.3,1.4,false,6},{13.3,1.4,false,7},
+        {13.3,1.4,false,9},{13.3,1.4,false,8},{13.3,1.4,false,0}};
+    uint64_t previous = 0;
+    bool baseline = false;
+    unsigned baselineWidth = 0, baselineInk = 0;
+    double prefixX = 0, pixelScale = 0;
+    double metricX[2]{};
+    bool haveMetric[2]{};
+    std::vector<uint8_t> prefixPixels;
+    for (const auto& item : cases) {
+        edvr::NativeFgReadout fg; fg.visible=fg.automatic=true; fg.selectedMultiplier=2;
+        fg.measurement=edvr::NativeFgMeasureState::Counting;
+        fg.nativeFps=fg.generatedFps=45; fg.totals.fgEnabled=true; fg.totals.activeMultiplier=2;
+        if (item.mode) {
+            fg.measurement=edvr::NativeFgMeasureState::Measuring; fg.totals.fgEnabled=false;
+            if (item.mode==2) fg.backendUnavailable=true;
+            if (item.mode==3) { fg.selectedMultiplier=0; fg.automatic=false; }
+        }
+        if (item.mode==8 || item.mode==9) {
+            fg.measurement=edvr::NativeFgMeasureState::Counting; fg.totals.fgEnabled=true;
+            fg.nativeFps=fg.generatedFps=item.mode==8?45000:4500;
+        }
+        char timing[160]{}, line[160]{};
+        edvr::GpuTimeChoice gpu;
+        if (!item.missing) { gpu.source=edvr::GpuTimeSource::ApplicationRender; gpu.ms=item.gpu; }
+        edvr::overlayLineText(timing,sizeof(timing),90,gpu,item.mode==6?"cpu (pre-submit)":"cpu",!item.missing,item.cpu);
+        edvr::formatNativeFgOverlay(fg,90,item.mode==5?nullptr:std::strstr(timing,"   "),line,sizeof(line));
+        if (item.mode==4) std::snprintf(line,sizeof(line),"%s",timing); // FG readout not yet available.
+        if (item.mode==7) std::strcat(line,"   dropped 7"); // Existing builder's optional suffix.
+        const char* expected=item.mode==8?"90000 fps":item.mode==9?"9000 fps":"90 fps";
+        check(std::strncmp(line,expected,std::strlen(expected))==0,
+            "compact FPS anchor: production formatter preserves the actual rate");
+        edvr::MenuContent content{};
+        if (!edvr::menuPanelBuildOverlayContent(content,line,1.1f,nullptr)) {
+            check(false,"compact FPS anchor: complete production values fit without truncation"); continue;
+        }
+        check(std::strcmp(content.lines[0].left,line)==0,"compact FPS anchor: full labels, order and values survive layout");
+        const bool oversized=item.gpu>=1000 || item.cpu>=1000 || item.mode==8;
+        const bool ordinary=!oversized && item.mode!=6 && item.mode!=7;
+        if (ordinary) check(content.widthPx<2048,"compact FPS anchor: ordinary readings retain a small backing raster");
+        for (int i=0;i<content.overlayCellCount;++i) {
+            const auto& cell=content.overlayCells[i];
+            const std::string value(line+cell.offset,cell.length);
+            check(cell.widthPx>=edvr::menuPanelMeasureLine(value.c_str(),content.rowFontPx) &&
+                cell.xPx>=0 && cell.xPx+cell.widthPx<=content.widthPx,
+                "compact FPS anchor: every complete value fits its actual draw cell without clipping");
+        }
+        edvr::menuPanelSubmitNativeFpsOverlay(content);
+        EdvrNativeFpsOverlay meta{}; bool ready=false;
+        for (unsigned ms=0;ms<3000&&!ready;ms+=5) {
+            ready=table.readFpsOverlay(table.context,previous,&meta,nullptr,0)==S_OK && meta.revision!=previous;
+            if (!ready) Sleep(5);
+        }
+        check(ready,"compact FPS anchor: actual GDI worker publishes a fresh raster");
+        if (!ready) continue;
+        previous=meta.revision;
+        std::vector<uint8_t> rgba(size_t(meta.width)*meta.height*4);
+        check(table.readFpsOverlay(table.context,0,&meta,rgba.data(),uint32_t(rgba.size()))==S_OK,
+            "compact FPS anchor: read actual production RGBA and angular metadata");
+        unsigned first=meta.width;
+        for (unsigned y=0;y<meta.height;++y) for (unsigned x=0;x<meta.width;++x) {
+            const auto offset=(size_t(y)*meta.width+x)*4;
+            if (rgba[offset]>160 && rgba[offset+1]>160 && rgba[offset+2]>160 && rgba[offset+3]) first=(std::min)(first,x);
+        }
+        const bool ink=first+24<meta.width;
+        check(ink,"compact FPS anchor: common prefix contains real GDI glyph pixels");
+        if (!ink) continue;
+        std::vector<uint8_t> prefix;
+        for (unsigned y=0;y<meta.height;++y) {
+            const auto offset=(size_t(y)*meta.width+first)*4;
+            prefix.insert(prefix.end(),rgba.begin()+offset,rgba.begin()+offset+24*4);
+        }
+        const double scale=double(meta.widthMeters)/meta.width;
+        // For ordinary readings, locate actual GPU/CPU label ink inside
+        // their draw cells. Their measured head-space columns must survive
+        // numeric changes, missing timings and FG availability changes.
+        if (ordinary && content.overlayCellCount>=3) for (int i=1;i<3;++i) {
+            const auto& cell=content.overlayCells[i];
+            unsigned inkX=meta.width;
+            for (unsigned y=0;y<meta.height;++y)
+                for (unsigned x=unsigned(cell.xPx);x<unsigned(cell.xPx+cell.widthPx);++x) {
+                    const auto at=(size_t(y)*meta.width+x)*4;
+                    if (rgba[at]>160 && rgba[at+1]>160 && rgba[at+2]>160 && rgba[at+3])
+                        inkX=(std::min)(inkX,x);
+                }
+            check(inkX<meta.width,"compact FPS anchor: metric label has actual GDI glyph ink");
+            if (inkX<meta.width) {
+                const double metric=(double(inkX)+.5-double(meta.width)*.5)*scale;
+                if (haveMetric[i-1]) check(std::abs(metric-metricX[i-1])<.000001,
+                    "compact FPS anchor: actual metric label retains its projected column");
+                else { metricX[i-1]=metric; haveMetric[i-1]=true; }
+            }
+        }
+        // Identity VIEW pose at 1.4 m: this is the actual glyph's head-space
+        // x coordinate. x/d is its projected horizontal tangent. A constant
+        // quad pose alone cannot make this invariant when its width changes.
+        const double x=(double(first)+.5-double(meta.width)*.5)*scale;
+        std::printf("compact_fps_anchor width=%u first_ink=%u head_x_m=%.9f tangent=%.9f text=%s\n",meta.width,first,x,x/meta.distanceMeters,line);
+        if (!baseline) {
+            prefixX=x; pixelScale=scale; prefixPixels=prefix; baseline=true;
+            baselineWidth=meta.width; baselineInk=first;
+        }
+        else {
+            if (ordinary) check(meta.width==baselineWidth,
+                "compact FPS anchor: normal values and FG availability share measured minimum geometry");
+            if (oversized) check(meta.width>baselineWidth && first>baselineInk,
+                "compact FPS anchor: oversized values expand the real raster with compensating left padding");
+            check(std::abs(x-prefixX)<.000001,"compact FPS anchor: common text prefix retains its projected head-locked coordinate");
+            check(std::abs(scale-pixelScale)<.00000001,"compact FPS anchor: values and FG states do not change glyph scale");
+            check(prefix==prefixPixels,"compact FPS anchor: actual prefix pixels and typography remain unchanged");
+        }
+    }
+    edvr::menuPanelSetNativeFpsOverlayPose(false,0,0,1.4f);
+    check(table.close(table.context)==S_OK,"compact FPS anchor: retire the isolated test context");
+}
 
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(3);
@@ -1030,6 +1158,8 @@ int wmain(int argc, wchar_t** argv) {
             check(replacement.close(replacement.context) == S_OK, "close replacement FPS layer context");
         }
     }
+
+    compactFpsAnchorCases(device.Get(), check);
 
     edvr::openxr::NativeMenuClient client;
     check(client.acquire(GetModuleHandleW(nullptr), device.Get(), 31) == S_OK && nativeMenuActive(), "client acquire; session active");

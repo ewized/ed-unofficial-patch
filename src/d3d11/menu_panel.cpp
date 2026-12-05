@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -27,6 +28,7 @@
 #include "../common/guard.h"
 #include "../common/log.h"
 #include "../common/native_menu.h"
+#include "../common/native_fg_readout.h"
 #include "../common/supersample_math.h"
 #include "../common/timing.h"
 #include "perf_monitor.h"   // the upload is an event for the drop attribution
@@ -515,7 +517,18 @@ void layout(const MenuContent& c, std::vector<Op>& ops, std::vector<LineRect>& l
         // heading's original full-width allowance for explanatory prose.
         if (l.style == kMenuHeading) left.rect.right = cardW - pad / 2;
         if (c.toast) left.rect.right = cardW - pad;
-        ops.push_back(left);
+        if (c.toast && i == 0 && c.overlayCellCount > 0) {
+            for (int cell = 0; cell < c.overlayCellCount; ++cell) {
+                const auto& field = c.overlayCells[cell];
+                Op text = left;
+                text.str = widen(std::string(l.left + field.offset, field.length).c_str());
+                text.rect.left = field.xPx;
+                text.rect.right = field.xPx + field.widthPx;
+                ops.push_back(text);
+            }
+        } else {
+            ops.push_back(left);
+        }
         // The switch: a pill the width of two knobs, the knob at the end the
         // value is at. The installer's proportions. Where a word survives
         // beside it -- a two-way choice that writes something other than on
@@ -2146,6 +2159,59 @@ int menuPanelTabWidth(const char* utf8, int emPx) {
     return w;
 }
 
+namespace {
+constexpr int kOverlayCapPx = 42;
+constexpr int kOverlayEmPx = kOverlayCapPx * 8 / 7;
+
+struct CompactOverlayMinimum {
+    int fps = 0, gpu = 0, cpu = 0, gap = 0;
+};
+
+const CompactOverlayMinimum& compactOverlayMinimum() {
+    // These are typographic minimums, never limits on reported values.
+    // Measure the formatter's real labels in every FG state, including a
+    // four-digit total/native/generated rate and the supported multiplier
+    // domain. No current reading or first raster determines this geometry.
+    static const CompactOverlayMinimum minimum = [] {
+        CompactOverlayMinimum out;
+        out.fps = menuPanelMeasureLine("9999 fps", kOverlayEmPx);
+        const NativeFgMeasureState states[] = {NativeFgMeasureState::Unavailable,
+            NativeFgMeasureState::Measuring, NativeFgMeasureState::Counting, NativeFgMeasureState::Stale};
+        for (unsigned multiplier = 2; multiplier <= kNativeFgMaxMultiplier; ++multiplier)
+        for (auto state : states) for (unsigned mode = 0; mode != 5; ++mode) {
+            NativeFgReadout fg;
+            fg.automatic = true;
+            fg.measurement = state;
+            fg.selectedMultiplier = multiplier;
+            fg.totals.activeMultiplier = multiplier;
+            fg.totals.fgEnabled = mode == 0;
+            fg.nativeFps = 4999;
+            fg.generatedFps = 5000;
+            if (mode == 2) fg.selectedMultiplier = 0;
+            fg.failed = mode == 3;
+            fg.backendUnavailable = mode == 4;
+            for (double renderFps : {9999., -1.}) {
+                char text[kNativeFgCompactMaxChars + 1]{};
+                formatNativeFgCompact(fg, text, sizeof(text), renderFps);
+                out.fps = (std::max)(out.fps, menuPanelMeasureLine(text, kOverlayEmPx));
+            }
+        }
+        out.gpu = menuPanelMeasureLine("gpu 999.9 ms", kOverlayEmPx);
+        out.cpu = menuPanelMeasureLine("cpu 999.9 ms", kOverlayEmPx);
+        out.gap = menuPanelMeasureLine("   ", kOverlayEmPx);
+        return out;
+    }();
+    return minimum;
+}
+
+bool compactNativePrefix(const std::string& text) {
+    char* end = nullptr;
+    std::strtod(text.c_str(), &end);
+    return (end != text.c_str() && std::strncmp(end, " fps", 4) == 0) ||
+        text.compare(0, 4, "fps ") == 0 || text == "measuring";
+}
+} // namespace
+
 bool menuPanelBuildOverlayContent(MenuContent& c, const char* line, float textDegrees,
                                   float* angularWidthDeg) {
     if (angularWidthDeg) *angularWidthDeg = 0.0f;
@@ -2157,14 +2223,13 @@ bool menuPanelBuildOverlayContent(MenuContent& c, const char* line, float textDe
     // render scale. Keep a fixed 42-pixel reference cap; text_degrees changes
     // the angular mapping below, not the raster's typography.
     if (!(textDegrees >= 0.6f) || textDegrees > 3.0f) textDegrees = 1.1f;
-    constexpr int kOverlayCapPx = 42;
     constexpr float kOverlayTextScale = 0.85f;
     const int cap = kOverlayCapPx;
     const int pad = cap * 8 / 10;
     // The monitor carries three fields on one line. Use a smaller fixed
     // reference face so the complete readout fits without changing with eye
     // texture resolution.
-    const int em = cap * 8 / 7; // smaller than Font::Row's toast/info face.
+    const int em = kOverlayEmPx; // smaller than Font::Row's toast/info face.
 
     std::vector<std::string> fields;
     const char* p = line;
@@ -2195,16 +2260,49 @@ bool menuPanelBuildOverlayContent(MenuContent& c, const char* line, float textDe
     c.lines[0].style = kMenuInfo;
     c.lines[0].badge = kBadgeNone;
 
-    // Size to the complete current line. Keeping a stable maximum here made
-    // ordinary readings carry the width of a worst-case legacy suffix, which
-    // left excessive empty space to the right of the text.
-    const int textWidth = menuPanelMeasureLine(first.c_str(), em);
-    if (textWidth <= 0) return false;
+    int card = 0;
+    if (compactNativePrefix(fields[0])) {
+        const auto& minimum = compactOverlayMinimum();
+        const int normal[] = {minimum.fps, minimum.gpu, minimum.cpu};
+        if (minimum.fps <= 0 || minimum.gpu <= 0 || minimum.cpu <= 0 || minimum.gap <= 0 ||
+            fields.size() > kMenuMaxOverlayCells) return false;
+        const int count = (std::max)(3, static_cast<int>(fields.size()));
+        int normalBody = 0, body = 0, offset = 0;
+        for (int i = 0; i < count; ++i) {
+            const int reserved = i < 3 ? normal[i] : 0;
+            const bool present = i < static_cast<int>(fields.size());
+            const int actual = present ? menuPanelMeasureLine(fields[i].c_str(), em) : 0;
+            if (present && !fields[i].empty() && actual <= 0) return false;
+            const int width = (std::max)(reserved, actual);
+            if (present) {
+                auto& cell = c.overlayCells[c.overlayCellCount++];
+                cell.offset = offset;
+                cell.length = static_cast<int>(fields[i].size());
+                cell.xPx = body;
+                cell.widthPx = width;
+                offset += cell.length + 3;
+            }
+            if (i < 3) normalBody += reserved + (i ? minimum.gap : 0);
+            body += width + (i + 1 < count ? minimum.gap : 0);
+        }
+        // A fixed-centre XR quad needs one extra pixel on EACH side for
+        // every pixel beyond the normal columns. Moving the text by the
+        // same extra amount keeps x - canvas/2 constant, even for values
+        // wider than a reservation or an additional producer field.
+        const int extra = body - normalBody;
+        card = normalBody + 2 * pad + 2 * extra;
+        for (int i = 0; i < c.overlayCellCount; ++i)
+            c.overlayCells[i].xPx += pad + extra;
+    } else {
+        // Other producers keep their existing tightly measured line.
+        const int textWidth = menuPanelMeasureLine(first.c_str(), em);
+        if (textWidth <= 0) return false;
+        card = textWidth + 2 * pad;
+    }
 
     // A normal monitor line is well below this bound. If a future producer
     // adds an unusually long field, reject the content rather than allowing
     // DT_END_ELLIPSIS (or a fixed buffer) to hide part of a metric.
-    int card = textWidth + 2 * pad;
     if (card < 64) card = 64;
     if (card > 2600) return false;
     c.cardPx = c.widthPx = card;

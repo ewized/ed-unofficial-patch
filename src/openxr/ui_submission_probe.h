@@ -9,7 +9,8 @@ namespace edvr::openxr::uisubmission {
 // later dereferencing. The previous quad's handles are identity tokens only.
 class Probe {
  public:
-  static constexpr unsigned kSamplesPerSecond=4;
+  static constexpr unsigned kSamplesPerWindow=4;
+  static constexpr uint64_t kWindowMs=10000;
   struct Snapshot {
     unsigned layers=0,projections=0,quads=0,fpsIndex=0;
     XrSpace projectionSpaces[2]{};
@@ -54,8 +55,8 @@ class Probe {
     }
     if(haveLayout_&&(lastLayers_!=current.layers||lastProjections_!=current.projections||lastQuads_!=current.quads))++layoutChanges;
     lastLayers_=current.layers;lastProjections_=current.projections;lastQuads_=current.quads;haveLayout_=true;
-    if(!windowStarted_||nowMs-windowMs_>=1000) {windowStarted_=true;windowMs_=nowMs;lines_=0;}
-    if(lines_>=kSamplesPerSecond)return false;
+    if(!windowStarted_||nowMs-windowMs_>=kWindowMs) {windowStarted_=true;windowMs_=nowMs;lines_=0;}
+    if(lines_>=kSamplesPerWindow)return false;
     ++lines_;out=current;return true;
   }
   uint64_t frames=0,fpsFrames=0,layoutChanges=0,fpsPlacementChanges=0,fpsImageChanges=0,invalid=0;

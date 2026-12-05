@@ -182,7 +182,10 @@ bool nativeTemporalDrawJitter(uint32_t eye, uint64_t* sequence, float* jx, float
 }
 // The world/device fixtures have no live runtime or presentation publisher.
 // Missing telemetry must leave the diagnostic idle, with rendering unchanged.
-NativePresentationSnapshot nativePresentationSnapshot() noexcept { return {}; }
+NativePresentationSnapshot g_probePresentation{};
+unsigned g_probeEyeRuns = 0;
+NativePresentationSnapshot nativePresentationSnapshot() noexcept { return g_probePresentation; }
+void temporalPassArmEyeDump() { ++g_probeEyeRuns; }
 bool nativeTemporalHeadPose(uint64_t* sequence, float[12], float[2][12]) {
     if (sequence) *sequence = 0;
     return false;
@@ -1930,6 +1933,34 @@ static void testFgCameraProbeCpu() {
           "FG camera: gate shutdown expires once and gate recovery alone cannot rearm");
 }
 
+static void testFgInputCaptureOnce(Rig& rig, Config& cfg) {
+    const auto saved = g_stubs;
+    const auto initial = edvr::g_probeEyeRuns;
+    auto& status = edvr::g_probePresentation;
+    status = {};
+    status.active = status.available = status.fgEnabled = true;
+    status.generation = 9001;
+    status.activeMultiplier = 2;
+    status.generatedFrames = 7;
+    const auto tick = [&] { status.capturedAtMs = GetTickCount64(); uiLayerFrameBoundary(rig.ctx.Get()); };
+    tick();
+    check(edvr::g_probeEyeRuns == initial, "FG source capture: existing generated totals alone do not trigger a run");
+    ++status.generatedFrames; tick();
+    check(edvr::g_probeEyeRuns == initial + 1, "FG source capture: new generated delivery requests the existing eye run once");
+    status.fgEnabled = false; tick();
+    status.fgEnabled = true; tick();
+    ++status.generatedFrames; tick();
+    check(edvr::g_probeEyeRuns == initial + 1, "FG source capture: repeated Auto activations cannot request more GPU captures");
+    ++status.generation; tick();
+    ++status.generatedFrames; tick();
+    check(edvr::g_probeEyeRuns == initial + 2, "FG source capture: a new runtime generation receives its own single allowance");
+    status = {};
+    uiLayerShutdown();
+    g_stubs = saved;
+    uiLayerSetMapsGateForTest(false);
+    uiLayerConfigure(cfg);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--dry-run") == 0) {
         std::puts("ui_layer_world_test: dry-run (no device, no files)");
@@ -1981,6 +2012,7 @@ int main(int argc, char** argv) {
     uiLayerSetMapsGateForTest(false);
     uiLayerConfigure(cfg);
     check(uiLayerQualityLive(), "the layer is live for the rig (fix.ui_quality 100, dlss, jitter as shipped)");
+    testFgInputCaptureOnce(r, cfg);
     // The first boundary computes the world-screen gate (the journal: on foot) and warms the layer's shaders.
     uiLayerFrameBoundary(r.ctx.Get());
     check(uiLayerWorldScreenHeld(), "the gate holds the screen after the first boundary");
