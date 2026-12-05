@@ -357,8 +357,8 @@ int wmain(int argc, wchar_t** argv) {
                       edvr::nativeFgMenuHint(1, saved).find("unavailable") != std::string::npos &&
                       edvr::nativeFgMenuHint(2, saved).find("unsupported") != std::string::npos &&
                       edvr::nativeFgMenuHint(6, saved).find("unsupported") == std::string::npos &&
-                      edvr::nativeFgMenuHint(33, "32x").find("supports up to 32x") != std::string::npos,
-                  "F8 FG: hints distinguish pending, unavailable, unsupported saved modes and the implementation cap");
+                      edvr::nativeFgMenuHint(33, "32x").find("maximum multiplier is set by your GPU") != std::string::npos,
+                  "F8 FG: hints distinguish pending, unavailable, unsupported saved modes and the GPU-selected maximum");
             unsigned lastMaximum = 0;
             check(!edvr::nativeFgMenuMaximumChanged(lastMaximum, 0), "F8 FG: stable unknown capability does not invalidate");
             for (unsigned maximum : {2u, 6u, 32u, 1u, 0u}) {

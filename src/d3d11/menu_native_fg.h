@@ -33,11 +33,8 @@ inline std::string nativeFgMenuHint(unsigned maximum, std::string_view value) {
         text = "Frame Generation capability is not known yet. Only Off is available while checking the GPU and driver.";
     else if (maximum == 1)
         text = "Frame Generation is unavailable with this GPU and driver. Only Off is available.";
-    else {
-        text = "Verified GPU and driver Frame Generation limit: " + std::to_string(maximum) + "x.";
-        if (maximum > kNativeFgMaxMultiplier)
-            text += " ED-UP supports up to " + std::to_string(kNativeFgMaxMultiplier) + "x.";
-    }
+    else
+        text = "The maximum multiplier is set by your GPU. Only supported multipliers are shown.";
     if (!nativeFgOptionEnabled(value, maximum) && nativeFgSelection(value).enabled())
         text += maximum == 0 ? " The saved selection is retained until capability is known."
                              : " The saved selection is unsupported and is retained until you change it.";
