@@ -504,6 +504,7 @@ void bindFirstLevel(ID3D11DeviceContext* ctx) {
     if (!canBind) return;
     ID3D11ShaderResourceView* bound = fed;
     vScreenPSSetShaderResourcesRaw(ctx, 0, 1, &bound);
+    if (glow.hudIncluded) uiLayerFgHudGlowBound(glow.eye);
     g_t0.game = game;
     detail::g_vrStarT0Active = true;
     if (glow.hudIncluded && !g_hudFedNoted) {

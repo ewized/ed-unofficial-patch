@@ -91,6 +91,7 @@ bool g_uiLayerLive = false;
 bool g_uiQualityLive = false;
 bool g_uiLayerWatching = false;
 bool g_uiSeedDiagnostics = false;
+bool g_uiFgDrawOutcomes = false;
 bool g_uiLayerRedirecting = false;
 bool g_uiLayerIssueBlocked = false;
 bool g_uiLayerMapRunHeld = false;   // the VR Galaxy Map's run of sprites is held (ui_layer.h)
@@ -112,6 +113,7 @@ using Ptr = Microsoft::WRL::ComPtr<T>;
 
 constexpr uint64_t kTotalsMs = 30000;
 ui_layer_fg::CaptureCache g_fgCaptureCache[2];
+UiLayerFgSceneSafety g_fgSceneSafety;
 constexpr uint32_t kWatchPerFrame = 64;
 // First-seen lines are one per (family, decision, vs, ps): Phase 3's eight
 // take hologram hashes share the one kHoloGeneric row, so each needs its
@@ -163,6 +165,7 @@ void refreshLive() {
     g_weaponsLive = uiLayerWeaponsLiveFor(g_temporal, g_jitterAsShipped, g_stoodDown || g_weaponsStoodDown);
     g_rippleLive = uiLayerRippleLiveFor(g_temporal, g_jitterAsShipped, g_stoodDown || g_rippleStoodDown);
     detail::g_uiQualityLive = quality;
+    detail::g_uiFgDrawOutcomes = quality && !runtimeFlatProfile();
     detail::g_uiLayerLive = uiLayerMachineryLive(quality, g_weaponsLive || g_rippleLive);
     detail::g_uiLayerCrispOn = detail::g_uiLayerLive && !g_crispStoodDown;
 }
@@ -3427,10 +3430,16 @@ bool beginInner(ID3D11DeviceContext* ctx, int which) {
 }
 
 bool beginGuarded(ID3D11DeviceContext* ctx, int which) {
-    if (!g_draw.decided || g_draw.active || !ctx) return false;
+    // Only a primary begin can fall through to the game's colour issue.
+    // Refused multiply/map/depth helpers skip their conditional re-issue.
+    if (!g_draw.decided || g_draw.active || !ctx) {
+        if (which == 0) g_fgSceneSafety.issueRefused();
+        return false;
+    }
     bool ok = false;
     const bool ran = guardedBudget(g_drawBudget, [&] { ok = beginInner(ctx, which); });
     if (!ran || !ok) {
+        if (which == 0) g_fgSceneSafety.issueRefused();
         // /EHsc does not promise local destructor unwinding for the SEH
         // fault caught by guardedBudget. Explicitly retire its diagnostic pair.
         if (!ran) {
@@ -5227,6 +5236,11 @@ bool uiLayerDecide(ID3D11DeviceContext* ctx, int familyInt, bool verdictForwards
             f.lateTone = f.crispHdr && family != UiLayerFamily::kShieldRipple && g_eye[f.eye].hdrToneSeq == seq;
         }
     }
+    if (detail::g_uiFgDrawOutcomes && f.eyeTarget && uiLayerFgHudFamily(family)) {
+        uint64_t captureSequence = seq;
+        if (!captureSequence) layerDrawJitter(0, &captureSequence, nullptr, nullptr, nullptr, nullptr);
+        g_fgSceneSafety.recognize(captureSequence, f.eye);
+    }
     // The cheap facts first; the state reads only when none of them refused.
     f.blend = UiBlendShape::kOpaque;
     UiLayerDecision d = uiLayerDecide(f);
@@ -6045,6 +6059,10 @@ ID3D11ShaderResourceView* uiLayerHeadsetGlowFeed(ID3D11DeviceContext* ctx, uint3
 }
 
 uint64_t uiLayerHudEyeFrames(int eye) { return eye >= 0 && eye < 2 ? g_eye[eye].hdrEyeFrames : 0; }
+
+void uiLayerFgHudGlowBound(int eye) noexcept {
+    if (eye >= 0 && eye < 2) g_fgSceneSafety.hudGlowBound(g_eye[eye].hdrSeq, eye);
+}
 
 // The whole dependency set a taken HUD draw needs at the tonemap,
 // established no later than the FIRST HUD take of it (review R2): the eye's
@@ -7896,6 +7914,7 @@ bool uiLayerNoteOther(ID3D11DeviceContext* ctx, uint32_t count, bool verdictForw
 }
 
 void uiLayerSeedDrawOutcome(bool forwarded, bool substituted, bool redirected, bool known) {
+    g_fgSceneSafety.finishDraw(forwarded, substituted, redirected, known);
     if (g_seedCensus.enabled) g_seedCensus.finishDraw(forwarded, substituted, redirected, known);
 }
 
@@ -8105,6 +8124,7 @@ static bool uiLayerFgSource(
         facts.scope = scopeZoomWanted();
         facts.ripple = g_rippleLive && e.dSeq == sequence && e.dDraws;
         facts.world = g_screenHeld == 1 || e.worldSeq == sequence || e.screenTakenSeq == sequence;
+        facts.sceneUi = !g_fgSceneSafety.clean(sequence, eye);
         const bool hdr = e.hdrSeq == sequence && e.hdrDraws;
         const bool weapons = e.wSeq == sequence && e.wDraws;
         const bool multiply = e.mSeq == sequence;
@@ -8341,6 +8361,7 @@ void settleIssueFence(ID3D11DeviceContext* ctx) {
 }  // namespace
 
 void uiLayerFrameBoundary(ID3D11DeviceContext* ctx) {
+    g_fgSceneSafety.finishDraw(false, false, false, true);
     // A run of map sprites never outlives a frame: its references are let go and the game's targets are on the context for everything the boundary and the next frame do.
     uiLayerMapRunEnd(ctx);
     settleIssueFence(ctx);
@@ -8557,6 +8578,7 @@ namespace {
 // -- released, and every creation attempt and format-support answer forgotten, so the next use builds them on the
 // device it is handed. uiLayerShutdown's, and uiLayerDeviceReset's (the flat profile's actual device change).
 void releaseDeviceObjects() {
+    g_fgSceneSafety.reset();
     for (auto& cache : g_fgCaptureCache) cache.resetOwned();
     if (g_draw.active) releaseSaved();
     g_holoBinding.clear();
@@ -8688,6 +8710,7 @@ void uiLayerShutdown() {
     g_seedCensus = UiSeedCensus{};
     g_dsvMemo = DsvResolveMemo{};
     detail::g_uiSeedDiagnostics = false;
+    detail::g_uiFgDrawOutcomes = false;
     if (g_draw.active) releaseSaved();
     g_draw = Draw{};
     g_crispPending = CrispTonePending{};

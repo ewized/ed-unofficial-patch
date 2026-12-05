@@ -120,6 +120,7 @@ class NativeFgClient final {
        (b.generatedCount&&(b.previousPoseDisplayTime<=0||b.previousPoseDisplayTime>=b.currentPoseDisplayTime))||
        !validViews(b.currentViews)|| (b.generatedCount&&!validViews(b.previousViews))||
        (b.uiFlags!=0&&b.uiFlags!=EDVR_FG_UI_NATIVE_COVERAGE)||b.reserved||
+       (b.generatedCount&&b.uiFlags!=EDVR_FG_UI_NATIVE_COVERAGE)||
        (b.uiFlags&&(b.version==EDVR_FG_BATCH_VERSION_2||!b.generatedCount||!b.uiTextures[0]||!b.uiTextures[1]))||
        (b.uiFlags&&(!b.nativeWorldTextures[0]||!b.nativeWorldTextures[1]))||
        (!b.uiFlags&&(b.uiTextures[0]||b.uiTextures[1]||b.nativeWorldTextures[0]||b.nativeWorldTextures[1])))return discardPending(E_INVALIDARG);

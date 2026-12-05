@@ -45,11 +45,13 @@ struct FrameGenerationNgxInit {
     // may return the adapter's existing device). Borrowed requires the known
     // owner's successful D3D12 Init. Neither mode permits global NGX Shutdown.
     bool privateNgxDevice=false,ngxAlreadyInitialized=false;
-    // Opt in at feature creation. Every later eye must carry both UI inputs.
+    // Reserved compatibility field. UI recomposition requests are rejected;
+    // frame generation accepts only the HUD-free world.
     bool uiRecomposition=false;
     uint32_t timeoutMs=2000;
 };
 struct FrameGenerationNgxEye {
+    // HUD-free world only. Native HUD pixels are retained by the compositor.
     ID3D12Resource* color=nullptr;
     ID3D12Resource* depth=nullptr;
     ID3D12Resource* motion=nullptr;
@@ -60,8 +62,8 @@ struct FrameGenerationNgxEye {
     // Matrices exclude TAA jitter; jitterOffset is clip-space, mvecScale
     // normalizes the supplied motion encoding. No inferred camera defaults.
     FrameGenerationCamera camera{};
-    // Recomposition requires full native color plus distinct, eye-sized
-    // HUD-less and premultiplied UI textures from that same source.
+    // Reserved compatibility inputs. Both must be null: real UI is composed
+    // after generation, never passed into NGX.
     ID3D12Resource* hudless=nullptr;
     ID3D12Resource* ui=nullptr;
     D3D12_RESOURCE_STATES hudlessState=D3D12_RESOURCE_STATE_COMMON;
@@ -93,7 +95,7 @@ struct FrameGenerationNgxTicket {
     uint64_t sequence=0,completionValue=0;
     unsigned generatedCount=0;
     bool evaluationSucceeded=false;
-    bool uiRecomposed=false; // Ready generated eyes already contain their HUD.
+    bool uiRecomposed=false; // Must stay false; the publisher rejects HUD-bearing outputs.
     uint32_t historyResetReasons=0;
     ID3D12Fence* completionFence=nullptr;
     ID3D12Resource* generated[2][3]{};

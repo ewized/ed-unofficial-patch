@@ -78,8 +78,9 @@ public:
     // Fenced suppression
     // or evaluation failure yields an explicitly native-only phaseMask=1.
     // Pending is unaccepted; accepted backend work without a completion fence
-    // is quarantined. Every published phase uses the exact production HUD
-    // shader/parameters over finalized immutable UI planes on this private queue.
+    // is quarantined. Generated phases contain only world pixels and carry
+    // separate native HUD coverage for later composition by the runtime.
+    // The complete native endpoint retains its HUD for safe fallback.
     FrameGenerationOutputTicket submit(const std::shared_ptr<FrameGenerationInteropLease>&,
         const FrameGenerationNgxTicket&, const FrameGenerationOutputUi (&)[2],
         const FrameGenerationOutputSource&, bool nativeOnly = false) noexcept;

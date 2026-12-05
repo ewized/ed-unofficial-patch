@@ -498,6 +498,9 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
                 data.fail(FrameGenerationOutputFailure::UnsafeBackend);
                 ticket.accepted = ticket.unsafe = true; ticket.lease = std::move(retained); return ticket;
             }
+            if (backend.uiRecomposed) {
+                data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
+            }
             if (!belongs(data.device.Get(), backend.completionFence) || backend.sequence != source.current.sequence) {
                 data.fail(FrameGenerationOutputFailure::InvalidArgument, E_INVALIDARG, false); return ticket;
             }
@@ -514,6 +517,9 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
                 data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
             }
         }
+        if (!backend.lease && backend.uiRecomposed) {
+            data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
+        }
         if (!belongs(data.device.Get(), input->producerFence()) || !input->producerValue()) {
             data.fail(FrameGenerationOutputFailure::InvalidArgument, E_INVALIDARG, false); return ticket;
         }
@@ -523,9 +529,9 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         if (!*selected) *selected = std::make_shared<FrameGenerationOutputLease>();
         auto& slot = **selected;
         const unsigned phases = generated ? source.multiplier : 1;
-        // Recomposition already includes coverage in each generated eye.
-        // The native endpoint still uses the original immutable HUD inputs.
-        const bool separateUi = generated && !backend.uiRecomposed && (!ui[0].empty || !ui[1].empty);
+        // Every generated batch carries the real native HUD separately. Even
+        // an empty HUD exports transparent coverage, keeping one topology.
+        const bool separateUi = generated;
         const unsigned images = (imageBit(phases) - 1u) |
             (separateUi ? imageBit(kUiImage) | imageBit(kNativeWorldImage) : 0u);
         if (!data.prepare(slot, images, true) || !data.bindInputs(slot, *input, ui)) return ticket;

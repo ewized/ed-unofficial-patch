@@ -71,12 +71,14 @@ struct EdvrFgBatch {
   HANDLE textures[EDVR_FG_MAX_PHASES][2];
   HANDLE readyFence;
   uint64_t readyValue;
-  // Batch v2: native HUD coverage, including its translucent backing, is a
-  // separate projection at currentViews. Generated textures contain world only.
+  // Batch v2: native HUD coverage, including its translucent backing, is kept
+  // separate at currentViews and composed over world before one XR projection.
+  // Every generated batch requires this coverage, even for transparent HUD.
+  // Generated textures contain world only.
   // Native phase0 retains its original complete image for safe fallback.
   HANDLE uiTextures[2];
   uint32_t uiFlags, reserved;
-  // V3: world-only native endpoint for the same two-layer projection path
+  // V3: world-only native endpoint for the same separate-HUD composition path
   // as generated phases. textures[0] still contains the full native image
   // for bootstrap/fade/fallback, never a partially reconstructed surrogate.
   HANDLE nativeWorldTextures[2];

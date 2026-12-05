@@ -21,7 +21,7 @@ unsigned pathCalls=0;bool pathFixture=false;
 NVSDK_NGX_Result pathResult=NVSDK_NGX_Result_Success;
 const wchar_t* retainedPath=nullptr;
 unsigned evaluations=0;NVSDK_NGX_Result evaluationResult=NVSDK_NGX_Result_Success;
-bool initFixture=false;NVSDK_NGX_Parameter* fixtureParameters=nullptr;
+bool initFixture=false;NVSDK_NGX_Parameter* fixtureParameters=nullptr;unsigned allocationCalls=0;
 NVSDK_NGX_Result scratchResult=NVSDK_NGX_Result_Success,createResult=NVSDK_NGX_Result_Success;
 size_t scratchSize=0;unsigned scratchCalls=0,createCalls=0;
 struct Parameters:NVSDK_NGX_Parameter {
@@ -233,7 +233,7 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Init_with_ProjectID(const char*,NVSD
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetCapabilityParameters(NVSDK_NGX_Parameter**){std::abort();}
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_AllocateParameters(NVSDK_NGX_Parameter** out){
-    if(!initFixture)std::abort();*out=fixtureParameters;return NVSDK_NGX_Result_Success;
+    if(!initFixture)std::abort();++allocationCalls;*out=fixtureParameters;return NVSDK_NGX_Result_Success;
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_DestroyParameters(NVSDK_NGX_Parameter*){std::abort();}
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetScratchBufferSize(NVSDK_NGX_Feature feature,const NVSDK_NGX_Parameter* p,size_t* out){
@@ -258,6 +258,19 @@ int main(){
     check(untouched.collect(),"cold OFF collection creates no backend");
 #ifdef EDVR_HAVE_NGX
     contextPathLifetime();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();
+    for (const auto mode : {FrameGenerationNgxCreationMode::GenericScratchQuery,
+                           FrameGenerationNgxCreationMode::OfficialFgHelper}) {
+        FrameGenerationNgx backend;
+        FrameGenerationNgxInit init;
+        init.device = reinterpret_cast<ID3D12Device*>(uintptr_t(1));
+        init.width = init.guideWidth = 1280; init.height = init.guideHeight = 720;
+        init.featureDirectory = init.dataDirectory = L".";
+        init.ngxAlreadyInitialized = true; init.creationMode = mode; init.uiRecomposition = true;
+        const auto priorAllocations = allocationCalls, priorPaths = pathCalls;
+        check(!backend.initialize(init) && backend.status().failure == FrameGenerationNgxFailure::InvalidConfiguration &&
+            allocationCalls == priorAllocations && pathCalls == priorPaths && backend.drain(0),
+            "public initialization rejects UI recomposition before touching a device or NGX context");
+    }
 #endif
     check(generatedCount(2)==1&&generatedCount(3)==2&&generatedCount(4)==3&&
         !generatedCount(0)&&!generatedCount(1)&&!generatedCount(5),"2x to 4x request one to three generated frames");
@@ -293,21 +306,34 @@ int main(){
     check(p.floats[NVSDK_NGX_DLSSG_Parameter_JitterOffsetX]==.125f&&p.floats[NVSDK_NGX_DLSSG_Parameter_MvecScaleX]==-2.f,"jitter and signed motion scale preserved");
     check(p.pointers[NVSDK_NGX_DLSSG_Parameter_Backbuffer]==reinterpret_cast<void*>(1)&&p.pointers[NVSDK_NGX_DLSSG_Parameter_Depth]==reinterpret_cast<void*>(2)&&p.pointers[NVSDK_NGX_DLSSG_Parameter_MVecs]==reinterpret_cast<void*>(3),"paired color depth motion bound");
     check(p.pointers[NVSDK_NGX_DLSSG_Parameter_OutputInterpolated]==reinterpret_cast<void*>(4)&&p.pointers[NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation]==reinterpret_cast<void*>(5),"output and suppression buffer both bound");
-    FrameGenerationNgxEye completeEye;
-    completeEye.hudless=reinterpret_cast<ID3D12Resource*>(6);
-    completeEye.ui=reinterpret_cast<ID3D12Resource*>(7);
-    check(frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,&completeEye)&&
-        p.pointers[NVSDK_NGX_DLSSG_Parameter_HUDLess]==completeEye.hudless&&
-        p.pointers[NVSDK_NGX_DLSSG_Parameter_UI]==completeEye.ui&&
-        p.pointers[NVSDK_NGX_DLSSG_Parameter_UIAlpha]==nullptr&&
-        p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]==1280&&
-        p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight]==720&&
-        p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]==1280&&
-        p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectHeight]==720,
-        "official SDK adapter binds both full-eye UI recomposition planes and their extents");
+    FrameGenerationNgxEye worldEye;
+    check(frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,&worldEye),
+        "HUD-free world eye evaluates without auxiliary recomposition planes");
+    FrameGenerationNgxEye recompositionEye;
+    recompositionEye.hudless=reinterpret_cast<ID3D12Resource*>(6);
+    auto beforeRecomposition=evaluations;
+    check(!frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,&recompositionEye)&&evaluations==beforeRecomposition,
+        "HUD-less recomposition input is refused before NGX evaluation");
+    recompositionEye.hudless=nullptr;recompositionEye.ui=reinterpret_cast<ID3D12Resource*>(7);
+    beforeRecomposition=evaluations;
+    check(!frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,&recompositionEye)&&evaluations==beforeRecomposition,
+        "UI recomposition input is refused before NGX evaluation");
+    recompositionEye.hudless=reinterpret_cast<ID3D12Resource*>(6);
+    beforeRecomposition=evaluations;
+    check(!frameGenerationNgxTestEvaluation(2,1,&p,&storage,nullptr,nullptr,&recompositionEye)&&evaluations==beforeRecomposition,
+        "paired HUD-less and UI inputs are refused before NGX evaluation");
+    // Rejected inputs cannot seed SDK state; exercise reuse of stale bindings explicitly.
+    p.pointers[NVSDK_NGX_DLSSG_Parameter_HUDLess]=recompositionEye.hudless;
+    p.pointers[NVSDK_NGX_DLSSG_Parameter_UI]=recompositionEye.ui;
+    p.pointers[NVSDK_NGX_DLSSG_Parameter_UIAlpha]=reinterpret_cast<void*>(8);
+    p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]=p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]=1280;
+    p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight]=p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectHeight]=720;
+    storage.hudLessSubrectSize={1280,720};storage.uiSubrectSize={1280,720};
     check(frameGenerationNgxTestEvaluation(2,1,&p,&storage)&&
         p.pointers[NVSDK_NGX_DLSSG_Parameter_HUDLess]==nullptr&&p.pointers[NVSDK_NGX_DLSSG_Parameter_UI]==nullptr&&
-        p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]==0,
+        p.pointers[NVSDK_NGX_DLSSG_Parameter_UIAlpha]==nullptr&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight]==0&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectWidth]==0&&p.ui[NVSDK_NGX_DLSSG_Parameter_UISubrectHeight]==0,
         "world-only evaluation clears optional UI resources and extents");
     for(unsigned index=1;index<=2;++index){
         check(frameGenerationNgxTestEvaluation(3,index,&p,&storage),"3x indexed evaluation succeeds");
@@ -331,21 +357,39 @@ int main(){
     trace=FrameGenerationNgx::testFeaturePreparation(1);
     check(trace.failed&&trace.failedInitStage==FrameGenerationNgxInitStage::FeatureCreate&&trace.failedInitEye==1,"actual preparation distinguishes feature-create failure");
     check(scratchCalls==1&&createCalls==1&&trace.creation[1].scratchResult==1&&trace.creation[1].scratchBytes==0&&trace.creation[1].createCalled&&trace.creation[1].createResult==0xbad00002&&!trace.creation[1].handleReturned,"successful zero scratch reaches create and preserves its result");
-    createResult=NVSDK_NGX_Result_Success;scratchCalls=createCalls=0;trace=FrameGenerationNgx::testFeaturePreparation();
+    createResult=NVSDK_NGX_Result_Success;scratchCalls=createCalls=0;
+    p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]=1;
+    trace=FrameGenerationNgx::testFeaturePreparation();
     check(!trace.failed&&trace.creation[0].createCalled&&trace.creation[0].handleReturned&&trace.creation[0].createResult==1,"actual feature helper success records a returned handle");
+    check(p.ui.count(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled)==1&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]==0,
+        "generic feature creation explicitly disables UI recomposition");
     scratchSize=64;scratchCalls=createCalls=0;trace=FrameGenerationNgx::testFeaturePreparation();
     check(trace.failed&&trace.failedInitStage==FrameGenerationNgxInitStage::ScratchAllocate&&trace.creation[0].scratchBytes==64&&createCalls==0,"nonzero required scratch cannot be skipped without an allocation");
     scratchResult=NVSDK_NGX_Result_FAIL_PlatformError;createResult=NVSDK_NGX_Result_FAIL_PlatformError;scratchCalls=createCalls=0;
     trace=FrameGenerationNgx::testFeaturePreparation(0,FrameGenerationNgxCreationMode::OfficialFgHelper);
     check(trace.failed&&trace.failedInitStage==FrameGenerationNgxInitStage::FeatureCreate&&scratchCalls==0&&createCalls==1&&!trace.creation[0].scratchCalled&&trace.creation[0].createResult==0xbad00002,"explicit official-helper route never queries scratch and create failure remains fatal");
     createResult=NVSDK_NGX_Result_Success;scratchCalls=createCalls=0;
+    p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]=1;
     trace=FrameGenerationNgx::testFeaturePreparation(0,FrameGenerationNgxCreationMode::OfficialFgHelper);
     check(!trace.failed&&scratchCalls==0&&createCalls==1&&!trace.creation[0].scratchCalled&&trace.creation[0].scratchResult==0&&trace.creation[0].handleReturned,"direct helper success never converts an uncalled scratch query into success");
-    check(p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]==0,
-        "normal feature creation retains world-only defaults");
-    trace=FrameGenerationNgx::testFeaturePreparation(0,FrameGenerationNgxCreationMode::OfficialFgHelper,true);
-    check(!trace.failed&&p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]==1,
-        "feature creation explicitly enables UI recomposition");
+    check(p.ui.count(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled)==1&&
+        p.ui[NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled]==0,
+        "official helper feature creation explicitly disables UI recomposition");
+    scratchResult=NVSDK_NGX_Result_Success;scratchSize=0;
+    const FrameGenerationNgxCreationMode creationModes[]={
+        FrameGenerationNgxCreationMode::GenericScratchQuery,FrameGenerationNgxCreationMode::OfficialFgHelper};
+    for(const auto mode:creationModes){
+        allocationCalls=scratchCalls=createCalls=0;
+        trace=FrameGenerationNgx::testFeaturePreparation(0,mode,true);
+        check(trace.failed&&trace.failure==FrameGenerationNgxFailure::InvalidConfiguration,
+            mode==FrameGenerationNgxCreationMode::GenericScratchQuery?
+                "generic feature creation refuses requested UI recomposition":
+                "official helper feature creation refuses requested UI recomposition");
+        check(allocationCalls==0&&scratchCalls==0&&createCalls==0&&!trace.creation[0].scratchCalled&&
+            !trace.creation[0].createCalled&&!trace.creation[0].handleReturned,
+            "rejected UI recomposition never allocates parameters, queries scratch or creates a feature");
+    }
     createResult=NVSDK_NGX_Result_FAIL_ScratchBufferTooSmall;scratchCalls=createCalls=0;
     trace=FrameGenerationNgx::testFeaturePreparation(0,FrameGenerationNgxCreationMode::OfficialFgHelper);
     check(trace.failed&&trace.failedInitStage==FrameGenerationNgxInitStage::FeatureCreate&&trace.creation[0].createResult==0xbad00006&&scratchCalls==0&&createCalls==1,"direct helper still refuses a real required-scratch creation error");

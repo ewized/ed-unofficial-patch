@@ -47,6 +47,7 @@ static void contracts() {
         {&edvr::UiLayerFgFacts::scope, true, UiLayerFgRefusal::ScopeActive},
         {&edvr::UiLayerFgFacts::ripple, true, UiLayerFgRefusal::RippleActive},
         {&edvr::UiLayerFgFacts::world, true, UiLayerFgRefusal::WorldRoute},
+        {&edvr::UiLayerFgFacts::sceneUi, true, UiLayerFgRefusal::SceneContainsUi},
         {&edvr::UiLayerFgFacts::complete, false, UiLayerFgRefusal::IncompletePublication},
     };
     for (const auto& c : cases) for (bool content : {false, true}) {
@@ -72,6 +73,13 @@ static void contracts() {
         "runSmooth(cache.smaa, context, source.layerView)",
         "uiLayerFxaaRun(cache.fxaa, context, source.layerView)",
         "facts.complete = !e.coveragePending",
+        "detail::g_uiFgDrawOutcomes = quality && !runtimeFlatProfile()",
+        "g_fgSceneSafety.recognize(captureSequence, f.eye)",
+        "if (!ran || !ok) {\n        if (which == 0) g_fgSceneSafety.issueRefused();",
+        "g_fgSceneSafety.finishDraw(forwarded, substituted, redirected, known)",
+        "facts.sceneUi = !g_fgSceneSafety.clean(sequence, eye)",
+        "g_fgSceneSafety.hudGlowBound(g_eye[eye].hdrSeq, eye)",
+        "g_fgSceneSafety.reset()",
         "facts.world = g_screenHeld == 1",
         "return ui_layer_fg::capture(context, frame, source, g_fgCaptureCache[eye], info)",
         "return ui_layer_fg::captureTo(context, frame, source, g_fgCaptureCache[eye], sink, cookie, info)",
@@ -150,6 +158,108 @@ static void contracts() {
     const auto reset = service.find("c.producer.reset()");
     check(retired < retireUi && retireUi < reset && reset != std::string::npos,
         "producer service waits for outstanding leases before retiring UI storage and releasing the producer");
+
+    std::ifstream header("src/d3d11/ui_layer.h", std::ios::binary);
+    check(bool(header), "UI header available for existing outcome callback gate");
+    const std::string headerText((std::istreambuf_iterator<char>(header)), {});
+    check(headerText.find("return detail::g_uiSeedDiagnostics || detail::g_uiFgDrawOutcomes;") != std::string::npos,
+        "native capture safety observes existing draw outcomes with seed diagnostics disabled");
+    const auto outcome = text.find("void uiLayerSeedDrawOutcome(");
+    check(outcome != std::string::npos && text.find("if (g_seedCensus.enabled) g_seedCensus.finishDraw(", outcome) != std::string::npos,
+        "capture observation does not enable the seed census");
+    std::ifstream glow("src/d3d11/vr_star_glow.cpp", std::ios::binary);
+    check(bool(glow), "headset glow source available for actual-binding check");
+    const std::string glowText((std::istreambuf_iterator<char>(glow)), {});
+    const auto cannotBind = glowText.find("if (!canBind) return;");
+    const auto bound = glowText.find("vScreenPSSetShaderResourcesRaw(ctx, 0, 1, &bound);", cannotBind);
+    const auto note = glowText.find("if (glow.hudIncluded) uiLayerFgHudGlowBound(glow.eye);");
+    check(cannotBind < bound && bound < note && note != std::string::npos,
+        "only an actually bound HUD-bearing bloom feed contaminates capture, never a failed or star-only feed");
+    std::ifstream draws("src/d3d11/vscreen.cpp", std::ios::binary);
+    check(bool(draws), "draw source available for secondary-issue refusal check");
+    const std::string drawText((std::istreambuf_iterator<char>(draws)), {});
+    const auto secondIssues = drawText.find("void uiLayerSecondIssues(");
+    const auto multiply = drawText.find("if (uiLayerMultiplyBegin(self)) {", secondIssues);
+    const auto multiplyEnd = drawText.find("\n    }", multiply);
+    const auto reissue = drawText.find("pureDrawReissue(", multiply);
+    const auto endLayer = drawText.find("uiLayerEnd(self);", multiply);
+    const auto writeBack = drawText.find("if (uiLayerWriteBackBegin(self)) {", multiplyEnd);
+    check(secondIssues < multiply && multiply < reissue && reissue < endLayer && endLayer < multiplyEnd &&
+        multiplyEnd < writeBack && writeBack != std::string::npos &&
+        drawText.substr(multiplyEnd, writeBack - multiplyEnd).find("else") == std::string::npos,
+        "a refused multiply helper skips its colour re-issue and never falls through to an original scene draw");
+}
+
+static void sceneSafetyCases() {
+    using namespace edvr;
+    const UiLayerFamily hudFamilies[] = {UiLayerFamily::kScreen, UiLayerFamily::kPanel, UiLayerFamily::kLoader,
+        UiLayerFamily::kSurface, UiLayerFamily::kGuiDirect, UiLayerFamily::kHolo, UiLayerFamily::kFlightHud,
+        UiLayerFamily::kSprite, UiLayerFamily::kHoloGeneric, UiLayerFamily::kMapCanvas, UiLayerFamily::kMapSprite,
+        UiLayerFamily::kOnFootHud, UiLayerFamily::kScopeMark, UiLayerFamily::kMapMarks, UiLayerFamily::kMapPlane,
+        UiLayerFamily::kMapGrid};
+    for (auto family : hudFamilies) check(uiLayerFgHudFamily(family), "existing interface family is tracked");
+    for (auto family : {UiLayerFamily::kNone, UiLayerFamily::kAfterUi, UiLayerFamily::kOrbitLines,
+        UiLayerFamily::kSupercruiseBars, UiLayerFamily::kSpaceDust, UiLayerFamily::kNormalSpaceDust,
+        UiLayerFamily::kWeaponsFire, UiLayerFamily::kShieldRipple, UiLayerFamily::kLegacyGlass})
+        check(!uiLayerFgHudFamily(family), "scene geometry and after-UI retry do not become new recognized HUD families");
+
+    UiLayerFgSceneSafety safety;
+    check(!safety.clean(0, 0) && !safety.clean(41, 2), "invalid sequence or eye cannot certify a clean scene");
+    safety.recognize(41, 0);
+    safety.finishDraw(true, false, false, true);
+    for (bool hasUi : {false, true}) {
+        UiLayerFgFacts facts;
+        facts.arguments = facts.owner = facts.available = facts.sequence = true;
+        facts.eye = facts.size = facts.complete = true;
+        facts.hasUi = hasUi;
+        facts.sceneUi = !safety.clean(41, 0);
+        check(uiLayerFgAdmission(facts) == UiLayerFgRefusal::SceneContainsUi,
+            "a forwarded HUD rejects both an empty and a partially populated layer");
+    }
+    check(safety.clean(41, 1) && safety.clean(42, 0), "contamination is specific to its eye and sequence");
+    safety.recognize(41, 0);
+    safety.finishDraw(true, false, true, true);
+    check(!safety.clean(41, 0), "a later successful HUD take cannot clear an earlier scene write");
+    safety.recognize(42, 0);
+    safety.finishDraw(true, false, true, true);
+    check(safety.clean(42, 0), "a successful take or after-UI retry recovers on the next sequence");
+    safety.recognize(42, 1);
+    safety.finishDraw(false, false, false, true);
+    check(safety.clean(42, 1), "a known withheld draw does not contaminate the scene");
+    safety.finishDraw(true, false, false, true);
+    check(safety.clean(42, 1), "a withheld draw leaves no stale candidate for an unrelated draw");
+    safety.recognize(43, 1);
+    safety.finishDraw(false, true, false, false);
+    check(!safety.clean(43, 1) && safety.clean(43, 0), "an unredirected substitute fails closed for its eye");
+    safety.recognize(44, 0);
+    safety.finishDraw(false, false, false, false);
+    check(!safety.clean(44, 0), "an unknown recognized draw outcome fails closed");
+    safety.recognize(45, 0);
+    safety.issueRefused();
+    safety.finishDraw(true, false, true, true);
+    check(!safety.clean(45, 0), "an earlier redirected attempt cannot hide a failed primary begin followed by forwarding");
+    safety.recognize(46, 0);
+    safety.issueRefused();
+    safety.finishDraw(false, false, false, true);
+    check(safety.clean(46, 0), "a failed begin without any issued draw leaves the scene clean");
+    safety.recognize(47, -1);
+    safety.finishDraw(true, false, false, true);
+    check(!safety.clean(47, 0) && !safety.clean(47, 1), "an unproven eye refuses both captures for that sequence");
+    check(safety.clean(48, 0) && safety.clean(48, 1), "both eyes recover on a fresh sequence");
+    safety.hudGlowBound(48, 1);
+    check(safety.clean(48, 0) && !safety.clean(48, 1) && safety.clean(49, 1),
+        "actually bound HUD bloom refuses only its eye and sequence");
+    safety.recognize(48, 0);
+    safety.finishDraw(true, false, true, true);
+    check(!safety.clean(48, 1), "successful body extraction does not erase HUD bloom contamination");
+    safety.hudGlowBound(49, -1);
+    safety.hudGlowBound(0, 0);
+    check(safety.clean(49, 0) && safety.clean(49, 1), "invalid bloom provenance cannot contaminate another eye or sequence");
+    safety.recognize(50, 0);
+    safety.reset();
+    safety.finishDraw(true, false, false, true);
+    check(safety.clean(47, 0) && safety.clean(48, 1) && safety.clean(50, 0),
+        "device reset drops prior contamination and any pending draw candidate");
 }
 
 using Pixel = std::array<unsigned char, 4>;
@@ -686,6 +796,7 @@ int main(int argc, char** argv) {
     try {
         check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--gpu")), "optional --gpu only");
         contracts();
+        sceneSafetyCases();
         if (argc == 2) gpu();
         std::printf("PASS ui_layer_fg_test: %u checks; WARP=%s; live calls=0\n", checks, argc == 2 ? "yes" : "not run");
         return 0;

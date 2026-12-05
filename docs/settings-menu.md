@@ -383,12 +383,17 @@ Once the GPU's supported multiplier is known, the menu disables choices above
 that limit. An unsupported saved value remains visible until you change it;
 ED-UP does not replace it with a lower multiplier. **Off** stays available.
 
-Generated images keep native HUD content when it can be aligned with the
-world image in both eyes. At 2x, the runtime checks both eyes before
-recomposing compatible cockpit HUD layers during head translation. If either
-eye cannot be aligned, ED-UP presents the native pair. Rotation about
-coincident eye positions and generated world images without HUD coverage
-remain supported.
+Frame generation processes only the HUD-free world. The runtime overlays the
+captured real HUD afterward, using its native content and resolution. NVIDIA
+UI recomposition is disabled for every multiplier. The UI layer must be
+available and complete in both eyes; a missing capture is not an empty HUD.
+If a recognized HUD draw remains in the scene, or HUD glow has already been
+fed into scene bloom, that eye cannot supply a HUD-free generation input.
+ED-UP keeps ordinary native rendering for those pairs without changing the
+saved HUD or glow settings.
+If either eye's real HUD cannot be aligned with the generated world view,
+ED-UP presents the native pair. Rotation about coincident eye positions and
+generated world images with genuinely empty HUD layers remain supported.
 
 When coverage prevents generation, ED-UP returns to ordinary native rendering
 and keeps the selected mode. It checks fresh stereo pose and HUD information

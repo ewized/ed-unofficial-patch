@@ -44,7 +44,9 @@ enum Failure : uint32_t {None, SourceMismatch, TemporalMismatch, Unsupported, Mi
 std::atomic<uint32_t> requested{0};
 std::atomic<uint64_t> configuration{1};
 std::atomic<bool> automatic{false};
+#ifdef EDVR_FRAME_GENERATION_COORDINATOR_TEST
 constexpr wchar_t kUiRecompositionOverride[] = L"EDUP_TEST_FG_UI_RECOMPOSITION";
+#endif
 // Unfenced qualification commands may outlive the selected configuration or
 // coordinator. This process cannot prove safe reuse of that GPU path.
 std::atomic<bool> qualificationQuarantined{false};
@@ -1250,15 +1252,10 @@ HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexce
             if (old->quarantined) return E_NOINTERFACE;
         }
         if (contextCount == contexts.size()) return E_OUTOFMEMORY;
-        // An ordinary launch can qualify recomposition at 2x. The process-local
-        // override keeps legacy available for controls. A present empty or
-        // malformed value cannot enable qualification.
-        wchar_t qualification[2]{};
-        SetLastError(ERROR_SUCCESS);
-        const DWORD length = GetEnvironmentVariableW(kUiRecompositionOverride, qualification, 2);
-        const bool recomposeUi = (length == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) ||
-            (length == 1 && qualification[0] == L'1');
-        auto* c = new Coordinator(request->gameDevice, request->generation, recomposeUi);
+        // Generate only the captured world. Native HUD pixels remain outside
+        // NGX and are composed afterward, including at 2x. The retired process
+        // override cannot select a different composition path.
+        auto* c = new Coordinator(request->gameDevice, request->generation);
         contexts[contextCount++].store(c, std::memory_order_release); current.store(c, std::memory_order_release);
         *table = {}; table->size = sizeof(*table); table->version = 1; table->context = c;
         table->getStatus = status; table->beginSource = beginSource; table->poll = poll;
@@ -1901,7 +1898,7 @@ void testUiRecompositionSelection(EdvrFgRequest request, Check check) {
             (!value && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
     };
     struct Selection { const wchar_t* value; bool allow; };
-    for (const auto& selection : {Selection{nullptr, true}, Selection{L"1", true}, Selection{L"0", false},
+    for (const auto& selection : {Selection{nullptr, false}, Selection{L"1", false}, Selection{L"0", false},
         Selection{L"", false}, Selection{L"x", false}, Selection{L"10", false}}) {
         const bool set = setOverride(selection.value);
         check(set);

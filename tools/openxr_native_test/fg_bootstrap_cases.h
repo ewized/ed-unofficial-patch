@@ -67,6 +67,7 @@ template<class Check> void runFgLatePhaseCases(Check check) {
     b.configGeneration=h.fgConfig;b.historyGeneration=status.historyGeneration;
     b.previousSequence=70;b.currentSequence=71;b.previousPoseDisplayTime=sourceTime-multiplier*period;
     b.currentPoseDisplayTime=sourceTime;b.multiplier=multiplier;b.generatedCount=multiplier-1;b.phaseMask=(1u<<multiplier)-1u;
+    b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
     h.fgBootstrap.sync({b.generation,b.configGeneration,b.referenceGeneration,b.historyGeneration});
   };
   const auto choose=[&](XrTime age,bool imported) {return h.fgPrepareImages(status,sourceTime+age,period,imported);};
@@ -120,18 +121,17 @@ template<class Check> void runFgLatePhaseCases(Check check) {
     "FG hitch: original third phase instant is representable even when tripling the full source span would overflow");
   for(unsigned eye=0;eye<2;++eye)for(float shift:{0.f,.0002f,.025f}) {
     prepare(4);auto& b=images.metadata;
-    b.currentViews[eye].position[0]=shift;b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
+    b.currentViews[eye].position[0]=shift;
     const auto selected=choose(2*period,true);
     if(shift)check(selected==Outcome::TranslatedCoverage&&!images.next&&images.ready,
       "FG covered translation: either eye moving selects its complete native stereo endpoint");
     else check(selected==Outcome::Generated&&images.next==1,
       "FG covered rotation path remains available at coincident optical centers");
-    b.uiFlags=0;
+    b.previousViews[eye].position[0]=shift;
     check(choose(2*period,true)==Outcome::Generated&&images.next==1,
-      "FG empty coverage: translated world-only phases retain their SDK index");
+      "FG split UI: coincident optical centers retain the original SDK index at either stereo position");
   }
   prepare(4);auto& rounded=images.metadata;
-  rounded.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
   rounded.previousViews[1].position[0]=1.f;
   rounded.currentViews[1].position[0]=std::nextafter(1.f,2.f);
   // A and B differ by one float step. Quarter and halfway coordinates round
@@ -213,7 +213,7 @@ template<class Check> void runFgSubmittedEndpointCases(Check check) {
     batch.configGeneration=epoch.config;batch.historyGeneration=epoch.history;
     batch.previousSequence=previous;batch.currentSequence=previous+1;
     batch.previousPoseDisplayTime=200;batch.currentPoseDisplayTime=220;
-    batch.multiplier=2;batch.generatedCount=1;batch.phaseMask=3;
+    batch.multiplier=2;batch.generatedCount=1;batch.phaseMask=3;batch.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
     return h.fgPrepareImages(status,230,10,true);
   };
   check(choose(68)==fghandoff::Images::BehindWatermark,"FG receipt: the submitted native endpoint is already behind");
@@ -241,7 +241,7 @@ template<class Check,class Seed> void runFgCoverageEndpointCases(Check check,See
     const fgbootstrap::Epoch epoch{h.runtimeGeneration,7,h.poses.read().originGeneration,3};
     auto& b=images.metadata;
     b={};b.generation=epoch.generation;b.configGeneration=epoch.config;b.historyGeneration=epoch.history;
-    b.referenceGeneration=epoch.reference;b.multiplier=2;b.generatedCount=1;b.phaseMask=3;
+    b.referenceGeneration=epoch.reference;b.multiplier=2;b.generatedCount=1;b.phaseMask=3;b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
     b.previousSequence=70;b.currentSequence=71;b.previousPoseDisplayTime=160;b.currentPoseDisplayTime=180;
     b.width=b.height=4;
     for(unsigned eye=0;eye<2;++eye) {
@@ -575,7 +575,8 @@ template<class Check> void runFgBootstrapCases(Check check) {
   auto batch=[&](uint64_t previous,uint64_t current) {
     EdvrFgBatch b{};b.generation=epoch.generation;b.configGeneration=epoch.config;b.referenceGeneration=epoch.reference;b.historyGeneration=epoch.history;
     b.previousSequence=previous;b.currentSequence=current;b.previousPoseDisplayTime=1000000000+XrTime(previous)*22222222;
-    b.currentPoseDisplayTime=1000000000+XrTime(current)*22222222;b.multiplier=2;b.generatedCount=1;b.phaseMask=3;return b;
+    b.currentPoseDisplayTime=1000000000+XrTime(current)*22222222;b.multiplier=2;b.generatedCount=1;b.phaseMask=3;
+    b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;return b;
   };
   auto& images=h.frameGeneration.images();const auto candidate=batch(69,70);
   for(unsigned variant=0;variant<8;++variant) {
@@ -584,7 +585,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
     if(variant==2)++images.metadata.referenceGeneration;if(variant==3)++images.metadata.historyGeneration;
     if(variant==4)images.metadata.currentPoseDisplayTime=fixture.fake.frameTime+1;
     if(variant==5){images.metadata.currentPoseDisplayTime=1;images.metadata.previousPoseDisplayTime=1;}
-    if(variant==6){images.metadata.generatedCount=0;images.metadata.phaseMask=1;}
+    if(variant==6){images.metadata.generatedCount=0;images.metadata.phaseMask=1;images.metadata.uiFlags=0;}
     if(variant==7)--images.metadata.previousSequence;
     images.ready=true;h.fgPrepareImages(report,fixture.fake.frameTime,period,true);
     check(!h.fgDeferNativeFallback(report,firstPoll,period,period),
@@ -706,9 +707,10 @@ template<class Check> void runFgBootstrapCases(Check check) {
     SUCCEEDED(fence->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&fenceHandle));
   ComPtr<ID3D11Texture2D> sharedTextures[14];HANDLE textureHandles[14]{};
   auto sharedDesc=td;sharedDesc.MiscFlags=D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+  const uint32_t transparentUi[16]{};const D3D11_SUBRESOURCE_DATA transparentUiData{transparentUi,16,0};
   for(unsigned i=0;i<14&&shared;++i) {
     ComPtr<IDXGIResource1> resource;auto description=sharedDesc;if(i==13)description.Width=8;
-    shared=SUCCEEDED(device->CreateTexture2D(&description,nullptr,&sharedTextures[i]))&&SUCCEEDED(sharedTextures[i].As(&resource))&&
+    shared=SUCCEEDED(device->CreateTexture2D(&description,(i==8||i==9)?&transparentUiData:nullptr,&sharedTextures[i]))&&SUCCEEDED(sharedTextures[i].As(&resource))&&
       SUCCEEDED(resource->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,nullptr,&textureHandles[i]));
   }
   check(shared,"FG bootstrap: real pending fence and texture handles");
@@ -721,6 +723,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
     pending.format=DXGI_FORMAT_R8G8B8A8_UNORM;pending.readyFence=fenceHandle;pending.readyValue=1;
     pending.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;pending.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
     for(unsigned phase=0;phase<2;++phase)for(unsigned eye=0;eye<2;++eye)pending.textures[phase][eye]=textureHandles[phase*2+eye];
+    for(unsigned eye=0;eye<2;++eye){pending.uiTextures[eye]=textureHandles[8+eye];pending.nativeWorldTextures[eye]=textureHandles[10+eye];}
     for(auto* views:{&pending.previousViews,&pending.currentViews})for(auto& view:*views) {
       view.orientation[3]=1;view.fov[0]=view.fov[3]=-.7f;view.fov[1]=view.fov[2]=.7f;
     }
@@ -765,11 +768,25 @@ template<class Check> void runFgBootstrapCases(Check check) {
       while((collected=h.frameGeneration.collectImportPins())==S_FALSE&&GetTickCount64()<deadline)Sleep(1);
       check(collected==S_OK,"FG import: queued copies retire before the next token");
     };
-    pending.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
-    for(unsigned e=0;e<2;++e){pending.uiTextures[e]=textureHandles[8+e];pending.nativeWorldTextures[e]=textureHandles[10+e];}
     for(unsigned m=2;m<=4;++m) {
       pending.multiplier=m;pending.generatedCount=m-1;pending.phaseMask=(1u<<m)-1u;
       for(unsigned phase=0;phase<m;++phase)for(unsigned eye=0;eye<2;++eye)pending.textures[phase][eye]=textureHandles[phase*2+eye];
+      {
+        const auto valid=pending;const auto before=counts;
+        const unsigned discarded=provider.discarded,released=provider.released,retired=provider.retired;
+        // Deliberately malformed: clearing every optional plane makes the
+        // missing generated-UI contract the sole reason for rejection.
+        pending.uiFlags=0;
+        for(auto& handle:pending.uiTextures)handle=nullptr;
+        for(auto& handle:pending.nativeWorldTextures)handle=nullptr;
+        provider.taken=false;
+        check(pollBatch(m,71)==E_INVALIDARG&&!images.ready&&!behind&&h.frameGeneration.healthy()&&
+          counts.textureOpens==before.textureOpens&&counts.eyeCopies==before.eyeCopies&&
+          counts.imported==before.imported&&counts.behindBeforeCopy==before.behindBeforeCopy&&
+          provider.discarded==discarded+1&&provider.released==released+1&&provider.retired==retired,
+          "FG import: 2x/3x/4x generated batches with zero UI flags reject before reads or behind evidence");
+        pending=valid;
+      }
       const auto before=counts;
       provider.taken=false;
       check(pollBatch(m,71)==S_OK&&behind&&behind->uiFlags&&!behind->uiTextures[1]&&!behind->nativeWorldTextures[0]&&
@@ -778,10 +795,11 @@ template<class Check> void runFgBootstrapCases(Check check) {
         "FG import: 2x/3x/4x already displayed split UI skips every world, UI and phase copy");
       provider.taken=false;
       check(pollBatch(m,70)==S_OK&&images.ready&&!behind&&images.metadata.generatedCount==m-1&&
+        images.metadata.uiFlags==EDVR_FG_UI_NATIVE_COVERAGE&&
         counts.textureOpens==before.textureOpens+(m==2?2*m+4:2)&&counts.eyeCopies==before.eyeCopies+2*m+4&&
         counts.textureCacheHits==before.textureCacheHits+(m==2?0:2*m+2)&&
         counts.imported==before.imported+1&&images.nativeUi.texture(vr::Eye_Right)&&images.nativeWorld.texture(vr::Eye_Left),
-        "FG import: stable allocation opens only unseen roles while every stereo/UI/world copy remains");
+        "FG import: both-empty transparent UI retains split stereo/UI/world copies and stable allocation reuse");
       retireImports();
     }
     const auto allocationOne=pending;

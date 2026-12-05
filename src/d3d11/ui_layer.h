@@ -88,6 +88,7 @@ extern bool g_uiLayerLive;
 extern bool g_uiQualityLive;
 extern bool g_uiLayerWatching;
 extern bool g_uiSeedDiagnostics;
+extern bool g_uiFgDrawOutcomes;
 extern bool g_uiLayerRedirecting;
 extern bool g_uiLayerIssueBlocked;
 extern bool g_uiLayerMapRunHeld;
@@ -412,7 +413,9 @@ inline bool uiLayerRedirecting() { return detail::g_uiLayerRedirecting; }
 // a real UI family (vscreen.cpp's forwardWithVerdict already has them to
 // hand). Every case is counted and each shader pair named once.
 inline bool uiLayerWatching() { return detail::g_uiLayerWatching; }
-inline bool uiLayerSeedDiagnostics() { return detail::g_uiSeedDiagnostics; }
+// The existing draw-outcome callback also tracks native FG capture safety,
+// independently of the optional seed census.
+inline bool uiLayerSeedDiagnostics() { return detail::g_uiSeedDiagnostics || detail::g_uiFgDrawOutcomes; }
 bool uiLayerNoteOther(ID3D11DeviceContext* ctx, uint32_t count, bool verdictForwards, bool substituted,
                       bool excluded, bool panelSized, uint32_t instances, uint32_t verdict, char drawKind);
 // Completes CPU-only observation after the forwarding/substitution decision.
@@ -486,7 +489,7 @@ ID3D11Texture2D* uiLayerComposite(uint64_t sequence, uint32_t eye, ID3D11Texture
 enum class UiLayerFgRefusal : uint32_t {
     None, InvalidArgument, ForeignOwner, Unavailable, WrongSequence, EyeUnproven,
     SizeMismatch, ScopeActive, RippleActive, WorldRoute, IncompletePublication,
-    CopyFailed
+    CopyFailed, SceneContainsUi
 };
 struct UiLayerFgInfo {
     bool fullSupported = false, empty = false;
@@ -502,8 +505,57 @@ struct UiLayerFgInfo {
 struct UiLayerFgFacts {
     bool arguments = false, owner = false, available = false, sequence = false;
     bool eye = false, size = false, scope = false, ripple = false, world = false;
-    bool complete = false, hasUi = false;
+    bool complete = false, hasUi = false, sceneUi = false;
 };
+
+// These are already recognized interface families, not the scene geometry
+// that shares their layer or the generic after-UI retry.
+inline bool uiLayerFgHudFamily(UiLayerFamily family) noexcept {
+    switch (family) {
+    case UiLayerFamily::kScreen: case UiLayerFamily::kPanel:
+    case UiLayerFamily::kLoader: case UiLayerFamily::kSurface:
+    case UiLayerFamily::kGuiDirect: case UiLayerFamily::kHolo:
+    case UiLayerFamily::kFlightHud: case UiLayerFamily::kSprite:
+    case UiLayerFamily::kHoloGeneric: case UiLayerFamily::kMapCanvas:
+    case UiLayerFamily::kMapSprite: case UiLayerFamily::kOnFootHud:
+    case UiLayerFamily::kScopeMark: case UiLayerFamily::kMapMarks:
+    case UiLayerFamily::kMapPlane: case UiLayerFamily::kMapGrid:
+        return true;
+    default: return false;
+    }
+}
+
+// Render-owner facts only. A failed take can leave UI in either an empty or
+// a partly populated layer's scene. The outcome belongs to the whole draw,
+// including substitutions and an after-UI retry, so retain its candidates
+// until the existing draw-outcome callback finishes it.
+class UiLayerFgSceneSafety {
+    uint64_t sceneUi_[2]{}, pending_[2]{};
+    bool issueRefused_ = false;
+public:
+    void recognize(uint64_t sequence, int eye) noexcept {
+        if (!sequence) return;
+        for (unsigned e = 0; e < 2; ++e)
+            if (eye < 0 || eye > 1 || unsigned(eye) == e) pending_[e] = sequence;
+    }
+    void issueRefused() noexcept { issueRefused_ = true; }
+    void finishDraw(bool forwarded, bool substituted, bool redirected, bool known) noexcept {
+        // redirected means ANY attempt redirected. A later failed begin can
+        // still forward the original or substitute into the game's scene.
+        if ((!redirected || issueRefused_) && (forwarded || substituted || !known))
+            for (unsigned e = 0; e < 2; ++e) if (pending_[e]) sceneUi_[e] = pending_[e];
+        pending_[0] = pending_[1] = 0;
+        issueRefused_ = false;
+    }
+    void hudGlowBound(uint64_t sequence, int eye) noexcept {
+        if (sequence && eye >= 0 && eye < 2) sceneUi_[eye] = sequence;
+    }
+    bool clean(uint64_t sequence, unsigned eye) const noexcept {
+        return sequence && eye < 2 && sceneUi_[eye] != sequence;
+    }
+    void reset() noexcept { *this = UiLayerFgSceneSafety{}; }
+};
+
 inline UiLayerFgRefusal uiLayerFgAdmission(const UiLayerFgFacts& f) noexcept {
     if (!f.arguments) return UiLayerFgRefusal::InvalidArgument;
     if (!f.owner) return UiLayerFgRefusal::ForeignOwner;
@@ -514,6 +566,7 @@ inline UiLayerFgRefusal uiLayerFgAdmission(const UiLayerFgFacts& f) noexcept {
     if (f.scope) return UiLayerFgRefusal::ScopeActive;
     if (f.ripple) return UiLayerFgRefusal::RippleActive;
     if (f.world) return UiLayerFgRefusal::WorldRoute;
+    if (f.sceneUi) return UiLayerFgRefusal::SceneContainsUi;
     if (!f.complete) return UiLayerFgRefusal::IncompletePublication;
     return UiLayerFgRefusal::None;
 }
@@ -634,6 +687,9 @@ struct UiHeadsetGlow {
     int verdict = 0;                             // out: the pass's UiGlowFeed
 };
 ID3D11ShaderResourceView* uiLayerHeadsetGlowFeed(ID3D11DeviceContext* ctx, uint32_t slot, const void* hdr, UiGlowStar* star, UiHeadsetGlow* out);
+// Called after the headset hook actually binds a HUD-bearing bloom input.
+// Building or claiming the feed alone does not contaminate the scene.
+void uiLayerFgHudGlowBound(int eye) noexcept;
 // Eye-frames (per eye) that took HUD draws into the HDR layer since the DLL loaded: the headset hook's window line sets them beside the first levels it fed.
 uint64_t uiLayerHudEyeFrames(int eye);
 // The UiLayerDecision (as an int) the last uiLayerDecide came to: the adapter names its refusals by it.
