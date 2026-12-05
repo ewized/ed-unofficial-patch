@@ -387,7 +387,8 @@
     const float fade=comfortFade();
     const bool whole=fgpresentation::wholeNative(batch.uiFlags,fade>0.f,fgCanUseIndependentUi());
     if(phase&&whole)return XR_ERROR_VALIDATION_FAILURE; // caller must select the complete native endpoint
-    const auto selected=fgprojection::select(phase,batch.uiFlags!=0,whole);
+    const auto selected=fgprojection::select(phase,batch.uiFlags!=0,whole,
+      batch.uiFlags==EDVR_FG_UI_NATIVE_ALPHA_PROJECTION);
     const float fraction=phase?float(phase)/float(batch.multiplier):1.f;
     for(unsigned eye=0;eye<2;++eye)
       views[eye]=fgschedule::view(phase?batch.previousViews[eye]:batch.currentViews[eye],batch.currentViews[eye],fraction);
@@ -410,6 +411,11 @@
   XrResult fgRenderFallback(XrCompositionLayerProjection& world,XrCompositionLayerProjection& ui,bool& hasUi) {
     ui={XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     hasUi=false;
+    if(fgSplitFallbackValid&&fgFallbackUiFlags==EDVR_FG_UI_NATIVE_ALPHA_PROJECTION&&
+       !fgpresentation::wholeNative(fgFallbackUiFlags,comfortFade()>0.f,fgCanUseIndependentUi())) {
+      const auto drawn=fgRenderProjectionPair(fgFallbackViews,fgWorldFallback,fgFallbackViews,fgUiFallback,world,ui);
+      hasUi=drawn==XR_SUCCESS;return drawn;
+    }
     return fgRenderCaptured(fgFallbackViews,fgFallbackTime,fgFallback,world,comfortFade(),nullptr);
   }
   void fgReport() {

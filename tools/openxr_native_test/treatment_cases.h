@@ -18,6 +18,9 @@ struct State {
   std::vector<ID3D11Texture2D*> inputs;
   std::function<void(char,ID3D11Texture2D*)> beforeOutput;
   ComPtr<ID3D11Texture2D> outputs[4];
+  bool fpsSupported=false,fpsVisible=false;
+  EdvrNativeFpsOverlay fps{1,4,2,5.f,8.f,1.4f,.72f};
+  std::vector<uint8_t> fpsPixels=std::vector<uint8_t>(32,0x69);
 } inline state;
 inline HRESULT WINAPI beginTemporal(void*,const EdvrNativeTemporalFrame*,EdvrNativeTemporalProjection*){return S_OK;}
 inline HRESULT WINAPI projection(void*,uint64_t,uint32_t,float,float){return S_OK;}
@@ -41,6 +44,16 @@ inline HRESULT WINAPI publish(void*,const float* head,const float (*)[12],const 
   if(!head){++state.invalidations;return S_OK;}
   state.wrongThread|=GetCurrentThreadId()!=state.thread;state.calls+='P';return state.fail=='P'?E_FAIL:S_OK;
 }
+inline HRESULT WINAPI readFps(void*,uint64_t known,EdvrNativeFpsOverlay* out,void* pixels,uint32_t capacity) {
+  if(!out)return E_POINTER;
+  *out={};if(!state.fpsVisible)return S_FALSE;
+  *out=state.fps;
+  if(pixels&&known!=out->revision) {
+    if(capacity<state.fpsPixels.size())return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(pixels,state.fpsPixels.data(),state.fpsPixels.size());
+  }
+  return S_OK;
+}
 } // namespace edvr::openxr::test::treatment_fixture
 
 #pragma comment(linker, "/export:edvrAcquireNativeTemporal")
@@ -56,6 +69,10 @@ extern "C" HRESULT WINAPI edvrAcquireNativeSharpen(const EdvrNativeSharpenReques
 }
 extern "C" HRESULT WINAPI edvrAcquireNativeMenu(const EdvrNativeMenuRequest* request,EdvrNativeMenuTable* table) {
   using namespace edvr::openxr::test::treatment_fixture;
+  if(state.fpsSupported&&request->version==EDVR_NATIVE_MENU_VERSION_2&&
+      table->version==EDVR_NATIVE_MENU_VERSION_2&&table->size==sizeof(*table)) {
+    *table={sizeof(*table),EDVR_NATIVE_MENU_VERSION_2,&state,publish,menu,close,readFps};return S_OK;
+  }
   // Model a v1 provider that knows only the original wire size.
   if(request->version!=EDVR_NATIVE_MENU_VERSION_1||table->version!=EDVR_NATIVE_MENU_VERSION_1||
      table->size!=EDVR_NATIVE_MENU_TABLE_V1_SIZE)return E_INVALIDARG;

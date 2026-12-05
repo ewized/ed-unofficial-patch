@@ -14,6 +14,7 @@ struct Runtime {
   std::vector<std::unique_ptr<Chain>> chains;
   unsigned failWait=UINT32_MAX,creates=0,destroys=0,ends=0,lastLayers=0;
   bool unorm=false;
+  XrStructureType layerTypes[3]{};
   XrCompositionLayerProjectionView submitted[2][2]{};
   XrCompositionLayerFlags flags[2]{};
 };
@@ -60,6 +61,8 @@ inline XrResult XRAPI_PTR release(XrSwapchain value,const XrSwapchainImageReleas
 }
 inline XrResult XRAPI_PTR end(XrSession session,const XrFrameEndInfo* info) {
   ++active->ends;active->lastLayers=info->layerCount;
+  for(unsigned layer=0;layer<3;++layer)
+    active->layerTypes[layer]=layer<info->layerCount?info->layers[layer]->type:XR_TYPE_UNKNOWN;
   for(unsigned layer=0;layer<info->layerCount&&layer<2;++layer) {
     if(info->layers[layer]->type!=XR_TYPE_COMPOSITION_LAYER_PROJECTION)continue;
     const auto& projection=*reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[layer]);
@@ -126,6 +129,7 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
   if(shared)shared=SUCCEEDED(upload->Map(0,&noRead,&mapped))&&mapped;
   constexpr uint32_t hudColors[2]={0xff0080ff,0xff00ff00};
   constexpr uint32_t alphaHudColors[2]={0x800080ff,0x4000ff00};
+  constexpr uint32_t stereoHudColors[2]={0x80404080,0x80804040};
   const auto worldColor=[](unsigned phase,unsigned eye){return 0xff302010u+phase*0x00040302u+eye*0x000a0503u;};
   for(unsigned role=0;role<resourceCount&&shared;++role) {
     const unsigned eye=role%2,phase=role/2;uint32_t pixels[16]{};
@@ -133,6 +137,9 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
     if(role>=worldRole&&role<alphaUiRole)for(auto& value:pixels)value=worldColor(0,eye);
     if(role==eye||role==uiRole+eye)pixels[5]=hudColors[eye];
     if(role==alphaUiRole+eye)pixels[5]=alphaHudColors[eye];
+    // A second translucent marker has crossed stereo disparity. Its position
+    // must survive every native/generated transition, with no peer-eye copy.
+    if(role==alphaUiRole+eye)pixels[8+2-eye]=stereoHudColors[eye];
     for(unsigned row=0;row<4;++row)std::memcpy(static_cast<char*>(mapped)+role*1024+row*256,pixels+row*4,16);
     D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=desc.Height=4;
@@ -256,6 +263,9 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
           }
           check(worldPixel==worldColor(multiplier-1,eye)&&hudPixel==expectedHud&&transparentPixel==0,
             "FG projection: actual world pixels remain HUD-free; native HUD and transparent alpha exist before End");
+          if(transparent)check(fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,2-eye,2)==stereoHudColors[eye]&&
+            fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1+eye,2)==0,
+            "FG projection: generated native HUD preserves crossed stereo disparity without a ghost in the peer location");
         }
         fixture.fake.frameTime=now;
         check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Generated,&storage.metadata,&ui)==XR_SUCCESS&&
@@ -274,35 +284,51 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
         check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native)==XR_SUCCESS&&runtime.lastLayers==1,
           "FG projection: setup refusal submits one complete native projection");
         retire();h.fgUiProjectionReady=true;
-        check(h.fgRenderPrepared(0,world,hasUi,&ui)==XR_SUCCESS&&!hasUi&&!ui.viewCount&&
-          fgprojection_fixture::pixel(world.views[0].subImage.swapchain,1,1)==hudColors[0],
-          "FG projection: native endpoint preserves its complete original pixels in one projection");
+        check(h.fgRenderPrepared(0,world,hasUi,&ui)==XR_SUCCESS&&hasUi==transparent&&ui.viewCount==(transparent?2u:0u)&&
+          fgprojection_fixture::pixel(world.views[0].subImage.swapchain,1,1)==(transparent?worldColor(0,0):hudColors[0]),
+          "FG projection: transparent HUD keeps its independent native endpoint; legacy coverage retains the complete image");
+        if(transparent)for(unsigned eye=0;eye<2;++eye) {
+          check(hasUi&&fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1,1)==alphaHudColors[eye]&&
+            ui.views[eye].pose.position.x==storage.metadata.currentViews[eye].position[0],
+            "FG projection: native and generated phases retain the same real HUD pixels and B pose in each eye");
+          check(hasUi&&fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,2-eye,2)==stereoHudColors[eye]&&
+            fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1+eye,2)==0,
+            "FG projection: native endpoint retains the generated HUD's stereo disparity and transparent peer location");
+        }
         fixture.fake.frameTime+=10;
-        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native)==XR_SUCCESS&&runtime.lastLayers==1,
-          "FG projection: native endpoint submits once without an additional world-bearing HUD layer");
+        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native,nullptr,hasUi?&ui:nullptr)==XR_SUCCESS&&
+          runtime.lastLayers==(transparent?2u:1u),
+          "FG projection: native endpoint uses the generated-frame HUD topology only for transparent HUD");
         retire();
         const bool retained=SUCCEEDED(h.fgFallback.initialize(device))&&SUCCEEDED(h.fgWorldFallback.initialize(device))&&
           SUCCEEDED(h.fgUiFallback.initialize(device))&&storage.phases[0].exchangeBuffers(h.fgFallback)&&
           storage.nativeWorld.exchangeBuffers(h.fgWorldFallback)&&storage.nativeUi.exchangeBuffers(h.fgUiFallback);
         check(retained,"FG projection: retained full native, raw world and HUD buffers travel together");
         if(retained) {
-          h.fgSplitFallbackValid=true;h.fgFallbackUiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
+          h.fgSplitFallbackValid=true;h.fgFallbackUiFlags=storage.metadata.uiFlags;
           h.fgFallbackTime=storage.metadata.currentPoseDisplayTime;
           for(unsigned eye=0;eye<2;++eye)h.fgFallbackViews[eye]=fgschedule::view(storage.metadata.currentViews[eye],storage.metadata.currentViews[eye],1.f);
-          check(h.fgRenderFallback(world,ui,hasUi)==XR_SUCCESS&&!hasUi&&!ui.viewCount&&
-            fgprojection_fixture::pixel(world.views[1].subImage.swapchain,1,1)==hudColors[1]&&
+          check(h.fgRenderFallback(world,ui,hasUi)==XR_SUCCESS&&hasUi==transparent&&ui.viewCount==(transparent?2u:0u)&&
+            fgprojection_fixture::pixel(world.views[1].subImage.swapchain,1,1)==(transparent?worldColor(0,1):hudColors[1])&&
             world.views[1].pose.position.x==h.fgFallbackViews[1].pose.position.x,
-            "FG projection: repeated native preserves complete original HUD/world pixels and B pose");
+            "FG projection: repeated transparent native keeps the same HUD projection; legacy native remains complete");
           fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated)==XR_SUCCESS&&runtime.lastLayers==1,
-            "FG projection: repeat submits the complete native stereo pair in one projection");
+          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated,nullptr,hasUi?&ui:nullptr)==XR_SUCCESS&&
+            runtime.lastLayers==(transparent?2u:1u),
+            "FG projection: repeated native preserves the transparent HUD layer ordering");
           retire();
+          h.fpsLayerCount=3;
+          XrCompositionLayerQuad fps{XR_TYPE_COMPOSITION_LAYER_QUAD};fps.space=h.view;fps.pose.orientation.w=1;
+          fps.size={1,1};fps.subImage=world.views[0].subImage;
+          fixture.fake.frameTime+=10;
+          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.boundary.prepared(&world,hasUi?&ui:nullptr,&fps)==XR_SUCCESS&&
+            runtime.lastLayers==(transparent?3u:2u)&&runtime.layerTypes[transparent?2u:1u]==XR_TYPE_COMPOSITION_LAYER_QUAD,
+            "FG projection: native/repeated transparent presentation keeps FPS in the same slot as generated presentation");
           // Exercise the already-supported three-header boundary without a
           // settings/menu provider: the optional quad follows both projections.
           h.fpsLayerCount=3;
           check(h.fgRenderProjectionPair(h.fgFallbackViews,h.fgWorldFallback,h.fgFallbackViews,h.fgUiFallback,world,ui)==XR_SUCCESS,
             "FG projection: explicit generated-layer fixture prepares both projections for the FPS budget check");
-          XrCompositionLayerQuad fps{XR_TYPE_COMPOSITION_LAYER_QUAD};fps.space=h.view;fps.pose.orientation.w=1;
           fps.size={1,1};fps.subImage=ui.views[0].subImage;
           fixture.fake.frameTime+=10;
           check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.boundary.prepared(&world,&ui,&fps)==XR_SUCCESS&&runtime.lastLayers==3,

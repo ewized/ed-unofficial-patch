@@ -33,6 +33,9 @@ template<class Check> void runFgHudSamplingCases(Check check) {
   const auto native=select(0,true,false);
   check(!native.separateUi&&!native.nativeWorld,
     "native phase selects its complete original image, with no secondary HUD projection");
+  const auto nativeAlpha=select(0,true,false,true);
+  check(nativeAlpha.separateUi&&nativeAlpha.nativeWorld,
+    "HUD-only alpha uses raw native world plus the same HUD projection at the native endpoint");
   for(unsigned phase=1;phase<kNativeFgMaxMultiplier;++phase) {
     const auto generated=select(phase,true,false);
     check(generated.separateUi&&!generated.nativeWorld,
@@ -41,6 +44,10 @@ template<class Check> void runFgHudSamplingCases(Check check) {
       check(equal(presented(0,native,offset),sample(nativeComposite,offset))&&
         equal(presented(phase,generated,offset),split(sample(world,offset),offset)),
         "native fallback preserves original filtering; generated world receives one native HUD overlay");
+      const auto generatedAlpha=select(phase,true,false,true);
+      check(generatedAlpha.separateUi&&!generatedAlpha.nativeWorld&&
+        equal(presented(0,nativeAlpha,offset),presented(phase,generatedAlpha,offset)),
+        "HUD-only alpha has no native/generated edge pulse with identical world pixels and poses");
     }
   }
   check(equal(presented(0,native,.5),oldNative)&&equal(presented(0,native,.5),1.),
@@ -58,6 +65,10 @@ template<class Check> void runFgHudSamplingCases(Check check) {
     const auto missingFading=select(phase,false,true);
     check(!missingFading.separateUi&&!missingFading.nativeWorld,
       "fade without UI never selects a missing raw-native or auxiliary image");
+    const auto unavailableAlpha=select(phase,false,false,true),fadingAlpha=select(phase,true,true,true);
+    check(!unavailableAlpha.separateUi&&!unavailableAlpha.nativeWorld&&
+      !fadingAlpha.separateUi&&!fadingAlpha.nativeWorld,
+      "HUD-only alpha keeps complete-image fallback when HUD is unavailable or comfort fade is active");
   }
 }
 } // namespace edvr::openxr::fgtest

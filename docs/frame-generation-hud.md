@@ -2,6 +2,32 @@
 
 ## Status
 
+The latest December 5 flight uses `b925efa28`; the native log version matches.
+The user reports that the world now looks correct, but HUD elements ghost and
+jump in apparent world position on generated frames. ED-UP's FPS/CPU/GPU
+readout in the left eye also jumps between near and world positions. The user
+explicitly limits these defects to active frame generation and generated
+frames. The UI is not fixed.
+
+Request 3 removed copied native-world background from the HUD export. Native
+frames still use a complete combined projection, while generated frames use
+an independent native HUD projection and a separate FPS quad. Current work
+checks UI pixel ownership, source poses, disparity and overlay placement across
+those routes. Neither a HUD leak into NGX nor a runtime compositor defect is
+proved yet. The world-generation math stays unchanged during this diagnosis.
+
+The candidate keeps HUD-only alpha in the same independent projection for
+generated frames, native endpoints and retained repeats. This removes the
+confirmed change in filtering/composition and keeps the FPS quad in the same
+layer slot. Fourteen desktop OpenXR assertions fail before that correction,
+including native HUD pixels/pose and FPS slot continuity, and pass afterward.
+Full Windows validation passes in 206.7 seconds, including 6,452 desktop
+OpenXR checks and 4,623 FG policy checks. Headset UI stability remains
+unverified; installation is deferred.
+
+NVIDIA UI Recomposition stays disabled, deferred by the user as a fallback if
+the next native-HUD test fails. It would interpolate HUD and world separately.
+
 The December 5 flight on `d9bd140c2` reproduces a capture-admission failure:
 Auto selects 2x, but more than 36,000 adjacent stereo pairs are blocked, with
 zero capture sources and zero generated frames. The original single-projection
@@ -21,24 +47,7 @@ presented. Interpolating a physical camera pose for NGX's generated pixels is
 an additional unverified assumption. Offline composition, delivery and actual
 NGX geometry checks precede another headset build.
 
-The `6e214ff8c` source passed the full Windows build in 174.1 seconds, including
-320 provider admission checks and 6,243 desktop OpenXR checks. Actual WARP
-readbacks verify world pixels, native HUD pixels and transparent background
-before submission, with distinct stereo poses at 2x, 5x and 6x. The separate
-publisher GPU run passed 1,493,232 checks; NGX admission is synthetic in that
-test, and no real headset session runs in the validation suite.
-
-The GPU-aware multiplier change is committed separately as `17e067196`. The
-local RTX 5090/NGX capability query reports a maximum of 6x. That change passed
-the full Windows build and 853,685 GPU publisher checks, including 5x and 6x.
-It does not resolve the HUD alignment failure by itself.
-
-The latest reproduced flight used `6e214ff8c`; both graphics and OpenXR log
-versions match. The user confirms that Off removes the doubling. A later 2x
-interval records 45 generated presentations per second, so the sampled 6x
-starvation does not describe every part of the flight.
-
-The next candidate negotiates HUD-only transparency, with no native-world
+The `b925efa28` candidate negotiates HUD-only transparency, with no native-world
 backing, and presents native endpoints/repeats as one complete original frame.
 Colored multiply uses complete native presentation. This changes the blend
 model on generated frames: native layer RGB is retained, but XR blends in
@@ -47,8 +56,8 @@ brightness and edge filtering can differ. The final candidate passed full
 Windows validation in 174.2 seconds, including 326 provider checks and 6,377
 desktop OpenXR checks. The focused publisher GPU run passed 2,721,505 checks
 with synthetic NGX admission. Its world-dependent HUD regression failed on
-the previous shader and passes after correction. A new headset comparison
-remains necessary; no game settings have been changed.
+the previous shader and passes after correction. Those checks did not establish
+in-headset HUD stability. No game settings have been changed.
 
 ## Evidence and ruled-out causes
 
@@ -78,6 +87,15 @@ remains necessary; no game settings have been changed.
   pixels with unity scale. A reciprocal-resolution scale change is not
   supported by its detailed parameter contract; see the pinned
   [NVIDIA FG guide](https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/doc/DLSS-FG%20Programming%20Guide.pdf).
+- Ruled out in the desktop host fixture: generated frames change the FPS
+  quad's pose, physical distance, VIEW space, eye visibility, crop or backing.
+  Forty-two added checks pass on the unfixed source. Its layer slot changes
+  because an independent HUD projection is inserted ahead of it.
+- The verified `b925efa28` flight's sampled HUD window reports zero classified
+  UI left in the scene, swapped eyes, smoothing faults and world-marker draws.
+  This does not exclude unnamed UI shaders. The source still deliberately
+  leaves some world-marker, sphere/corona and on-foot text families in the scene;
+  that separate classification gap is not established as this flight's cause.
 
 ## Projection contract
 
@@ -105,11 +123,13 @@ must be valid before submission. Fade and unavailable-layer routes retain the
 complete native image. A failed end-frame call is never retried with a
 different list of layers.
 
-Native endpoints and repeated native frames use their original complete
-projection, including the game's exact HUD blend. This preserves the Off
-path's native pixels. Independent generated-frame HUD filtering can differ at
-subpixel edges from filtering an already combined native image; matching the
-native fallback to Off takes priority over the former uniform split topology.
+When HUD-only alpha planes are available, native endpoints and retained repeats
+use the same world/HUD projections as generated frames. Native world is kept
+separate so the HUD is applied exactly once. Equal world content and poses now
+have equal HUD edge filtering across phases, including stereo disparity. The
+older background-bearing coverage contracts keep their complete native image.
+Fade, unavailable HUD, plugin ordering and colored multiply also retain complete
+native presentation. These fallback routes do not claim a separate HUD plane.
 The HUD layer budget stays reserved throughout negotiated FG, so a runtime
 limited to two layers does not flash the optional FPS overlay on native-only
 endpoints. Three-layer runtimes retain the world/HUD/FPS order.

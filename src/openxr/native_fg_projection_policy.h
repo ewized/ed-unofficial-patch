@@ -12,10 +12,11 @@ struct Selection {
   bool nativeWorld=false;
 };
 
-// Only a generated phase needs an auxiliary native HUD. Phase zero is the
-// complete original native frame, including its exact stored-space blend.
-inline Selection select(unsigned phase,bool nativeUiAvailable,bool fading) noexcept {
-  const bool separate=phase&&nativeUiAvailable&&!fading;
-  return {separate,false};
+// HUD-only alpha keeps the same composition and filtering on native and
+// generated frames. Older coverage contracts retain the complete native
+// endpoint because their HUD plane includes native scene backing.
+inline Selection select(unsigned phase,bool nativeUiAvailable,bool fading,bool nativeAlpha=false) noexcept {
+  const bool separate=(phase||nativeAlpha)&&nativeUiAvailable&&!fading;
+  return {separate,separate&&phase==0};
 }
 } // namespace edvr::openxr::fgprojection

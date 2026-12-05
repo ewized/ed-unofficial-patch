@@ -61,6 +61,7 @@ extern "C" HRESULT WINAPI edvrAcquireNativeFrameGeneration(const EdvrFgRequest* 
 }
 
 #include "fg_projection_cases.h"
+#include "fg_fps_cases.h"
 
 namespace edvr::openxr::test {
 template<class Check> void runFgLatePhaseCases(Check check) {
@@ -513,6 +514,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
   check(create&&SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context)),"FG bootstrap: WARP device");
   if(!device)return;
   runFgIndependentProjectionCases(check,device.Get(),context.Get());
+  runFgFpsCases(check,device.Get(),context.Get());
   ComPtr<ID3D11Device> producer;ComPtr<ID3D11DeviceContext> producerContext;
   check(SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&producer,nullptr,&producerContext)),"FG bootstrap: separate producer device");
   if(!producer)return;
