@@ -402,9 +402,13 @@ If a recognized HUD draw remains in the scene, or HUD glow has already been
 fed into scene bloom, that eye cannot supply a HUD-free generation input.
 ED-UP keeps ordinary native rendering for those pairs without changing the
 saved HUD or glow settings.
-If either eye's real HUD cannot be aligned with the generated world view,
-ED-UP presents the native pair. Rotation about coincident eye positions and
-generated world images with genuinely empty HUD layers remain supported.
+When the OpenXR runtime supports at least two composition layers, ED-UP
+negotiates an independent stereo HUD projection. The generated world keeps
+its original phase poses; the real HUD keeps the native endpoint's poses.
+Ordinary tracked head translation does not require those positions to be
+identical. The HUD remains outside NGX. A consumer using the older combined
+projection still requires coincident optical centers and falls back to the
+native pair when it cannot align the HUD safely.
 
 When coverage prevents generation, ED-UP returns to ordinary native rendering
 and keeps the selected mode. It checks fresh stereo pose and HUD information

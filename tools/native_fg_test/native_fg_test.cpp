@@ -1,4 +1,5 @@
 #include "../../src/openxr/native_fg_schedule.h"
+#include "../../src/openxr/native_fg_presentation.h"
 #include "../../src/openxr/native_fg_credit.h"
 #include "../../src/openxr/native_fg_lifecycle.h"
 #include "../../src/openxr/owner_service.h"
@@ -146,6 +147,37 @@ void schedule() {
         maxOpticalCenterShiftMeters(current,current,2,1)==0.,
     "native, invalid and stationary phases do not contribute translated submissions");
 }
+void projectionPolicy() {
+  using namespace fgpresentation;
+  check(validUiFlags(0,false,false)&&validUiFlags(0,true,false),"native-only batches keep no auxiliary UI flags");
+  check(validUiFlags(EDVR_FG_UI_NATIVE_COVERAGE,false,true)&&validUiFlags(EDVR_FG_UI_NATIVE_COVERAGE,true,true),
+    "legacy native coverage remains a valid contract with either request version");
+  check(!validUiFlags(EDVR_FG_UI_NATIVE_PROJECTION,false,true)&&validUiFlags(EDVR_FG_UI_NATIVE_PROJECTION,true,true),
+    "independent UI requires the immutable negotiated request capability");
+  for(unsigned flags:{1u,2u,3u,UINT32_MAX}) {
+    check(!validUiFlags(flags,true,false),"native-only outputs cannot advertise HUD planes");
+    if(flags>2)check(!validUiFlags(flags,true,true),"HUD contracts are alternatives, never mixed bits");
+  }
+  check(independentUiUsable(true,true,2,false)&&!independentUiUsable(false,true,3,false)&&
+    !independentUiUsable(true,false,3,false)&&!independentUiUsable(true,true,1,false)&&
+    !independentUiUsable(true,true,3,true),"independent HUD needs negotiation, renderer, two layers and no active plugins");
+  check(wholeNative(EDVR_FG_UI_NATIVE_PROJECTION,false,false)&&wholeNative(EDVR_FG_UI_NATIVE_PROJECTION,true,true)&&
+    !wholeNative(EDVR_FG_UI_NATIVE_PROJECTION,false,true),"initialization/plugin refusal and every fade select the complete native endpoint");
+  check(!fpsFits(1,false)&&fpsFits(2,false)&&!fpsFits(2,true)&&fpsFits(3,true),
+    "two-layer budgets reserve HUD ahead of optional FPS");
+  for(unsigned multiplier=2;multiplier<=edvr::kNativeFgMaxMultiplier;++multiplier) {
+    EdvrFgBatch b{};b.multiplier=multiplier;b.uiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
+    for(unsigned eye=0;eye<2;++eye){b.previousViews[eye].position[0]=eye?.032f:-.032f;b.currentViews[eye].position[0]=b.previousViews[eye].position[0]+.025f;}
+    for(unsigned phase=1;phase<multiplier;++phase) {
+      check(fgschedule::coverageFits(b,phase,true)&&!fgschedule::coverageFits(b,phase,false),
+        "negotiated original phase accepts bilateral25mm translation, including5x/6x and phase31");
+      b.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
+      check(!fgschedule::coverageFits(b,phase,true),"legacy homography still refuses translated optical centers");
+      b.uiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
+    }
+    check(!fgschedule::coverageFits(b,multiplier,true),"independent layers do not admit an out-of-bounds phase");
+  }
+}
 void credits() {
   OwnerService owner;std::atomic<unsigned> ticks{0};std::atomic<bool> ownerThread{false};
   std::shared_ptr<NativeFgCreditRequest> pending;
@@ -200,7 +232,7 @@ void creditGate() {
 int main(int argc,char** argv) {
   if(argc==2&&std::strcmp(argv[1],"--dry-run")==0){std::puts("native_fg_test: CPU-only scheduler/credit contracts; no graphics/runtime");return 0;}
   if(argc!=2||std::strcmp(argv[1],"--self-test")!=0)return 2;
-  schedule();credits();creditGate();lifecycle();automaticPolicy();
+  schedule();projectionPolicy();credits();creditGate();lifecycle();automaticPolicy();
   test::runFgCadenceCases(check);
   edvr::openxr::fgtest::runFgHudSamplingCases(check);
   edvr::openxr::fgtest::runFgUiOverlayCases(check);

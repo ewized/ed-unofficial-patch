@@ -14,6 +14,9 @@ struct FrameGenerationOutputSource {
     EdvrFgSource previous{}, current{};
     uint64_t historyGeneration = 0;
     uint32_t multiplier = 0;
+    // Negotiated by the coordinator: XR presents HUD at current native views
+    // in its own projection, independently of generated world-phase views.
+    bool independentUiProjection = false;
 };
 enum class FrameGenerationOutputFailure : uint32_t {
     None, Off, NotInitialized, WrongThread, InvalidArgument, InvalidMetadata,
@@ -80,6 +83,8 @@ public:
     // Pending is unaccepted; accepted backend work without a completion fence
     // is quarantined. Generated phases contain only world pixels and carry
     // separate native HUD coverage for later composition by the runtime.
+    // A negotiated independentUiProjection marks the HUD for its own native
+    // projection; the default keeps legacy coverage composition.
     // The complete native endpoint retains its HUD for safe fallback.
     FrameGenerationOutputTicket submit(const std::shared_ptr<FrameGenerationInteropLease>&,
         const FrameGenerationNgxTicket&, const FrameGenerationOutputUi (&)[2],

@@ -23,7 +23,8 @@ struct ResumeSink final : FrameSink {
   void sceneFinished(bool pixels,XrResult result) override {if(pixels&&result==XR_SUCCESS)++finished;}
 };
 struct Provider {
-  bool allowed=false,taken=false;
+  bool allowed=false,taken=false,rejectRequest2=false;
+  unsigned requestVersion=0;
   unsigned announced=0;
   unsigned discarded=0,released=0,retired=0,closeCalls=0,pendingCloses=0,invalidations=0;
   bool stayPending=false;
@@ -46,11 +47,17 @@ inline HRESULT WINAPI close(void*){
 }
 }
 #pragma comment(linker,"/export:edvrAcquireNativeFrameGeneration")
-extern "C" HRESULT WINAPI edvrAcquireNativeFrameGeneration(const EdvrFgRequest*,EdvrFgTable* table) {
+extern "C" HRESULT WINAPI edvrAcquireNativeFrameGeneration(const EdvrFgRequest* request,EdvrFgTable* table) {
   using namespace edvr::openxr::test::fgbootstrap_fixture;
   if(!provider.allowed)return E_NOINTERFACE;
+  if(!request||request->size!=sizeof(*request)||
+    (request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_1&&request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_2))return E_INVALIDARG;
+  provider.requestVersion=request->version;
+  if(provider.rejectRequest2&&request->version==EDVR_NATIVE_FRAME_GENERATION_VERSION_2)return E_NOINTERFACE;
   *table={sizeof(*table),1,&provider,status,begin,poll,retain,release,retire,discard,invalidate,close};return S_OK;
 }
+
+#include "fg_projection_cases.h"
 
 namespace edvr::openxr::test {
 template<class Check> void runFgLatePhaseCases(Check check) {
@@ -502,6 +509,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
   const auto create=systemD3D11CreateDevice();
   check(create&&SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context)),"FG bootstrap: WARP device");
   if(!device)return;
+  runFgIndependentProjectionCases(check,device.Get(),context.Get());
   ComPtr<ID3D11Device> producer;ComPtr<ID3D11DeviceContext> producerContext;
   check(SUCCEEDED(create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&producer,nullptr,&producerContext)),"FG bootstrap: separate producer device");
   if(!producer)return;
@@ -893,7 +901,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
     }
     pending=allocationOne;
     const auto valid=pending;
-    for(unsigned invalid=0;invalid<13;++invalid) {
+    for(unsigned invalid=0;invalid<14;++invalid) {
       pending=valid;provider.taken=false;
       switch(invalid) {
       case 0:++pending.historyGeneration;break;
@@ -909,6 +917,7 @@ template<class Check> void runFgBootstrapCases(Check check) {
       case 10:pending.generatedCount=EDVR_FG_MAX_PHASES;break;
       case 11:pending.generatedCount=UINT32_MAX;break;
       case 12:pending.multiplier=EDVR_FG_MAX_PHASES+1;break;
+      case 13:pending.uiFlags=EDVR_FG_UI_NATIVE_PROJECTION;break;
       }
       const auto before=counts;
       check(pollBatch(4,71)==E_INVALIDARG&&!behind&&!images.ready&&counts.behindBeforeCopy==before.behindBeforeCopy&&

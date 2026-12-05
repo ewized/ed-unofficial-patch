@@ -561,7 +561,7 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         slot.consumerFence.Reset(); slot.consumerValue = 0; slot.timeoutMs = data.timeoutMs;
         data.metadata(slot, source, generated);
         if(separateUi){
-            slot.batch.uiFlags=EDVR_FG_UI_NATIVE_COVERAGE;
+            slot.batch.uiFlags=source.independentUiProjection?EDVR_FG_UI_NATIVE_PROJECTION:EDVR_FG_UI_NATIVE_COVERAGE;
             for(unsigned eye=0;eye<2;++eye){
                 slot.batch.uiTextures[eye]=slot.images[kUiImage][eye].handle;
                 slot.batch.nativeWorldTextures[eye]=slot.images[kNativeWorldImage][eye].handle;

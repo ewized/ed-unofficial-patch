@@ -20,11 +20,15 @@ inline XrVector3f position(const EdvrFgView& a,const EdvrFgView& b,float fractio
     fg_coverage::coordinate(a.position[2],b.position[2],fraction)};
 }
 
-// Native protected pixels may contain a finite-depth panel and its backing.
-// Without their geometry, translated views require presenting the native pair.
-inline bool coverageFits(const EdvrFgBatch& batch,unsigned phase) {
-  return !batch.uiFlags||!phase||
-    fg_coverage::fits(batch.previousViews,batch.currentViews,batch.multiplier,phase);
+// Legacy coverage uses a depth-independent homography and requires the same
+// optical center. Negotiated independent coverage retains its native B poses
+// in a separate runtime projection instead of mapping into this world phase.
+inline bool coverageFits(const EdvrFgBatch& batch,unsigned phase,bool independentUi=false) {
+  if(!phase)return true;
+  if(!nativeFgFixedMultiplier(batch.multiplier)||phase>=batch.multiplier)return false;
+  if(batch.uiFlags==EDVR_FG_UI_NATIVE_PROJECTION)return independentUi;
+  return !batch.uiFlags||(batch.uiFlags==EDVR_FG_UI_NATIVE_COVERAGE&&
+    fg_coverage::fits(batch.previousViews,batch.currentViews,batch.multiplier,phase));
 }
 inline XrView view(const EdvrFgView& a,const EdvrFgView& b,float fraction) {
   XrView out{XR_TYPE_VIEW};

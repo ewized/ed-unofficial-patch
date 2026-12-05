@@ -138,13 +138,13 @@ struct Fixture {
   std::unique_ptr<NativeRuntimeHost> hostStorage=std::make_unique<NativeRuntimeHost>(owner,dispatcher,route);
   NativeRuntimeHost& host=*hostStorage;
   bool initialized=false;
-  explicit Fixture(bool useStage=false) {
+  explicit Fixture(bool useStage=false,const Dispatch* frameDispatch=nullptr) {
     active=&fake;fake.naturalType=useStage?XR_REFERENCE_SPACE_TYPE_STAGE:XR_REFERENCE_SPACE_TYPE_LOCAL;
     fake.naturalSpace=useStage?stage():local();
     host.instance=instance();host.session=session();host.local=fake.naturalSpace;host.xrLocal=local();host.view=view();
     host.api.convertTime=convert;host.api.locateSpace=locate;
     host.api.createSpace=create;host.api.destroySpace=destroy;   // counted, never expected: the seat origin makes no reference space (F189)
-    const Dispatch dispatch{poll,beginSession,endSession,wait,beginFrame,endFrame};
+    const Dispatch dispatch=frameDispatch?*frameDispatch:Dispatch{poll,beginSession,endSession,wait,beginFrame,endFrame};
     SystemRead metadata{};metadata.connected=true;
     for(unsigned eye=0;eye<2;++eye){metadata.recommendedWidth[eye]=3072;metadata.recommendedHeight[eye]=3264;}
     host.geometryGeneration=host.geometry.begin(metadata);

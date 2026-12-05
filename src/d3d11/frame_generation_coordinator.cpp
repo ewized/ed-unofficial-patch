@@ -212,11 +212,14 @@ struct QualificationRoute {
 };
 enum class TemporalSupport : uint8_t { Awaiting, Supported, Unsupported };
 struct Coordinator {
-    Coordinator(ID3D11Device* gameDevice, uint64_t sessionGeneration, bool recomposeUi = false)
-        : device(gameDevice), generation(sessionGeneration), recomposeUi(recomposeUi) {}
+    Coordinator(ID3D11Device* gameDevice, uint64_t sessionGeneration, bool recomposeUi = false,
+        bool independentUiProjection = false)
+        : device(gameDevice), generation(sessionGeneration), recomposeUi(recomposeUi),
+          independentUiProjection(independentUiProjection) {}
     ID3D11Device* const device; // Immutable identity; host owns its lifetime through close.
     const uint64_t generation;
     const bool recomposeUi;
+    const bool independentUiProjection;
     std::atomic<bool> closed{false}, workerStarted{false};
     std::atomic<bool> capabilityRunning{false};
     std::atomic<uint64_t> capabilityRetryAfter{0};
@@ -697,7 +700,7 @@ FrameGenerationNgxTicket evaluateSource(Backend& backend,FrameGenerationNgxInput
         route=EvaluationRoute::Interpolate;
         const bool recompositionInputs = qualifiedTranslation && input.eyes[0].hudless && input.eyes[0].ui &&
             input.eyes[1].hudless && input.eyes[1].ui;
-        if (!recompositionInputs && (!ui[0].empty || !ui[1].empty) &&
+        if (!source.independentUiProjection && !recompositionInputs && (!ui[0].empty || !ui[1].empty) &&
             !fg_coverage::anyFits(source.previous.views,source.current.views,source.multiplier)) {
             route=EvaluationRoute::NativeCoverage;
             return {}; // No NGX commands or reads were submitted for this pair.
@@ -1334,7 +1337,9 @@ bool nativeFgStatusSnapshot(EdvrFgStatus* out) noexcept {
     return c&&!c->closed.load(std::memory_order_acquire)&&status(c,out)==S_OK;
 }
 HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexcept {
-    if (!request || !table || request->size != sizeof(*request) || request->version != 1 || !request->gameDevice ||
+    if (!request || !table || request->size != sizeof(*request) ||
+        (request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_1 &&
+         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_2) || !request->gameDevice ||
         !request->generation || table->size != sizeof(*table) || table->version != 1) return E_INVALIDARG;
     try {
         std::lock_guard<std::mutex> lock(acquireMutex);
@@ -1346,7 +1351,8 @@ HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexce
         // Generate only the captured world. Native HUD pixels remain outside
         // NGX and are composed afterward, including at 2x. The retired process
         // override cannot select a different composition path.
-        auto* c = new Coordinator(request->gameDevice, request->generation);
+        auto* c = new Coordinator(request->gameDevice, request->generation, false,
+            request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_2);
         contexts[contextCount++].store(c, std::memory_order_release); current.store(c, std::memory_order_release);
         *table = {}; table->size = sizeof(*table); table->version = 1; table->context = c;
         table->getStatus = status; table->beginSource = beginSource; table->poll = poll;
@@ -1396,6 +1402,10 @@ void nativeFgServiceProducer(uint64_t generation) noexcept {
 namespace {
 bool captureMayInterpolate(Coordinator& c, const EdvrFgSource& previous, const EdvrFgSource& currentSource,
     unsigned multiplier, unsigned previousHudEyes, unsigned currentHudEyes, bool observing = false) noexcept {
+    // Only a consumer that negotiated a separate HUD projection can retain
+    // the HUD's original endpoint pose while the world uses its phase pose.
+    // Single-projection consumers still require the exact mapping below.
+    if (c.independentUiProjection) return true;
     if (wantsQualification(c, multiplier)) {
         std::lock_guard<std::mutex> lock(c.queueMutex);
         const auto& state = c.qualification;
@@ -1531,6 +1541,7 @@ void nativeFgBeforeTemporalEye(uint64_t sequence, unsigned eye, ID3D11Texture2D*
                 c->capture.temporalCurrent = c->temporal;
                 c->capture.reflexProof = proof;
                 c->capture.source.historyGeneration = c->captureHistory; c->capture.source.multiplier = requested.load();
+                c->capture.source.independentUiProjection = c->independentUiProjection;
                 c->observedAdjacent = haveExactPrevious && c->metadataHistory == c->captureHistory &&
                     c->metadataSequence == c->previousSource.sequence;
                 c->metadataSequence = sequence; c->metadataHistory = c->captureHistory;
@@ -2018,8 +2029,9 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     const auto closeFloat = [](float a, float b) {return std::fabs(a - b) < 1e-5f;};
     {
         struct Recorder {
-            unsigned count=0;bool reset[2][2]{};uint64_t sequences[2]{};
+            unsigned count=0;bool reset[2][2]{}, lastHadUi=false;uint64_t sequences[2]{};
             FrameGenerationNgxTicket submit(const FrameGenerationNgxInput& input) {
+                lastHadUi=input.eyes[0].hudless||input.eyes[0].ui||input.eyes[1].hudless||input.eyes[1].ui;
                 if(count<2){sequences[count]=input.sequence;for(unsigned eye=0;eye<2;++eye)reset[count][eye]=input.eyes[eye].camera.reset;}
                 ++count;return {};
             }
@@ -2060,6 +2072,23 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         check(!captureMayInterpolate(legacyCapture,pair.previous,pair.current,pair.multiplier,3,3));
         check(!captureMayInterpolate(recomposedCapture,pair.previous,pair.current,pair.multiplier,3,3));
         check(captureMayInterpolate(recomposedCapture,pair.previous,pair.current,2,3,3));
+        Coordinator layeredCapture(nullptr, 1, false, true);
+        input={};
+        pair.independentUiProjection=true;
+        ui[0].empty=ui[1].empty=false;
+        for(unsigned multiplier:{2u,5u,6u}) {
+            pair.multiplier=multiplier;
+            for(unsigned eye=0;eye<2;++eye) {
+                pair.previous.views[eye].position[0]=0;
+                pair.current.views[eye].position[0]=.025f;
+            }
+            check(!fg_coverage::anyFits(pair.previous.views,pair.current.views,multiplier));
+            check(!captureMayInterpolate(legacyCapture,pair.previous,pair.current,multiplier,3,3));
+            check(captureMayInterpolate(layeredCapture,pair.previous,pair.current,multiplier,3,3));
+            const unsigned before=recorder.count;
+            evaluateSource(recorder,input,pair,ui,true,route);
+            check(route==EvaluationRoute::Interpolate && recorder.count==before+1 && !recorder.lastHadUi);
+        }
     }
     NativeFgGuides guide;
     guide.width = 2133; guide.height = 1600;
@@ -2120,6 +2149,7 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     EdvrFgRequest request{sizeof(request),1,reinterpret_cast<ID3D11Device*>(uintptr_t(1)),7};
     EdvrFgTable table{};table.size=sizeof(table);table.version=1;
     check(nativeFgAcquire(&request,&table)==S_OK);
+    check(identify(table.context) && !identify(table.context)->independentUiProjection);
     check(nativeFgMaximumMultiplier()==0);
     nativeFgRequestCapability(nullptr);
     nativeFgRequestCapability(reinterpret_cast<ID3D11Device*>(uintptr_t(2)));
@@ -2443,6 +2473,19 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     retry={sizeof(retry),1};
     check(nativeFgAcquire(&request,&retry)==S_OK&&retry.close(retry.context)==S_OK);
     testUiRecompositionSelection(request, check);
+    ++request.generation;
+    request.version=EDVR_NATIVE_FRAME_GENERATION_VERSION_2;
+    EdvrFgTable independent{sizeof(independent),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
+    const bool independentAcquired=nativeFgAcquire(&request,&independent)==S_OK;
+    check(independentAcquired);
+    if(independentAcquired) {
+        const auto* negotiated=identify(independent.context);
+        check(negotiated && negotiated->independentUiProjection && !negotiated->recomposeUi && independent.version==1);
+        check(independent.close(independent.context)==S_OK);
+    }
+    request.version=3;
+    independent={sizeof(independent),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
+    check(nativeFgAcquire(&request,&independent)==E_INVALIDARG && !independent.context);
     if (checksOut) *checksOut = checks;
     return failures;
 }

@@ -292,6 +292,7 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
   EyeCapture previousPair;
   NativeFgClient frameGeneration;
   uint64_t fgUiPresented=0;
+  unsigned fgLastUiMode=0; // 0 complete native, 1 legacy homography, 2 independent projection
   uint64_t fgTranslatedGeneratedPresented=0;
   double fgLargestGeneratedOpticalCenterShift=0.;
   using FgCreditRequest=NativeFgCreditRequest;
@@ -332,6 +333,9 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
     XrView views[2]{};
   } fgPendingNativePose;
   EyeCapture fgWorldFallback,fgUiFallback;
+  D3D11Stereo fgUiStereo;
+  bool fgUiProjectionAttempted=false,fgUiProjectionReady=false,fgUiPluginsBlocked=false;
+  uint32_t fgFallbackUiFlags=0;
   bool fgSplitFallbackValid=false;
   XrView fgFallbackViews[2]{};
   XrSpace fgFallbackSpace=XR_NULL_HANDLE,fgCommittedSpace=XR_NULL_HANDLE;
@@ -4483,6 +4487,12 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
     if(FAILED(reflexClosed)) nativeTracePrintf("native_reflex_frame,close_failure=%08lx\n",(unsigned long)reflexClosed);
     clearReflexFinalEyes(0);
     desktopWindow.close(); // CPU only: the graphics half lets the held eye images go at its next Present
+    // Independent HUD draws read the client's private eye copies. Retire both
+    // consumers before close releases those copies; failure retains the owner.
+    if(fgUiProjectionAttempted) {
+      const auto worldDrained=stereo.drain(),uiDrained=fgUiStereo.drain();
+      if(worldDrained!=XR_SUCCESS||uiDrained!=XR_SUCCESS)return clean=false;
+    }
     const HRESULT fgClosed=frameGeneration.close(5000);
     if(FAILED(fgClosed)) {
       nativeTracePrintf("native_fg,close_incomplete=%08lx\n",(unsigned long)fgClosed);
@@ -4542,8 +4552,10 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
       // Rendering may still reference capture outputs. Drain the XR context
       // first, then retire each shared handoff without a producer callback.
       ShutdownTrace drainStage("host_owned_graphics_drain",tracing);
-      const auto drained=stereo.drain();drainStage.end(drained==XR_SUCCESS);
-      if(drained!=XR_SUCCESS)return clean=false;
+      const auto drained=stereo.drain();
+      const auto uiDrained=fgUiStereo.drain();
+      drainStage.end(drained==XR_SUCCESS&&uiDrained==XR_SUCCESS);
+      if(drained!=XR_SUCCESS||uiDrained!=XR_SUCCESS)return clean=false;
       const HRESULT eyesRetired=captured.shutdownShared();
       const HRESULT previousRetired=previousPair.shutdownShared();
       const HRESULT skyRetired=skybox.shutdownShared();
@@ -4556,6 +4568,10 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
     skybox.shutdown();captured.shutdown();previousPair.shutdown();fgFallback.shutdown();
     fgPendingNative.shutdown();fgWorldFallback.shutdown();fgUiFallback.shutdown();captureStage.end(true);
     ShutdownTrace stereoStage("host_stereo_shutdown",tracing);
+    const auto uiStereoResult=fgUiStereo.shutdown();
+    clean=result("destroy_native_ui_swapchains",uiStereoResult)&&clean;
+    if(uiStereoResult!=XR_SUCCESS||fgUiStereo.needsGpuDrain())return clean=false;
+    fgUiProjectionAttempted=fgUiProjectionReady=fgUiPluginsBlocked=false;fgFallbackUiFlags=0;fgLastUiMode=0;
     const auto stereoResult=stereo.shutdown();
     clean=result("destroy_swapchains",stereoResult)&&clean;stereoStage.end(stereoResult==XR_SUCCESS);
     if(stereo.needsGpuDrain())return clean=false; // do not invalidate its session/images
@@ -4846,7 +4862,7 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
       }
       nativeTracePuts("native_temporal,provider_acquired=1");
       acquired=E_FAIL;
-      if(graphicsCalls.invoke([&]{acquired=frameGeneration.acquire(options.graphicsProvider,externalDevice,runtimeGeneration);})&&acquired==S_OK) {
+      if(graphicsCalls.invoke([&]{acquired=frameGeneration.acquire(options.graphicsProvider,externalDevice,runtimeGeneration,fpsLayerCount>=2);})&&acquired==S_OK) {
         // acquire validates the provider on the producer boundary; its table
         // callbacks and all following ownership belong to the XR owner.
         frameGeneration.bindOwner();

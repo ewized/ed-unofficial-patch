@@ -370,14 +370,17 @@ void run() {
     while (syntheticReady->GetCompletedValue() < 1 && GetTickCount64() - syntheticStart < 3000) Sleep(1);
     check(syntheticReady->GetCompletedValue() == 1, "synthetic inputs ready before admission stub");
     uint64_t previousAllocation=0;
-    for (unsigned route = 0; route < 14; ++route) {
+    for (unsigned route = 0; route < 18; ++route) {
         const uint64_t sequence = route + 2;
         admission = route == 1 ? FrameGenerationNgxCompletion::Suppressed :
             route == 2 ? FrameGenerationNgxCompletion::FailedEvaluation :
             route == 9 ? FrameGenerationNgxCompletion::Stale : FrameGenerationNgxCompletion::Ready;
-        const unsigned multiplier = route == 12 ? 5 : route == 13 ? 6 : route == 5 ? 3 : route >= 6 ? 4 : route >= 3 ? 2 : 4;
-        const bool nativeOnly=route==0||route==8;
+        const unsigned multiplier = route == 12 || route == 14 || route == 16 ? 5 :
+            route == 13 || route == 15 || route == 17 ? 6 : route == 5 ? 3 : route >= 6 ? 4 : route >= 3 ? 2 : 4;
+        const bool nativeOnly=route==0||route==8||route==17;
         const bool recomposed = route == 10;
+        const bool translated = route >= 14;
+        const bool independentUiProjection = route == 14 || route == 15 || route == 17;
         Gate producerGate;
         ComPtr<ID3D11Fence> producerGate11;
         Handle producerGateHandle;
@@ -420,8 +423,12 @@ void run() {
         check(bool(captured), "publish exact paired source");
         FrameGenerationOutputSource source; source.previous = metadata(sequence - 1); source.current = metadata(sequence);
         source.historyGeneration = 1; source.multiplier = multiplier;
+        check(!source.independentUiProjection,"provider sources default to unnegotiated legacy HUD composition");
+        source.independentUiProjection = independentUiProjection;
         if (recomposed)
             for (auto& eye : source.previous.views) eye.position[0] -= .03f;
+        if (translated)
+            for (auto& eye : source.previous.views) eye.position[0] -= .025f;
         FrameGenerationOutputUi ui[2]; ui[0].useMult = route != 11;
         ui[0].empty = route == 11;
         ui[1].empty = route == 4 || route == 11;
@@ -512,8 +519,21 @@ void run() {
             check(batch.allocationId>previousAllocation,"later generated/UI texture allocation refreshes the whole set identity");
         else check(batch.allocationId==previousAllocation,"plain output slot reuse preserves allocation identity");
         previousAllocation=batch.allocationId;
-        check(batch.uiFlags == (hasSeparateUi ? EDVR_FG_UI_NATIVE_COVERAGE : 0u),
-            "every generated pair carries the separate real HUD for composition afterward");
+        const uint32_t expectedUiFlags = hasSeparateUi ?
+            (independentUiProjection ? EDVR_FG_UI_NATIVE_PROJECTION : EDVR_FG_UI_NATIVE_COVERAGE) : 0u;
+        check(batch.uiFlags == expectedUiFlags,
+            "only negotiated generated output selects independent native HUD projection; legacy coverage remains the default");
+        if (translated) {
+            check(!std::memcmp(batch.previousViews, source.previous.views, sizeof(batch.previousViews))&&
+                !std::memcmp(batch.currentViews, source.current.views, sizeof(batch.currentViews))&&
+                batch.previousPoseDisplayTime==source.previous.poseDisplayTime,
+                "translated batches preserve both original world endpoints and native-B HUD pose metadata");
+            for(unsigned eye=0;eye<2;++eye)
+                check(std::abs(batch.currentViews[eye].position[0]-batch.previousViews[eye].position[0]-.025f)<.000001f,
+                    "25 mm translation remains in the exported world pair without moving the native HUD endpoint");
+            check(!hasGenerated||batch.generatedCount==multiplier-1,
+                "translated 5x and 6x output publishes every requested generated phase");
+        }
         check(batch.phaseMask == (hasGenerated ? edvrFgFullPhaseMask(multiplier) : 1u), "suppression/error never invents generated readiness");
         check(batch.generatedCount == (hasGenerated ? multiplier - 1 : 0u), "native-only batches advertise zero available generated frames");
         if (multiplier == 3) check(!batch.textures[3][0] && !batch.textures[3][1],
@@ -591,6 +611,9 @@ void run() {
                     check(expectedLayer[3] > layer(e, supersampledHudEdge, 0, true)[3] && expectedLayer[3] < 255.f,
                         "native coverage edge crosses only one third of a scene texel");
                 const auto* actual = static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch + x * 4;
+                if(translated&&((p>0&&p<phases)||p==nativeWorldImage))
+                    for(unsigned c=0;c<4;++c)check(actual[c]==expectedWorld[c],
+                        "translated world and all generated phases preserve exact pixels even under protected native HUD regions");
                 for (unsigned c = 0; c < 3; ++c) {
                     float result = expectedLayer[c] + expectedWorld[c] * (expectedLayer[3] / 255.f) * (mult[c] / 255.f);
                     if((p>0&&p<phases)||p==nativeWorldImage)result=expectedWorld[c];

@@ -110,6 +110,11 @@ void skyRotation(const XrQuaternionf& q,float (&r)[3][4]) {
 }
 }
 
+bool D3D11Stereo::hasActivePlugins() {
+  g_pluginBridge.ensure();
+  return g_pluginBridge.hasActive&&g_pluginBridge.hasActive()!=0;
+}
+
 D3D11Stereo::~D3D11Stereo(){shutdown();if(gpuPending_)std::terminate();}
 XrResult D3D11Stereo::submitCommands(GpuWorkObserver* observer, unsigned phase) {
   ComPtr<ID3D11CommandList> list;

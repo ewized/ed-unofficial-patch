@@ -99,6 +99,9 @@ class D3D11Stereo final {
     bool hresultAvailable=false,removedAvailable=false;
   };
   const FailureInfo& failureInfo() const {return failureInfo_;}
+  // Passive query of the same plugin bridge used by renderCaptured. It does
+  // not dispatch updates, input callbacks or eye draws.
+  static bool hasActivePlugins();
   // XR renderer: records private command lists unless an exclusively owned
   // immediate scene context is explicitly selected. Not a game-device pass.
   // Borrowed session/dispatch must remain valid until shutdown/destruction.

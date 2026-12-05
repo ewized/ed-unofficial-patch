@@ -51,11 +51,11 @@
       (unsigned long long)poll.imported,(unsigned long long)poll.textureOpens,(unsigned long long)poll.eyeCopies);
   }
   XrResult fgEndPrepared(const XrCompositionLayerProjection* layer,edvr::NativePresentationKind kind,
-      const EdvrFgBatch* generatedReceipt=nullptr) {
+      const EdvrFgBatch* generatedReceipt=nullptr,const XrCompositionLayerProjection* nativeUi=nullptr) {
     const bool pixels=layer&&boundary.frame().shouldRender&&state.frameShouldRender()&&
         !state.terminal()&&state.lifecycle()!=Lifecycle::Stopping;
-    const auto* fps=pixels?fpsOverlay():nullptr;
-    const XrResult result=boundary.prepared(layer,nullptr,fps);
+    const auto* fps=pixels&&fgpresentation::fpsFits(fpsLayerCount,nativeUi!=nullptr)?fpsOverlay():nullptr;
+    const XrResult result=boundary.prepared(layer,nativeUi,fps);
     const bool submitted=result==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended;
     notePresentation(result!=XR_SUCCESS?edvr::NativePresentationKind::Failed:
         submitted?kind:edvr::NativePresentationKind::Empty);
@@ -273,7 +273,7 @@
     }
     if(b.currentSequence<=fgDisplayedSequence) {
       if(imported||behind) {
-        if(b.generatedCount&&b.uiFlags&&!edvr::fg_coverage::anyFits(b.previousViews,b.currentViews,b.multiplier))++fgTranslatedBehind;
+        if(b.generatedCount&&b.uiFlags==EDVR_FG_UI_NATIVE_COVERAGE&&!edvr::fg_coverage::anyFits(b.previousViews,b.currentViews,b.multiplier))++fgTranslatedBehind;
         else fgBootstrap.observeBehind(b,fgBootstrap.interpolatedPhaseFits(displayTime,b.previousPoseDisplayTime,
           b.currentPoseDisplayTime,period,b.multiplier,1),fgTick,displayTime,period);
       }
@@ -293,7 +293,7 @@
         for(;images.next;images.next=fgschedule::nextPhase(images.next,b.generatedCount)) {
           if(!fgBootstrap.interpolatedPhaseFits(displayTime,b.previousPoseDisplayTime,b.currentPoseDisplayTime,
                                                 period,b.multiplier,images.next))continue;
-          if(fgschedule::coverageFits(b,images.next))break;
+          if(fgschedule::coverageFits(b,images.next,fgCanUseIndependentUi()))break;
           translated=true;
         }
         if(!images.next) {
@@ -335,11 +335,56 @@
       renderPlugins?fgLocatePluginHead(seat,sourceTime,head):nullptr,
       0.f,nullptr,0.f,false,&seat.origin,nullptr,renderPlugins,overlay);
   }
-  XrResult fgRenderPrepared(unsigned phase,XrCompositionLayerProjection& world,bool& hasUi) {
+  bool fgCanUseIndependentUi() {
+    // A native draw keeps plugins above HUD and supplies its real B poses.
+    // The plugin API has no proven independent transparent-layer contract.
+    const bool plugins=D3D11Stereo::hasActivePlugins();
+    if(frameGeneration.independentUiProjection()&&plugins!=fgUiPluginsBlocked) {
+      fgUiPluginsBlocked=plugins;
+      nativeTracePrintf("native_fg_ui_projection,plugins_active=%u,route=%s,reason=plugin_overlay_order\n",
+        unsigned(plugins),plugins?"complete_native":"independent_projection");
+    }
+    return fgpresentation::independentUiUsable(frameGeneration.independentUiProjection(),
+      fgUiProjectionReady,fpsLayerCount,plugins);
+  }
+  void fgInitializeUiProjection() {
+    if(!frameGeneration.independentUiProjection()||fgUiProjectionAttempted)return;
+    fgUiProjectionAttempted=true;
+    const auto initialized=fpsLayerCount>=2&&separateGraphics()?
+      fgUiStereo.initialize(api.stereo,session,graphics.device(),sizes,nullptr,nullptr,true):XR_ERROR_FEATURE_UNSUPPORTED;
+    fgUiProjectionReady=initialized==XR_SUCCESS;
+    nativeTracePrintf("native_fg_ui_projection,initialized=%u,result=%d,max_layers=%u,plugins_use_complete_native=1\n",
+      unsigned(fgUiProjectionReady),int(initialized),fpsLayerCount);
+  }
+  XrResult fgRenderProjectionPair(const XrView (&physicalWorld)[2],const EyeCapture& worldPixels,
+      const XrView (&physicalUi)[2],const EyeCapture& uiPixels,
+      XrCompositionLayerProjection& world,XrCompositionLayerProjection& ui) {
+    if(!fgCanUseIndependentUi())return XR_ERROR_FEATURE_UNSUPPORTED;
+    const auto currentSeat=seated.frame();
+    XrView worldViews[2]={physicalWorld[0],physicalWorld[1]},uiViews[2]={physicalUi[0],physicalUi[1]};
+    for(unsigned eye=0;eye<2;++eye) {
+      worldViews[eye].pose=seatxf::toSeated(currentSeat.origin,worldViews[eye].pose);
+      uiViews[eye].pose=seatxf::toSeated(currentSeat.origin,uiViews[eye].pose);
+    }
+    // Both renderers own distinct swapchains and persistent layer-view arrays.
+    // Full viewport, no effects, no plugins: preserve transparent RGBA coverage.
+    auto drawn=fgUiStereo.renderCaptured(uiViews,currentSeat.space,uiPixels,ui,nullptr,nullptr,nullptr,
+      0.f,nullptr,0.f,nullptr,0.f,false,&currentSeat.origin,nullptr,false,nullptr);
+    if(drawn!=XR_SUCCESS)return drawn;
+    ui.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    drawn=stereo.renderCaptured(worldViews,currentSeat.space,worldPixels,world,nullptr,nullptr,nullptr,
+      0.f,nullptr,0.f,nullptr,0.f,false,&currentSeat.origin,nullptr,false,nullptr);
+    return drawn;
+  }
+  XrResult fgRenderPrepared(unsigned phase,XrCompositionLayerProjection& world,bool& hasUi,
+      XrCompositionLayerProjection* independentUi=nullptr) {
     auto& images=frameGeneration.images();const auto& batch=images.metadata;
     hasUi=false;XrView views[2]{};
+    if(independentUi)*independentUi={XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const float fade=comfortFade();
-    const auto selected=fgprojection::select(phase,batch.uiFlags!=0,fade>0.f);
+    const bool whole=fgpresentation::wholeNative(batch.uiFlags,fade>0.f,fgCanUseIndependentUi());
+    if(phase&&whole)return XR_ERROR_VALIDATION_FAILURE; // caller must select the complete native endpoint
+    const auto selected=fgprojection::select(phase,batch.uiFlags!=0,whole);
     const float fraction=phase?float(phase)/float(batch.multiplier):1.f;
     for(unsigned eye=0;eye<2;++eye)
       views[eye]=fgschedule::view(phase?batch.previousViews[eye]:batch.currentViews[eye],batch.currentViews[eye],fraction);
@@ -349,11 +394,26 @@
       overlay.pixels=&images.nativeUi;
       for(unsigned eye=0;eye<2;++eye)overlay.views[eye]=fgschedule::view(batch.currentViews[eye],batch.currentViews[eye],1.f);
     }
-    // Keep full-resolution native UI outside NGX, but publish one XR layer.
-    // Phase admission guarantees coincident optical centers for native
-    // coverage. The renderer then maps each ray through the two projections.
-    const XrResult drawn=fgRenderCaptured(views,fgschedule::phaseTime(batch,phase),pixels,world,fade,selected.separateUi?&overlay:nullptr);
+    if(selected.separateUi&&batch.uiFlags==EDVR_FG_UI_NATIVE_PROJECTION) {
+      if(!independentUi)return XR_ERROR_VALIDATION_FAILURE;
+      const auto drawn=fgRenderProjectionPair(views,pixels,overlay.views,images.nativeUi,world,*independentUi);
+      hasUi=drawn==XR_SUCCESS;return drawn;
+    }
+    // Legacy coverage keeps the rotation-only homography and its strict
+    // optical-center admission. Fading/warmup uses the complete native image.
+    const auto drawn=fgRenderCaptured(views,fgschedule::phaseTime(batch,phase),pixels,world,fade,selected.separateUi?&overlay:nullptr);
     hasUi=drawn==XR_SUCCESS&&selected.separateUi;return drawn;
+  }
+  XrResult fgRenderFallback(XrCompositionLayerProjection& world,XrCompositionLayerProjection& ui,bool& hasUi) {
+    ui={XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    const bool split=fgSplitFallbackValid&&
+      !fgpresentation::wholeNative(fgFallbackUiFlags,comfortFade()>0.f,fgCanUseIndependentUi());
+    StereoNativeUi overlay{};
+    if(split){overlay.pixels=&fgUiFallback;for(unsigned eye=0;eye<2;++eye)overlay.views[eye]=fgFallbackViews[eye];}
+    const auto drawn=split&&fgFallbackUiFlags==EDVR_FG_UI_NATIVE_PROJECTION?
+      fgRenderProjectionPair(fgFallbackViews,fgWorldFallback,fgFallbackViews,fgUiFallback,world,ui):
+      fgRenderCaptured(fgFallbackViews,fgFallbackTime,split?fgWorldFallback:fgFallback,world,comfortFade(),split?&overlay:nullptr);
+    hasUi=drawn==XR_SUCCESS&&split;return drawn;
   }
   void fgReport() {
     const uint64_t now=GetTickCount64();if(now-fgLastLineMs<1000)return;fgLastLineMs=now;
@@ -362,9 +422,13 @@
       (unsigned long long)fgRepeated,(unsigned long long)fgEmpty,(unsigned long long)fgRefused,(unsigned long long)fgTick,
       (unsigned long long)activeFrameSequence,(unsigned long long)fgDisplayedSequence,fgLastPhase,
       (long long)fgLastSourceTime,double(fgLastAge)/1000000.);
-    nativeTracePrintf("native_fg_ui,native_pose_composites=%llu,composition=single_projection_after_fg,ui_rotation_reprojected=1,positional_reprojection=0,content_cadence=native,projection_cadence=runtime,protected_coverage_includes_native_background=1,translated_coverage_native_fallback=%llu,translated_coverage_behind=%llu\n",
-      (unsigned long long)fgUiPresented,(unsigned long long)fgImages[unsigned(fghandoff::Images::TranslatedCoverage)],
-      (unsigned long long)fgTranslatedBehind);
+    const char* composition=fgLastUiMode==2?"independent_native_projection":
+      fgLastUiMode==1?"single_projection_after_fg":"complete_native";
+    nativeTracePrintf("native_fg_ui,native_pose_composites=%llu,composition=%s,ui_rotation_reprojected=%u,app_positional_reprojection=0,ui_depth_available=0,ui_pose_owner=%s,independent_negotiated=%u,independent_ready=%u,plugins_native_fallback=%u,content_cadence=native,projection_cadence=runtime,protected_coverage_includes_native_background=1,translated_coverage_native_fallback=%llu,translated_coverage_behind=%llu\n",
+      (unsigned long long)fgUiPresented,composition,unsigned(fgLastUiMode==1),
+      fgLastUiMode==2?"runtime_native_b":"app",unsigned(frameGeneration.independentUiProjection()),
+      unsigned(fgUiProjectionReady),unsigned(fgUiPluginsBlocked),
+      (unsigned long long)fgImages[unsigned(fghandoff::Images::TranslatedCoverage)],(unsigned long long)fgTranslatedBehind);
     nativeTracePrintf("native_fg_translation,generation=%llu,config=%llu,history=%llu,generated_presented=%llu,translated_generated_presented=%llu,max_optical_center_shift_mm=%.6f\n",
       (unsigned long long)runtimeGeneration,(unsigned long long)fgConfig,(unsigned long long)fgHistory,
       (unsigned long long)fgGeneratedPresented,(unsigned long long)fgTranslatedGeneratedPresented,
@@ -632,6 +696,7 @@
       if(frameGeneration.initializeConsumer(graphics.device(),graphics.context())!=S_OK||fgFallback.initialize(graphics.device())!=S_OK||
          fgPendingNative.initialize(graphics.device())!=S_OK||
          fgWorldFallback.initialize(graphics.device())!=S_OK||fgUiFallback.initialize(graphics.device())!=S_OK){++fgRefused;return false;}
+      fgInitializeUiProjection();
       fgConsumerAllocated=true;fgResumedNative=false;
       fgMultiplier=status.requestedMultiplier;fgConfig=status.configGeneration;fgHistory=status.historyGeneration;fgNextCredit=fgTick;
       fgBootstrap.sync(epoch);fgSeedNativeFallback(epoch);
@@ -664,6 +729,7 @@
     }
     const Frame tick=boundary.frame();
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjection uiLayer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     bool hasUi=false;
     bool pixels=false,generated=false,newNative=false;
     auto& images=frameGeneration.images();
@@ -684,7 +750,8 @@
     const XrDuration period=panelPeriod?panelPeriod:tick.predictedDisplayPeriod;
     const auto imageDecision=fgPrepareImages(status,tick.predictedDisplayTime,period,imported,&behind);
     ++fgImages[unsigned(imageDecision)];
-    const bool interpolationAllowed=requested&&tick.shouldRender&&comfortFade()<=0.f;
+    const bool presentationUsable=!frameGeneration.independentUiProjection()||fgCanUseIndependentUi();
+    const bool interpolationAllowed=requested&&tick.shouldRender&&comfortFade()<=0.f&&presentationUsable;
     const bool generatedSlot=interpolationAllowed&&images.ready&&images.next;
     const bool committed=images.ready&&fgBootstrap.needsEndpoint(images.metadata.currentSequence);
     const bool pending=fgPendingNativeUsable(tick.predictedDisplayTime);
@@ -733,9 +800,9 @@
       const auto& b=images.metadata;
       // A comfort fade must cover the full image. Use the already-composited
       // native endpoint while fading instead of an opaque auxiliary HUD.
-      const unsigned phase=comfortFade()>0.f?0u:images.next;
+      const unsigned phase=fgpresentation::wholeNative(b.uiFlags,comfortFade()>0.f,fgCanUseIndependentUi())?0u:images.next;
       fgLastPhase=phase;fgLastSourceTime=fgschedule::phaseTime(b,phase);fgLastAge=tick.predictedDisplayTime-fgLastSourceTime;
-      const XrResult drawn=fgRenderPrepared(phase,layer,hasUi);
+      const XrResult drawn=fgRenderPrepared(phase,layer,hasUi,&uiLayer);
       pixels=drawn==XR_SUCCESS;generated=phase!=0;newNative=!phase;
       if(pixels) {
         if(phase)images.next=fgschedule::nextPhase(phase,b.generatedCount);
@@ -743,6 +810,7 @@
           fgOrdinaryFallback={};
           fgFallbackValid=images.phases[0].exchangeBuffers(fgFallback);
           fgSplitFallbackValid=false;
+          fgFallbackUiFlags=b.uiFlags;
           if(b.uiFlags){
             const bool worldKept=images.nativeWorld.exchangeBuffers(fgWorldFallback);
             const bool uiKept=images.nativeUi.exchangeBuffers(fgUiFallback);
@@ -756,12 +824,8 @@
       } else {images.ready=false;++fgRefused;publishFatalFailure(drawn,"native_fg_stereo");return true;}
     }
     if(tick.shouldRender&&!pixels&&fgFallbackUsable(tick.predictedDisplayTime)) {
-      const bool split=fgSplitFallbackValid&&comfortFade()<=0.f;
-      StereoNativeUi overlay{};
-      if(split){overlay.pixels=&fgUiFallback;for(unsigned eye=0;eye<2;++eye)overlay.views[eye]=fgFallbackViews[eye];}
-      const XrResult drawn=fgRenderCaptured(fgFallbackViews,fgFallbackTime,split?fgWorldFallback:fgFallback,layer,comfortFade(),split?&overlay:nullptr);
+      const auto drawn=fgRenderFallback(layer,uiLayer,hasUi);
       if(drawn!=XR_SUCCESS){publishFatalFailure(drawn,"native_fg_fallback");return true;}
-      hasUi=split;
       pixels=true;
       fgLastPhase=0;fgLastSourceTime=fgFallbackTime;fgLastAge=tick.predictedDisplayTime-fgFallbackTime;
       generated=false;newNative=fgDisplayedSequence!=fgFallbackSequence;
@@ -779,7 +843,8 @@
       }
       return true;
     }
-    const XrResult ended=fgEndPrepared(pixels?&layer:nullptr,kind,generated?&images.metadata:nullptr);
+    const XrResult ended=fgEndPrepared(pixels?&layer:nullptr,kind,generated?&images.metadata:nullptr,
+      pixels&&uiLayer.viewCount?&uiLayer:nullptr);
     if(ended!=XR_SUCCESS){publishFatalFailure(ended,"native_fg_end");fgCancelCredit();return true;}
     pixels=pixels&&boundary.frame().status==FrameStatus::Ended;
     if(pixels&&newNative) {
@@ -787,6 +852,7 @@
       fgSubmittedNative={fgBootstrap.epoch(),fgDisplayedSequence,fgFallbackTime,fgFallbackSpace};
       fgBootstrap.displayNative(fgDisplayedSequence,fgTick);
     }
+    if(pixels)fgLastUiMode=hasUi?(uiLayer.viewCount?2u:1u):0u;
     if(pixels&&hasUi)++fgUiPresented;
     if(!pixels)++fgEmpty;else if(generated)++fgGeneratedPresented;else if(newNative)++fgNativePresented;else ++fgRepeated;
     fgReport();return true;
