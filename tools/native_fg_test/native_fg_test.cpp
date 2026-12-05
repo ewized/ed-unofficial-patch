@@ -154,6 +154,14 @@ void projectionPolicy() {
     "legacy native coverage remains a valid contract with either request version");
   check(!validUiFlags(EDVR_FG_UI_NATIVE_PROJECTION,false,true)&&validUiFlags(EDVR_FG_UI_NATIVE_PROJECTION,true,true),
     "independent UI requires the immutable negotiated request capability");
+  check(validUiFlags(EDVR_FG_UI_NATIVE_ALPHA_PROJECTION,true,true,true)&&
+    !validUiFlags(EDVR_FG_UI_NATIVE_ALPHA_PROJECTION,true,true)&&
+    !validUiFlags(EDVR_FG_UI_NATIVE_ALPHA_PROJECTION,false,true,true),
+    "HUD-only alpha projection requires request3 and independent layer ownership");
+  for(unsigned flags:{0u,1u,2u,3u,5u,6u,7u,UINT32_MAX})
+    check(!validUiFlags(flags,true,true,true),"request3 rejects legacy background-bearing or mixed HUD contracts");
+  check(validUiFlags(0,true,false,true)&&!validUiFlags(4,true,false,true),
+    "request3 native fallback contains the full image and no extra HUD plane");
   for(unsigned flags:{1u,2u,3u,UINT32_MAX}) {
     check(!validUiFlags(flags,true,false),"native-only outputs cannot advertise HUD planes");
     if(flags>2)check(!validUiFlags(flags,true,true),"HUD contracts are alternatives, never mixed bits");

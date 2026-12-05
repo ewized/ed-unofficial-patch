@@ -54,7 +54,10 @@
       const EdvrFgBatch* generatedReceipt=nullptr,const XrCompositionLayerProjection* nativeUi=nullptr) {
     const bool pixels=layer&&boundary.frame().shouldRender&&state.frameShouldRender()&&
         !state.terminal()&&state.lifecycle()!=Lifecycle::Stopping;
-    const auto* fps=pixels&&fgpresentation::fpsFits(fpsLayerCount,nativeUi!=nullptr)?fpsOverlay():nullptr;
+    // Reserve HUD's layer throughout negotiated FG, including native fallback,
+    // so a two-layer runtime cannot flash FPS only on endpoint frames.
+    const auto* fps=pixels&&fgpresentation::fpsFits(fpsLayerCount,
+      nativeUi!=nullptr||frameGeneration.independentUiProjection())?fpsOverlay():nullptr;
     const XrResult result=boundary.prepared(layer,nativeUi,fps);
     const bool submitted=result==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended;
     notePresentation(result!=XR_SUCCESS?edvr::NativePresentationKind::Failed:
@@ -394,7 +397,7 @@
       overlay.pixels=&images.nativeUi;
       for(unsigned eye=0;eye<2;++eye)overlay.views[eye]=fgschedule::view(batch.currentViews[eye],batch.currentViews[eye],1.f);
     }
-    if(selected.separateUi&&batch.uiFlags==EDVR_FG_UI_NATIVE_PROJECTION) {
+    if(selected.separateUi&&fgpresentation::independentProjection(batch.uiFlags)) {
       if(!independentUi)return XR_ERROR_VALIDATION_FAILURE;
       const auto drawn=fgRenderProjectionPair(views,pixels,overlay.views,images.nativeUi,world,*independentUi);
       hasUi=drawn==XR_SUCCESS;return drawn;
@@ -406,14 +409,8 @@
   }
   XrResult fgRenderFallback(XrCompositionLayerProjection& world,XrCompositionLayerProjection& ui,bool& hasUi) {
     ui={XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const bool split=fgSplitFallbackValid&&
-      !fgpresentation::wholeNative(fgFallbackUiFlags,comfortFade()>0.f,fgCanUseIndependentUi());
-    StereoNativeUi overlay{};
-    if(split){overlay.pixels=&fgUiFallback;for(unsigned eye=0;eye<2;++eye)overlay.views[eye]=fgFallbackViews[eye];}
-    const auto drawn=split&&fgFallbackUiFlags==EDVR_FG_UI_NATIVE_PROJECTION?
-      fgRenderProjectionPair(fgFallbackViews,fgWorldFallback,fgFallbackViews,fgUiFallback,world,ui):
-      fgRenderCaptured(fgFallbackViews,fgFallbackTime,split?fgWorldFallback:fgFallback,world,comfortFade(),split?&overlay:nullptr);
-    hasUi=drawn==XR_SUCCESS&&split;return drawn;
+    hasUi=false;
+    return fgRenderCaptured(fgFallbackViews,fgFallbackTime,fgFallback,world,comfortFade(),nullptr);
   }
   void fgReport() {
     const uint64_t now=GetTickCount64();if(now-fgLastLineMs<1000)return;fgLastLineMs=now;
@@ -424,10 +421,11 @@
       (long long)fgLastSourceTime,double(fgLastAge)/1000000.);
     const char* composition=fgLastUiMode==2?"independent_native_projection":
       fgLastUiMode==1?"single_projection_after_fg":"complete_native";
-    nativeTracePrintf("native_fg_ui,native_pose_composites=%llu,composition=%s,ui_rotation_reprojected=%u,app_positional_reprojection=0,ui_depth_available=0,ui_pose_owner=%s,independent_negotiated=%u,independent_ready=%u,plugins_native_fallback=%u,content_cadence=native,projection_cadence=runtime,protected_coverage_includes_native_background=1,translated_coverage_native_fallback=%llu,translated_coverage_behind=%llu\n",
+    nativeTracePrintf("native_fg_ui,native_pose_composites=%llu,composition=%s,ui_rotation_reprojected=%u,app_positional_reprojection=0,ui_depth_available=0,ui_pose_owner=%s,independent_negotiated=%u,independent_ready=%u,plugins_native_fallback=%u,content_cadence=native,projection_cadence=runtime,protected_coverage_includes_native_background=%u,transparent_hud_negotiated=%u,translated_coverage_native_fallback=%llu,translated_coverage_behind=%llu\n",
       (unsigned long long)fgUiPresented,composition,unsigned(fgLastUiMode==1),
       fgLastUiMode==2?"runtime_native_b":"app",unsigned(frameGeneration.independentUiProjection()),
       unsigned(fgUiProjectionReady),unsigned(fgUiPluginsBlocked),
+      unsigned(!frameGeneration.transparentUiProjection()),unsigned(frameGeneration.transparentUiProjection()),
       (unsigned long long)fgImages[unsigned(fghandoff::Images::TranslatedCoverage)],(unsigned long long)fgTranslatedBehind);
     nativeTracePrintf("native_fg_translation,generation=%llu,config=%llu,history=%llu,generated_presented=%llu,translated_generated_presented=%llu,max_optical_center_shift_mm=%.6f\n",
       (unsigned long long)runtimeGeneration,(unsigned long long)fgConfig,(unsigned long long)fgHistory,

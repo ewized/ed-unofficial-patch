@@ -4862,7 +4862,7 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
       }
       nativeTracePuts("native_temporal,provider_acquired=1");
       acquired=E_FAIL;
-      if(graphicsCalls.invoke([&]{acquired=frameGeneration.acquire(options.graphicsProvider,externalDevice,runtimeGeneration,fpsLayerCount>=2);})&&acquired==S_OK) {
+      if(graphicsCalls.invoke([&]{acquired=frameGeneration.acquire(options.graphicsProvider,externalDevice,runtimeGeneration,fpsLayerCount>=2,fpsLayerCount>=2);})&&acquired==S_OK) {
         // acquire validates the provider on the producer boundary; its table
         // callbacks and all following ownership belong to the XR owner.
         frameGeneration.bindOwner();

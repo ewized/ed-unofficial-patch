@@ -38,12 +38,13 @@ class NativeFgClient final {
     // Generation. Destruction without a proved close must not drop GPU pins.
     if(importPins_.pending())std::terminate();
   }
-  HRESULT acquire(HMODULE provider,ID3D11Device* game,uint64_t generation,bool independentUi=false) {
+  HRESULT acquire(HMODULE provider,ID3D11Device* game,uint64_t generation,bool independentUi=false,bool transparentUi=false) {
     if(table_.context)return E_PENDING;
-    if(!provider||!game||!generation)return E_INVALIDARG;
+    if(!provider||!game||!generation||(transparentUi&&!independentUi))return E_INVALIDARG;
     auto entry=GetProcAddress(provider,"edvrAcquireNativeFrameGeneration");
     if(!owned(provider,entry))return E_NOINTERFACE;
-    EdvrFgRequest request{sizeof(request),independentUi?EDVR_NATIVE_FRAME_GENERATION_VERSION_2:EDVR_NATIVE_FRAME_GENERATION_VERSION_1,game,generation};
+    EdvrFgRequest request{sizeof(request),transparentUi?EDVR_NATIVE_FRAME_GENERATION_VERSION_3:
+      independentUi?EDVR_NATIVE_FRAME_GENERATION_VERSION_2:EDVR_NATIVE_FRAME_GENERATION_VERSION_1,game,generation};
     EdvrFgTable candidate{sizeof(candidate),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
     const HRESULT hr=reinterpret_cast<EdvrAcquireNativeFrameGeneration>(entry)(&request,&candidate);
     if(hr!=S_OK)return FAILED(hr)?hr:E_NOINTERFACE;
@@ -51,11 +52,12 @@ class NativeFgClient final {
        !owned(provider,candidate.getStatus)||!owned(provider,candidate.beginSource)||!owned(provider,candidate.poll)||
        !owned(provider,candidate.retain)||!owned(provider,candidate.release)||!owned(provider,candidate.retire)||
        !owned(provider,candidate.discard)||!owned(provider,candidate.invalidate)||!owned(provider,candidate.close))return E_NOINTERFACE;
-    table_=candidate;independentUi_=independentUi;owner_=std::this_thread::get_id();return S_OK;
+    table_=candidate;independentUi_=independentUi;transparentUi_=transparentUi;owner_=std::this_thread::get_id();return S_OK;
   }
   bool acquired()const{return table_.context!=nullptr;}
   bool healthy()const{return !quarantined_;}
   bool independentUiProjection()const{return table_.context&&independentUi_;}
+  bool transparentUiProjection()const{return table_.context&&transparentUi_;}
   // Acquisition itself runs through the trusted producer rendezvous. The
   // host transfers the otherwise-unused CPU table to its one XR owner once.
   void bindOwner(){if(!device_&&!pending_.token)owner_=std::this_thread::get_id();}
@@ -122,7 +124,7 @@ class NativeFgClient final {
        now-b.currentPoseDisplayTime>500000000||b.currentPoseDisplayTime-now>500000000||
        (b.generatedCount&&(b.previousPoseDisplayTime<=0||b.previousPoseDisplayTime>=b.currentPoseDisplayTime))||
        !validViews(b.currentViews)|| (b.generatedCount&&!validViews(b.previousViews))||
-       !fgpresentation::validUiFlags(b.uiFlags,independentUi_,b.generatedCount!=0)||b.reserved||
+       !fgpresentation::validUiFlags(b.uiFlags,independentUi_,b.generatedCount!=0,transparentUi_)||b.reserved||
        (b.uiFlags&&(!b.generatedCount||!b.uiTextures[0]||!b.uiTextures[1]))||
        (b.uiFlags&&(!b.nativeWorldTextures[0]||!b.nativeWorldTextures[1]))||
        (!b.uiFlags&&(b.uiTextures[0]||b.uiTextures[1]||b.nativeWorldTextures[0]||b.nativeWorldTextures[1])))return discardPending(E_INVALIDARG);
@@ -264,7 +266,7 @@ class NativeFgClient final {
     images_.nativeUi.shutdown();
     images_.nativeWorld.shutdown();
     importCache_.clear();
-    table_={};independentUi_=false;device5_.Reset();context4_.Reset();retired_.Reset();context_.Reset();device_.Reset();
+    table_={};independentUi_=false;transparentUi_=false;device5_.Reset();context4_.Reset();retired_.Reset();context_.Reset();device_.Reset();
     if(retiredHandle_){CloseHandle(retiredHandle_);retiredHandle_=nullptr;}return S_OK;
   }
  private:
@@ -356,7 +358,7 @@ class NativeFgClient final {
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
   Microsoft::WRL::ComPtr<ID3D11Fence> retired_;
   HANDLE retiredHandle_=nullptr;uint64_t retiredValue_=0;bool quarantined_=false,closing_=false;
-  bool notedBatch_=false,notedGenerated_=false,independentUi_=false;
+  bool notedBatch_=false,notedGenerated_=false,independentUi_=false,transparentUi_=false;
   NativeFgImportPins<Microsoft::WRL::ComPtr<IUnknown>> importPins_;
   ImportCache importCache_;
 };

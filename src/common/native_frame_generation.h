@@ -10,6 +10,9 @@
 // table, source and status still use version 1. Version 2 promises that the
 // XR owner can present native HUD coverage in its own stereo projection.
 #define EDVR_NATIVE_FRAME_GENERATION_VERSION_2 2u
+// Request 3 additionally accepts HUD-only RGBA, without a copied native-world
+// background. Colored multiply retains the complete native presentation.
+#define EDVR_NATIVE_FRAME_GENERATION_VERSION_3 3u
 #define EDVR_FG_MAX_PHASES edvr::kNativeFgMaxMultiplier
 #define EDVR_FG_BATCH_VERSION_2 2u
 #define EDVR_FG_BATCH_VERSION_3 3u
@@ -17,6 +20,7 @@
 #define EDVR_FG_BATCH_VERSION_5 5u
 #define EDVR_FG_UI_NATIVE_COVERAGE 1u
 #define EDVR_FG_UI_NATIVE_PROJECTION 2u
+#define EDVR_FG_UI_NATIVE_ALPHA_PROJECTION 4u
 // Camera guides failed validation. This wire value is shared by the provider
 // and the XR owner's native-only handoff.
 #define EDVR_FG_CAMERA_REFUSAL 5u
@@ -81,6 +85,8 @@ struct EdvrFgBatch {
   // Native HUD coverage, including its translucent backing, stays separate at
   // currentViews. NATIVE_COVERAGE uses the legacy same-center compositor;
   // NATIVE_PROJECTION requires a negotiated, independent stereo XR layer.
+  // NATIVE_ALPHA_PROJECTION requires request 3 and carries only native HUD
+  // color/opacity. It never contains the native scene beneath translucent UI.
   // Every generated batch requires coverage, including transparent HUD.
   // Generated textures contain world only.
   // Native phase0 retains its original complete image for safe fallback.

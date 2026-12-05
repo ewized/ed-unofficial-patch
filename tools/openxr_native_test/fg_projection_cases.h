@@ -88,7 +88,7 @@ namespace edvr::openxr::test {
 template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Device* device,ID3D11DeviceContext* context) {
   using Microsoft::WRL::ComPtr;
   using namespace fgbootstrap_fixture;
-  constexpr unsigned maxPhases=6,uiRole=2*maxPhases,worldRole=uiRole+2,resourceCount=worldRole+2;
+  constexpr unsigned maxPhases=6,uiRole=2*maxPhases,worldRole=uiRole+2,alphaUiRole=worldRole+2,resourceCount=alphaUiRole+2;
   // Match the publisher's D3D12 shared-resource/fence contract. Keyed D3D11
   // resources have a different ownership protocol and cannot stand in for it.
   struct Module {HMODULE value;~Module(){if(value)FreeLibrary(value);}} module{
@@ -125,12 +125,14 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
   void* mapped=nullptr;const D3D12_RANGE noRead{0,0};
   if(shared)shared=SUCCEEDED(upload->Map(0,&noRead,&mapped))&&mapped;
   constexpr uint32_t hudColors[2]={0xff0080ff,0xff00ff00};
+  constexpr uint32_t alphaHudColors[2]={0x800080ff,0x4000ff00};
   const auto worldColor=[](unsigned phase,unsigned eye){return 0xff302010u+phase*0x00040302u+eye*0x000a0503u;};
   for(unsigned role=0;role<resourceCount&&shared;++role) {
     const unsigned eye=role%2,phase=role/2;uint32_t pixels[16]{};
     if(role<uiRole)for(auto& value:pixels)value=worldColor(phase,eye);
-    if(role>=worldRole)for(auto& value:pixels)value=worldColor(0,eye);
+    if(role>=worldRole&&role<alphaUiRole)for(auto& value:pixels)value=worldColor(0,eye);
     if(role==eye||role==uiRole+eye)pixels[5]=hudColors[eye];
+    if(role==alphaUiRole+eye)pixels[5]=alphaHudColors[eye];
     for(unsigned row=0;row<4;++row)std::memcpy(static_cast<char*>(mapped)+role*1024+row*256,pixels+row*4,16);
     D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=desc.Height=4;
@@ -168,27 +170,30 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
     check(fgprojection_fixture::texturePixel(sources[2].Get(),1,1)==worldColor(1,0)&&
       fgprojection_fixture::texturePixel(sources[uiRole].Get(),1,1)==hudColors[0],
       "FG projection: immutable provider pixels are initialized before import or rendering");
-    {
+    for(bool transparent:{false,true}) {
       const Dispatch frameApi{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
         launch_fixture::wait,launch_fixture::beginFrame,fgprojection_fixture::end};
       launch_fixture::Fixture fixture(false,&frameApi);auto& h=fixture.host;
-      provider={};provider.allowed=true;provider.rejectRequest2=true;
-      check(h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true)==E_NOINTERFACE&&
-        provider.requestVersion==2&&!h.frameGeneration.acquired(),"FG projection: rejected request2 never silently acquires request1");
-      provider.rejectRequest2=false;
-      const bool acquired=h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true)==S_OK;
-      check(acquired&&provider.requestVersion==2&&h.frameGeneration.independentUiProjection(),"FG projection: request2 negotiates while table/status/source stay version1");
+      provider={};provider.allowed=true;provider.rejectRequest2=!transparent;provider.rejectRequest3=transparent;
+      const unsigned requestVersion=transparent?3u:2u;
+      check(h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true,transparent)==E_NOINTERFACE&&
+        provider.requestVersion==requestVersion&&!h.frameGeneration.acquired(),"FG projection: rejected request2/3 never silently acquires an older HUD contract");
+      provider.rejectRequest2=provider.rejectRequest3=false;
+      const bool acquired=h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration,true,transparent)==S_OK;
+      check(acquired&&provider.requestVersion==requestVersion&&h.frameGeneration.independentUiProjection()&&
+        h.frameGeneration.transparentUiProjection()==transparent,"FG projection: request2/3 negotiates immutable HUD semantics while table/status/source stay version1");
       if(!acquired)continue;
       fixture.fake.shouldRender=true;
       check(fixture.initialized,"FG projection: real boundary dispatch");
       for(auto& view:h.sizes){view={XR_TYPE_VIEW_CONFIGURATION_VIEW};view.recommendedImageRectWidth=view.recommendedImageRectHeight=4;
         view.maxImageRectWidth=view.maxImageRectHeight=4;view.maxSwapchainSampleCount=1;}
       const auto api=fgprojection_fixture::dispatch();h.fpsLayerCount=2;h.fgUiProjectionAttempted=true;
+      const auto initialCreates=runtime.creates;
       const bool initialized=h.stereo.initialize(api,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
         h.fgUiStereo.initialize(api,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
         h.frameGeneration.initializeConsumer(device,context)==S_OK;
       h.fgUiProjectionReady=initialized;
-      check(initialized&&runtime.creates==4,"FG projection: independent renderer owns exactly two additional reusable swapchains");
+      check(initialized&&runtime.creates==initialCreates+4,"FG projection: independent renderer owns exactly two additional reusable swapchains");
       if(!initialized){h.frameGeneration.close(2000);continue;}
       ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC adapterDesc{};
       check(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))&&SUCCEEDED(dxgi->GetAdapter(&adapter))&&
@@ -208,17 +213,18 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
         b.previousSequence=70;b.currentSequence=71;b.currentPoseDisplayTime=1000000000;b.previousPoseDisplayTime=b.currentPoseDisplayTime-10*multiplier;
         b.multiplier=multiplier;b.generatedCount=multiplier-1;b.phaseMask=edvrFgFullPhaseMask(multiplier);
         b.width=b.height=4;b.format=DXGI_FORMAT_R8G8B8A8_UNORM;b.readyFence=readyHandle;b.readyValue=1;
-        b.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;b.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;b.uiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
+        b.adapterLuidLow=adapterDesc.AdapterLuid.LowPart;b.adapterLuidHigh=adapterDesc.AdapterLuid.HighPart;
+        b.uiFlags=transparent?EDVR_FG_UI_NATIVE_ALPHA_PROJECTION:EDVR_FG_UI_NATIVE_PROJECTION;
         for(unsigned eye=0;eye<2;++eye) {
           auto& a=b.previousViews[eye];auto& z=b.currentViews[eye];a.orientation[3]=z.orientation[3]=1;
           a.position[0]=eye?.032f:-.032f;z.position[0]=a.position[0]+.025f;
           a.fov[0]=z.fov[0]=-.7f;a.fov[1]=z.fov[1]=.8f;a.fov[2]=z.fov[2]=.6f;a.fov[3]=z.fov[3]=-.65f;
           for(unsigned phase=0;phase<multiplier;++phase)b.textures[phase][eye]=handles[2*phase+eye];
-          b.uiTextures[eye]=handles[uiRole+eye];b.nativeWorldTextures[eye]=handles[worldRole+eye];
+          b.uiTextures[eye]=handles[(transparent?alphaUiRole:uiRole)+eye];b.nativeWorldTextures[eye]=handles[worldRole+eye];
         }
         provider.taken=false;std::optional<EdvrFgBatch> behind;const auto now=b.currentPoseDisplayTime+(2*multiplier-1)*10;
         check(h.frameGeneration.poll(epoch.generation,epoch.reference,epoch.config,multiplier,4,4,now,epoch.history,70,behind)==S_OK&&
-          storage.ready&&storage.metadata.uiFlags==EDVR_FG_UI_NATIVE_PROJECTION,"FG projection: negotiated importer accepts complete flag2 batch");
+          storage.ready&&storage.metadata.uiFlags==b.uiFlags,"FG projection: negotiated importer accepts its complete flag2/4 batch");
         if(!storage.ready)continue;
         h.fgBootstrap.clear();h.fgBootstrap.sync(epoch);h.fgDisplayedSequence=70;EdvrFgStatus status{};status.historyGeneration=3;
         check(h.fgPrepareImages(status,now,10,true)==fghandoff::Images::Generated&&storage.next==multiplier-1,
@@ -238,16 +244,17 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
           const auto worldPixel=fgprojection_fixture::pixel(world.views[eye].subImage.swapchain,1,1);
           const auto hudPixel=fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,1,1);
           const auto transparentPixel=fgprojection_fixture::pixel(ui.views[eye].subImage.swapchain,0,0);
-          if(worldPixel!=worldColor(multiplier-1,eye)||hudPixel!=hudColors[eye]||transparentPixel!=0) {
+          const auto expectedHud=transparent?alphaHudColors[eye]:hudColors[eye];
+          if(worldPixel!=worldColor(multiplier-1,eye)||hudPixel!=expectedHud||transparentPixel!=0) {
             std::printf("FG projection pixels unorm=%u multiplier=%u eye=%u world=%08x expected=%08x hud=%08x expected=%08x transparent=%08x\n",
-              unsigned(unorm),multiplier,eye,worldPixel,worldColor(multiplier-1,eye),hudPixel,hudColors[eye],transparentPixel);
+              unsigned(unorm),multiplier,eye,worldPixel,worldColor(multiplier-1,eye),hudPixel,expectedHud,transparentPixel);
             std::printf("FG projection inputs source_world=%08x source_hud=%08x imported_world=%08x imported_hud=%08x\n",
               fgprojection_fixture::texturePixel(sources[2*(multiplier-1)+eye].Get(),1,1),
               fgprojection_fixture::texturePixel(sources[uiRole+eye].Get(),1,1),
               fgprojection_fixture::texturePixel(storage.phases[multiplier-1].texture(vr::EVREye(eye)),1,1),
               fgprojection_fixture::texturePixel(storage.nativeUi.texture(vr::EVREye(eye)),1,1));
           }
-          check(worldPixel==worldColor(multiplier-1,eye)&&hudPixel==hudColors[eye]&&transparentPixel==0,
+          check(worldPixel==worldColor(multiplier-1,eye)&&hudPixel==expectedHud&&transparentPixel==0,
             "FG projection: actual world pixels remain HUD-free; native HUD and transparent alpha exist before End");
         }
         fixture.fake.frameTime=now;
@@ -267,12 +274,12 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
         check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native)==XR_SUCCESS&&runtime.lastLayers==1,
           "FG projection: setup refusal submits one complete native projection");
         retire();h.fgUiProjectionReady=true;
-        check(h.fgRenderPrepared(0,world,hasUi,&ui)==XR_SUCCESS&&hasUi&&ui.viewCount==2&&
-          fgprojection_fixture::pixel(world.views[0].subImage.swapchain,1,1)==worldColor(0,0),
-          "FG projection: native endpoint keeps the same split topology as generated phases");
+        check(h.fgRenderPrepared(0,world,hasUi,&ui)==XR_SUCCESS&&!hasUi&&!ui.viewCount&&
+          fgprojection_fixture::pixel(world.views[0].subImage.swapchain,1,1)==hudColors[0],
+          "FG projection: native endpoint preserves its complete original pixels in one projection");
         fixture.fake.frameTime+=10;
-        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native,nullptr,&ui)==XR_SUCCESS&&runtime.lastLayers==2,
-          "FG projection: complete native B split pair uses the same two-layer ordering");
+        check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Native)==XR_SUCCESS&&runtime.lastLayers==1,
+          "FG projection: native endpoint submits once without an additional world-bearing HUD layer");
         retire();
         const bool retained=SUCCEEDED(h.fgFallback.initialize(device))&&SUCCEEDED(h.fgWorldFallback.initialize(device))&&
           SUCCEEDED(h.fgUiFallback.initialize(device))&&storage.phases[0].exchangeBuffers(h.fgFallback)&&
@@ -282,17 +289,19 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
           h.fgSplitFallbackValid=true;h.fgFallbackUiFlags=EDVR_FG_UI_NATIVE_PROJECTION;
           h.fgFallbackTime=storage.metadata.currentPoseDisplayTime;
           for(unsigned eye=0;eye<2;++eye)h.fgFallbackViews[eye]=fgschedule::view(storage.metadata.currentViews[eye],storage.metadata.currentViews[eye],1.f);
-          check(h.fgRenderFallback(world,ui,hasUi)==XR_SUCCESS&&hasUi&&
-            fgprojection_fixture::pixel(ui.views[1].subImage.swapchain,1,1)==hudColors[1]&&
-            ui.views[1].pose.position.x==h.fgFallbackViews[1].pose.position.x,
-            "FG projection: repeated native uses retained HUD pixels and its matching B pose");
+          check(h.fgRenderFallback(world,ui,hasUi)==XR_SUCCESS&&!hasUi&&!ui.viewCount&&
+            fgprojection_fixture::pixel(world.views[1].subImage.swapchain,1,1)==hudColors[1]&&
+            world.views[1].pose.position.x==h.fgFallbackViews[1].pose.position.x,
+            "FG projection: repeated native preserves complete original HUD/world pixels and B pose");
           fixture.fake.frameTime+=10;
-          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated,nullptr,&ui)==XR_SUCCESS&&runtime.lastLayers==2,
-            "FG projection: repeat is one frame containing the same native stereo pair");
+          check(h.boundary.waitAndBegin()==XR_SUCCESS&&h.fgEndPrepared(&world,NativePresentationKind::Repeated)==XR_SUCCESS&&runtime.lastLayers==1,
+            "FG projection: repeat submits the complete native stereo pair in one projection");
           retire();
           // Exercise the already-supported three-header boundary without a
           // settings/menu provider: the optional quad follows both projections.
           h.fpsLayerCount=3;
+          check(h.fgRenderProjectionPair(h.fgFallbackViews,h.fgWorldFallback,h.fgFallbackViews,h.fgUiFallback,world,ui)==XR_SUCCESS,
+            "FG projection: explicit generated-layer fixture prepares both projections for the FPS budget check");
           XrCompositionLayerQuad fps{XR_TYPE_COMPOSITION_LAYER_QUAD};fps.space=h.view;fps.pose.orientation.w=1;
           fps.size={1,1};fps.subImage=ui.views[0].subImage;
           fixture.fake.frameTime+=10;
@@ -315,7 +324,7 @@ template<class Check> void runFgIndependentProjectionCases(Check check,ID3D11Dev
           }
           // A timeout after left HUD submission cannot publish half a stereo
           // pair or abandon the GPU-read owner. Close this slot empty once.
-          runtime.failWait=3;const auto ends=runtime.ends;const auto* retainedUi=h.fgUiFallback.texture(vr::Eye_Left);
+          runtime.failWait=initialCreates+3;const auto ends=runtime.ends;const auto* retainedUi=h.fgUiFallback.texture(vr::Eye_Left);
           check(h.fgRenderProjectionPair(h.fgFallbackViews,h.fgWorldFallback,h.fgFallbackViews,h.fgUiFallback,world,ui)==XR_TIMEOUT_EXPIRED&&
             h.fgUiStereo.needsGpuDrain()&&h.fgUiFallback.texture(vr::Eye_Left)==retainedUi&&runtime.ends==ends,
             "FG projection: partial HUD failure retains pixels/read ownership and submits no partial End");

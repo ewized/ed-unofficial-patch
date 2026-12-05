@@ -31,19 +31,22 @@ template<class Check> void runFgHudSamplingCases(Check check) {
     "old native combined/generated split topology reproduces a quarter-linear edge pulse");
 
   const auto native=select(0,true,false);
-  check(native.separateUi&&native.nativeWorld,
-    "native phase uses separate UI over raw native world, never a second copy over composited UI");
+  check(!native.separateUi&&!native.nativeWorld,
+    "native phase selects its complete original image, with no secondary HUD projection");
   for(unsigned phase=1;phase<kNativeFgMaxMultiplier;++phase) {
     const auto generated=select(phase,true,false);
     check(generated.separateUi&&!generated.nativeWorld,
       "every generated phase uses separate UI over its generated world");
     for(double offset:offsets) {
-      check(equal(presented(0,native,offset),presented(phase,generated,offset)),
-        "equal native/generated world, content and pose have no topology-driven sampling pulse");
+      check(equal(presented(0,native,offset),sample(nativeComposite,offset))&&
+        equal(presented(phase,generated,offset),split(sample(world,offset),offset)),
+        "native fallback preserves original filtering; generated world receives one native HUD overlay");
     }
   }
-  check(equal(presented(0,native,.5),.75)&&!equal(presented(0,native,.5),oldNative),
-    "consistent split filtering still differs from legacy combined filtering at the edge");
+  check(equal(presented(0,native,.5),oldNative)&&equal(presented(0,native,.5),1.),
+    "native fallback retains the original white edge instead of replacing its translucent backing");
+  check(equal(presented(1,select(1,true,false),.5),.75),
+    "independent generated HUD filtering remains distinguishable from native combined filtering");
 
   for(unsigned phase=0;phase<kNativeFgMaxMultiplier;++phase) {
     const auto missing=select(phase,false,false);

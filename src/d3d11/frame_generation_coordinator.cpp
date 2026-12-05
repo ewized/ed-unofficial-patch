@@ -213,13 +213,14 @@ struct QualificationRoute {
 enum class TemporalSupport : uint8_t { Awaiting, Supported, Unsupported };
 struct Coordinator {
     Coordinator(ID3D11Device* gameDevice, uint64_t sessionGeneration, bool recomposeUi = false,
-        bool independentUiProjection = false)
+        bool independentUiProjection = false, bool transparentUiProjection = false)
         : device(gameDevice), generation(sessionGeneration), recomposeUi(recomposeUi),
-          independentUiProjection(independentUiProjection) {}
+          independentUiProjection(independentUiProjection), transparentUiProjection(transparentUiProjection) {}
     ID3D11Device* const device; // Immutable identity; host owns its lifetime through close.
     const uint64_t generation;
     const bool recomposeUi;
     const bool independentUiProjection;
+    const bool transparentUiProjection;
     std::atomic<bool> closed{false}, workerStarted{false};
     std::atomic<bool> capabilityRunning{false};
     std::atomic<uint64_t> capabilityRetryAfter{0};
@@ -681,7 +682,7 @@ void waitForWorkerActivity(Coordinator& c, std::unique_lock<std::mutex>& lock,
     if (retiring) c.wake.wait_for(lock, std::chrono::milliseconds(2), changed);
     else c.wake.wait(lock, changed);
 }
-enum class EvaluationRoute { Seed, Interpolate, NativeCoverage };
+enum class EvaluationRoute { Seed, Interpolate, NativeCoverage, NativeBlend };
 
 bool requiresNativeOutput(EvaluationRoute route,const FrameGenerationNgxTicket& ticket) noexcept {
     return route!=EvaluationRoute::Interpolate||ticket.historyResetReasons!=0;
@@ -706,6 +707,9 @@ FrameGenerationNgxTicket evaluateSource(Backend& backend,FrameGenerationNgxInput
             return {}; // No NGX commands or reads were submitted for this pair.
         }
     }
+    // A scalar XR alpha cannot encode the game's colored multiply. Preserve
+    // the exact complete native frame while still feeding world-only history.
+    if(source.transparentUiProjection&&(ui[0].useMult||ui[1].useMult))route=EvaluationRoute::NativeBlend;
     return backend.submit(input);
 }
 void worker(Coordinator* c) noexcept {
@@ -1339,7 +1343,8 @@ bool nativeFgStatusSnapshot(EdvrFgStatus* out) noexcept {
 HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexcept {
     if (!request || !table || request->size != sizeof(*request) ||
         (request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_1 &&
-         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_2) || !request->gameDevice ||
+         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_2 &&
+         request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_3) || !request->gameDevice ||
         !request->generation || table->size != sizeof(*table) || table->version != 1) return E_INVALIDARG;
     try {
         std::lock_guard<std::mutex> lock(acquireMutex);
@@ -1352,7 +1357,8 @@ HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexce
         // NGX and are composed afterward, including at 2x. The retired process
         // override cannot select a different composition path.
         auto* c = new Coordinator(request->gameDevice, request->generation, false,
-            request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_2);
+            request->version >= EDVR_NATIVE_FRAME_GENERATION_VERSION_2,
+            request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_3);
         contexts[contextCount++].store(c, std::memory_order_release); current.store(c, std::memory_order_release);
         *table = {}; table->size = sizeof(*table); table->version = 1; table->context = c;
         table->getStatus = status; table->beginSource = beginSource; table->poll = poll;
@@ -1542,6 +1548,7 @@ void nativeFgBeforeTemporalEye(uint64_t sequence, unsigned eye, ID3D11Texture2D*
                 c->capture.reflexProof = proof;
                 c->capture.source.historyGeneration = c->captureHistory; c->capture.source.multiplier = requested.load();
                 c->capture.source.independentUiProjection = c->independentUiProjection;
+                c->capture.source.transparentUiProjection = c->transparentUiProjection;
                 c->observedAdjacent = haveExactPrevious && c->metadataHistory == c->captureHistory &&
                     c->metadataSequence == c->previousSource.sequence;
                 c->metadataSequence = sequence; c->metadataHistory = c->captureHistory;
@@ -2089,6 +2096,17 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
             evaluateSource(recorder,input,pair,ui,true,route);
             check(route==EvaluationRoute::Interpolate && recorder.count==before+1 && !recorder.lastHadUi);
         }
+        pair.transparentUiProjection=true;
+        for(unsigned multipliedEye:{0u,1u}) {
+            ui[multipliedEye].useMult=true;
+            const auto before=recorder.count;
+            const auto blend=evaluateSource(recorder,input,pair,ui,true,route);
+            check(route==EvaluationRoute::NativeBlend&&requiresNativeOutput(route,blend)&&
+                recorder.count==before+1&&!recorder.lastHadUi);
+            ui[multipliedEye].useMult=false;
+        }
+        evaluateSource(recorder,input,pair,ui,true,route);
+        check(route==EvaluationRoute::Interpolate&&!recorder.lastHadUi);
     }
     NativeFgGuides guide;
     guide.width = 2133; guide.height = 1600;
@@ -2484,6 +2502,15 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         check(independent.close(independent.context)==S_OK);
     }
     request.version=3;
+    independent={sizeof(independent),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
+    const bool transparentAcquired=nativeFgAcquire(&request,&independent)==S_OK;
+    check(transparentAcquired);
+    if(transparentAcquired) {
+        const auto* negotiated=identify(independent.context);
+        check(negotiated&&negotiated->independentUiProjection&&negotiated->transparentUiProjection&&!negotiated->recomposeUi);
+        check(independent.close(independent.context)==S_OK);
+    }
+    request.version=4;
     independent={sizeof(independent),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
     check(nativeFgAcquire(&request,&independent)==E_INVALIDARG && !independent.context);
     if (checksOut) *checksOut = checks;

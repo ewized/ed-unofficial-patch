@@ -533,6 +533,13 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         if (!backend.lease && backend.uiRecomposed) {
             data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
         }
+        if (generated && source.transparentUiProjection &&
+            (!source.independentUiProjection || ui[0].useMult || ui[1].useMult)) {
+            // Scalar alpha cannot represent colored multiply. Refuse before
+            // allocating a slot or recording/queueing output work; the caller
+            // may still publish the exact native endpoint with nativeOnly.
+            data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
+        }
         if (!belongs(data.device.Get(), input->producerFence()) || !input->producerValue()) {
             data.fail(FrameGenerationOutputFailure::InvalidArgument, E_INVALIDARG, false); return ticket;
         }
@@ -561,7 +568,8 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         slot.consumerFence.Reset(); slot.consumerValue = 0; slot.timeoutMs = data.timeoutMs;
         data.metadata(slot, source, generated);
         if(separateUi){
-            slot.batch.uiFlags=source.independentUiProjection?EDVR_FG_UI_NATIVE_PROJECTION:EDVR_FG_UI_NATIVE_COVERAGE;
+            slot.batch.uiFlags=source.transparentUiProjection?EDVR_FG_UI_NATIVE_ALPHA_PROJECTION:
+                source.independentUiProjection?EDVR_FG_UI_NATIVE_PROJECTION:EDVR_FG_UI_NATIVE_COVERAGE;
             for(unsigned eye=0;eye<2;++eye){
                 slot.batch.uiTextures[eye]=slot.images[kUiImage][eye].handle;
                 slot.batch.nativeWorldTextures[eye]=slot.images[kNativeWorldImage][eye].handle;
@@ -580,7 +588,8 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
                 data.composite(slot,slot.inputs[e][0].Get(),kNativeWorldImage,e,worldOnly,D3D12_RESOURCE_STATE_COMMON);
                 auto coverage=ui[e];coverage.empty=false;
                 if(ui[e].empty)coverage.useMult=false; // emptyUi is exact (0,0,0,1)
-                data.composite(slot,slot.inputs[e][0].Get(),kUiImage,e,coverage,D3D12_RESOURCE_STATE_COMMON,2);
+                data.composite(slot,slot.inputs[e][0].Get(),kUiImage,e,coverage,D3D12_RESOURCE_STATE_COMMON,
+                    source.transparentUiProjection?3u:2u);
             }
             if (!ui[e].empty||separateUi) for (unsigned i = 1; i < 3; ++i)
                 transition(list, slot.inputs[e][i].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);

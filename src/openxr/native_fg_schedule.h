@@ -26,7 +26,7 @@ inline XrVector3f position(const EdvrFgView& a,const EdvrFgView& b,float fractio
 inline bool coverageFits(const EdvrFgBatch& batch,unsigned phase,bool independentUi=false) {
   if(!phase)return true;
   if(!nativeFgFixedMultiplier(batch.multiplier)||phase>=batch.multiplier)return false;
-  if(batch.uiFlags==EDVR_FG_UI_NATIVE_PROJECTION)return independentUi;
+  if(batch.uiFlags==EDVR_FG_UI_NATIVE_PROJECTION||batch.uiFlags==EDVR_FG_UI_NATIVE_ALPHA_PROJECTION)return independentUi;
   return !batch.uiFlags||(batch.uiFlags==EDVR_FG_UI_NATIVE_COVERAGE&&
     fg_coverage::fits(batch.previousViews,batch.currentViews,batch.multiplier,phase));
 }

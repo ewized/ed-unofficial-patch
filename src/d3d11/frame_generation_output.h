@@ -17,6 +17,10 @@ struct FrameGenerationOutputSource {
     // Negotiated by the coordinator: XR presents HUD at current native views
     // in its own projection, independently of generated world-phase views.
     bool independentUiProjection = false;
+    // Request v3 exports only native HUD color and opacity, never world
+    // backing. Requires independent projection and no colored multiply for
+    // generated output; native-only fallback keeps the original composite.
+    bool transparentUiProjection = false;
 };
 enum class FrameGenerationOutputFailure : uint32_t {
     None, Off, NotInitialized, WrongThread, InvalidArgument, InvalidMetadata,
@@ -85,6 +89,10 @@ public:
     // separate native HUD coverage for later composition by the runtime.
     // A negotiated independentUiProjection marks the HUD for its own native
     // projection; the default keeps legacy coverage composition.
+    // transparentUiProjection exports layer RGB and 1-transmittance without
+    // world backing. The stored-space game blend differs from linear XR
+    // blending, so this contract preserves native HUD pixels, not exact final
+    // composite colors. Generated multiply HUDs fail before GPU publication.
     // The complete native endpoint retains its HUD for safe fallback.
     FrameGenerationOutputTicket submit(const std::shared_ptr<FrameGenerationInteropLease>&,
         const FrameGenerationNgxTicket&, const FrameGenerationOutputUi (&)[2],

@@ -82,16 +82,39 @@ Pixel world(unsigned phase, unsigned eye, unsigned x, unsigned y) {
         static_cast<unsigned char>(60 + phase * 5 + y % 8), static_cast<unsigned char>(173 + eye * 24)};
 }
 constexpr Pixel emptyLayer{0, 0, 0, 255}, emptyMultiply{255, 255, 255, 255};
+constexpr unsigned firstAlphaRoute = 18;
+bool alphaRoute(unsigned route) { return route >= firstAlphaRoute; }
+bool alphaWorldVariant(unsigned route) { return route < 24 && alphaRoute(route) && route % 2 != 0; }
+Pixel nativeWorld(unsigned route, unsigned eye, unsigned x, unsigned y) {
+    auto pixel = world(alphaWorldVariant(route) ? 8 : 0, eye, x, y);
+    if (alphaWorldVariant(route)) pixel[3] = static_cast<unsigned char>(29 + eye * 19);
+    return pixel;
+}
+bool emptyHud(unsigned route, unsigned eye) {
+    return route == 11 || route == 24 || (route == 4 && eye == 1);
+}
 // Cover a supersampled HUD with multiply on the left, an empty right eye,
 // then a supersampled HUD with a scene-sized neutral multiply on the right.
 bool supersampledHud(unsigned route, unsigned eye) {
-    return (route == 4 && eye == 0) || (route == 5 && eye == 1);
+    return (route == 4 && eye == 0) || (route == 5 && eye == 1) ||
+        ((route == 18 || route == 19) && eye == 0) ||
+        ((route == 20 || route == 21) && eye == 1) || route == 22 || route == 23;
 }
 unsigned hudBoundary(bool supersampled) { return supersampled ? supersampledHudEdge : hudEdge; }
 Pixel layer(unsigned eye, unsigned x, unsigned y, bool supersampled) {
     if (x < hudBoundary(supersampled)) return emptyLayer;
     return Pixel{static_cast<unsigned char>(12 + eye * 8 + x % 8), static_cast<unsigned char>(5 + y % 4),
         static_cast<unsigned char>(3 + eye), static_cast<unsigned char>(128 + eye * 16)};
+}
+Pixel hudLayer(unsigned route, unsigned eye, unsigned x, unsigned y, bool supersampled) {
+    auto pixel = layer(eye, x, y, supersampled);
+    if (alphaRoute(route) && x >= hudBoundary(supersampled)) {
+        // Independently exercise opacity, translucency, and additive color.
+        // Alpha stores transmittance: additive pixels retain RGB at alpha 1.
+        constexpr unsigned char transmittance[] = {128, 0, 255, 64};
+        pixel[3] = transmittance[(y / 4) % 4];
+    }
+    return pixel;
 }
 Pixel multiply(unsigned eye) { return Pixel{static_cast<unsigned char>(128 + eye * 32), 255, 64, 255}; }
 Pixel multiplyAt(unsigned eye, unsigned x, bool supersampled) {
@@ -370,17 +393,19 @@ void run() {
     while (syntheticReady->GetCompletedValue() < 1 && GetTickCount64() - syntheticStart < 3000) Sleep(1);
     check(syntheticReady->GetCompletedValue() == 1, "synthetic inputs ready before admission stub");
     uint64_t previousAllocation=0;
-    for (unsigned route = 0; route < 18; ++route) {
+    std::array<std::vector<Pixel>, 2> alphaBaseline[3];
+    for (unsigned route = 0; route < 27; ++route) {
         const uint64_t sequence = route + 2;
-        admission = route == 1 ? FrameGenerationNgxCompletion::Suppressed :
+        admission = route == 1 || route == 26 ? FrameGenerationNgxCompletion::Suppressed :
             route == 2 ? FrameGenerationNgxCompletion::FailedEvaluation :
             route == 9 ? FrameGenerationNgxCompletion::Stale : FrameGenerationNgxCompletion::Ready;
-        const unsigned multiplier = route == 12 || route == 14 || route == 16 ? 5 :
+        const unsigned multiplier = alphaRoute(route) ? (route < 24 ? (route < 20 ? 2 : route < 22 ? 5 : 6) : route == 24 ? 2 : 6) :
+            route == 12 || route == 14 || route == 16 ? 5 :
             route == 13 || route == 15 || route == 17 ? 6 : route == 5 ? 3 : route >= 6 ? 4 : route >= 3 ? 2 : 4;
-        const bool nativeOnly=route==0||route==8||route==17;
+        const bool nativeOnly=route==0||route==8||route==17||route==25;
         const bool recomposed = route == 10;
         const bool translated = route >= 14;
-        const bool independentUiProjection = route == 14 || route == 15 || route == 17;
+        const bool independentUiProjection = route == 14 || route == 15 || route == 17 || alphaRoute(route);
         Gate producerGate;
         ComPtr<ID3D11Fence> producerGate11;
         Handle producerGateHandle;
@@ -395,19 +420,20 @@ void run() {
         check(interop.begin(runtime.producerContext.Get(), sequence, 1), "begin immutable stereo source");
         std::array<std::array<ComPtr<ID3D11Texture2D>, 5>, 2> sources;
         for (unsigned e = 0; e < 2; ++e) {
-            const bool supersampled = supersampledHud(route, e), empty = route == 11 || (route == 4 && e == 1);
+            const bool supersampled = supersampledHud(route, e), empty = emptyHud(route, e);
             const unsigned hudWidth = supersampled ? supersampledWidth : width;
             const unsigned hudHeight = supersampled ? supersampledHeight : height;
-            const unsigned multWidth = e == 0 ? hudWidth : width;
-            const unsigned multHeight = e == 0 ? hudHeight : height;
+            const unsigned multWidth = e == 0 && !alphaRoute(route) ? hudWidth : width;
+            const unsigned multHeight = e == 0 && !alphaRoute(route) ? hudHeight : height;
             std::vector<Pixel> colors(width * height), layers(hudWidth * hudHeight);
             std::vector<Pixel> mults(multWidth * multHeight, emptyMultiply);
             for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x)
-                colors[y * width + x] = world(0, e, x, y);
+                colors[y * width + x] = nativeWorld(route, e, x, y);
             for (unsigned y = 0; y < hudHeight; ++y) for (unsigned x = 0; x < hudWidth; ++x)
-                layers[y * hudWidth + x] = empty ? emptyLayer : layer(e, x, y, supersampled);
-            if (e == 0 && !empty) for (unsigned y = 0; y < multHeight; ++y) for (unsigned x = 0; x < multWidth; ++x)
-                mults[y * multWidth + x] = multiplyAt(e, x, supersampled);
+                layers[y * hudWidth + x] = empty ? emptyLayer : hudLayer(route, e, x, y, supersampled);
+            if ((e == 0 || alphaRoute(route)) && !empty)
+                for (unsigned y = 0; y < multHeight; ++y) for (unsigned x = 0; x < multWidth; ++x)
+                    mults[y * multWidth + x] = multiplyAt(e, x, supersampled);
             std::vector<float> depth(width * height, .5f); std::vector<uint32_t> motion(width * height, 0);
             sources[e][0] = image(runtime.producer.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, colors.data(), width * sizeof(Pixel));
             sources[e][1] = image(runtime.producer.Get(), DXGI_FORMAT_R32_FLOAT, depth.data(), width * sizeof(float));
@@ -424,14 +450,17 @@ void run() {
         FrameGenerationOutputSource source; source.previous = metadata(sequence - 1); source.current = metadata(sequence);
         source.historyGeneration = 1; source.multiplier = multiplier;
         check(!source.independentUiProjection,"provider sources default to unnegotiated legacy HUD composition");
+        check(!source.transparentUiProjection,"provider sources default to legacy UI coverage, not transparent projection");
         source.independentUiProjection = independentUiProjection;
+        source.transparentUiProjection = alphaRoute(route);
         if (recomposed)
             for (auto& eye : source.previous.views) eye.position[0] -= .03f;
         if (translated)
             for (auto& eye : source.previous.views) eye.position[0] -= .025f;
-        FrameGenerationOutputUi ui[2]; ui[0].useMult = route != 11;
-        ui[0].empty = route == 11;
-        ui[1].empty = route == 4 || route == 11;
+        FrameGenerationOutputUi ui[2]; ui[0].useMult = alphaRoute(route) ? route >= 25 : route != 11;
+        ui[1].useMult = route >= 25;
+        ui[0].empty = emptyHud(route, 0);
+        ui[1].empty = emptyHud(route, 1);
         if(route==0)source.previous={}; // First native seed has no publishable generated history.
         if (route == 4) checkRecomposition(*output, device12, queue.Get(), producerGate.fence.Get(), captured, ui, source, *keepAlive);
         hr(queue->Wait(captured->producerFence(), captured->producerValue()), "synthetic backend completion covers current immutable producer");
@@ -448,6 +477,28 @@ void run() {
         synthetic.lease = std::shared_ptr<FrameGenerationNgxLease>(syntheticOwner,
             reinterpret_cast<FrameGenerationNgxLease*>(syntheticOwner.get()));
         for (unsigned e = 0; e < 2; ++e) for (unsigned p = 0; p < multiplier - 1; ++p) synthetic.generated[e][p] = generated[e][p].privateResource.Get();
+        if (alphaRoute(route) && !nativeOnly && admission == FrameGenerationNgxCompletion::Ready) {
+            const auto expectNoGpuWork = [&](const FrameGenerationOutputUi (&candidateUi)[2],
+                                             const FrameGenerationOutputSource& candidateSource) {
+                const auto before = output->status();
+                const auto inputOwners = captured.use_count(), backendOwners = synthetic.lease.use_count();
+                const auto rejected = output->submit(captured, synthetic, candidateUi, candidateSource);
+                const auto after = output->status();
+                check(!rejected.accepted && !rejected.unsafe && !rejected.lease && !rejected.finalFence && !rejected.finalValue &&
+                    after.failure == FrameGenerationOutputFailure::InvalidMetadata && !after.failed,
+                    "unsupported transparent HUD contract fails closed as metadata, without accepted GPU work");
+                check(after.submitted == before.submitted && after.recompositionSubmitted == before.recompositionSubmitted &&
+                    after.busy == before.busy && captured.use_count() == inputOwners && synthetic.lease.use_count() == backendOwners,
+                    "transparent contract rejection queues no publication/preparation and retains no input or backend lease");
+            };
+            auto unnegotiated = source; unnegotiated.independentUiProjection = false;
+            expectNoGpuWork(ui, unnegotiated);
+            if (route != 24) for (unsigned eye = 0; eye < 2; ++eye) {
+                FrameGenerationOutputUi coloredMultiply[] = {ui[0], ui[1]};
+                coloredMultiply[eye].useMult = true;
+                expectNoGpuWork(coloredMultiply, source);
+            }
+        }
         if (route == 4 || route == 5) {
             FrameGenerationOutputUi mismatched[] = {ui[0], ui[1]};
             const unsigned eye = route == 4 ? 0 : 1;
@@ -511,7 +562,7 @@ void run() {
         const HRESULT acquired = ticket.acquireBatch(&batch);
         hr(acquired, "acquire actually fenced output"); check(acquired == S_OK && batch.token, "one retained ABI batch transferred");
         check(ticket.exportStatus() == S_FALSE && ticket.acquireBatch(&batch) == S_FALSE, "transferred batch cannot advertise readiness or a second initial token");
-        const bool hasGenerated = !nativeOnly&&(route == 0 || route >= 3);
+        const bool hasGenerated = !nativeOnly && admission == FrameGenerationNgxCompletion::Ready;
         const bool hasSeparateUi = hasGenerated;
         check(ticket.generatedCount==(hasGenerated?multiplier-1:0),"internal ticket counts exactly the phases actually submitted");
         check(batch.allocationId!=0,"v5 exports a nonzero allocation-set incarnation");
@@ -520,9 +571,10 @@ void run() {
         else check(batch.allocationId==previousAllocation,"plain output slot reuse preserves allocation identity");
         previousAllocation=batch.allocationId;
         const uint32_t expectedUiFlags = hasSeparateUi ?
-            (independentUiProjection ? EDVR_FG_UI_NATIVE_PROJECTION : EDVR_FG_UI_NATIVE_COVERAGE) : 0u;
+            (alphaRoute(route) ? EDVR_FG_UI_NATIVE_ALPHA_PROJECTION :
+                independentUiProjection ? EDVR_FG_UI_NATIVE_PROJECTION : EDVR_FG_UI_NATIVE_COVERAGE) : 0u;
         check(batch.uiFlags == expectedUiFlags,
-            "only negotiated generated output selects independent native HUD projection; legacy coverage remains the default");
+            "generated alpha projection uses flag 4 alone; independent flag 2 and legacy flag 1 are preserved");
         if (translated) {
             check(!std::memcmp(batch.previousViews, source.previous.views, sizeof(batch.previousViews))&&
                 !std::memcmp(batch.currentViews, source.current.views, sizeof(batch.currentViews))&&
@@ -597,19 +649,24 @@ void run() {
             } while (true);
             hr(mappedResult, "bounded fenced nonblocking pixel readback");
             for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
-                const auto expectedWorld = world(p>=phases?0:p, e, x, y);
-                const bool supersampled = supersampledHud(route, e), empty = route == 11 || (route == 4 && e == 1);
+                const auto expectedWorld = p == 0 || p >= phases ? nativeWorld(route, e, x, y) : world(p, e, x, y);
+                const bool supersampled = supersampledHud(route, e), empty = emptyHud(route, e);
                 const auto expectedLayer = filterHud(x, y, supersampled, [&](unsigned sx, unsigned sy) {
-                    return empty ? emptyLayer : layer(e, sx, sy, supersampled);
+                    return empty ? emptyLayer : hudLayer(route, e, sx, sy, supersampled);
                 });
                 const auto mult = filterHud(x, y, supersampled, [&](unsigned sx, unsigned) {
-                    return e == 0 && !empty ? multiplyAt(e, sx, supersampled) : emptyMultiply;
+                    return ui[e].useMult && !empty ? multiplyAt(e, sx, supersampled) : emptyMultiply;
                 });
                 const bool covered = expectedLayer != FilteredPixel{0, 0, 0, 255} ||
                     mult != FilteredPixel{255, 255, 255, 255};
-                if (p == uiImage && supersampled && x == hudEdge)
-                    check(expectedLayer[3] > layer(e, supersampledHudEdge, 0, true)[3] && expectedLayer[3] < 255.f,
-                        "native coverage edge crosses only one third of a scene texel");
+                if (p == uiImage && supersampled && x == hudEdge) {
+                    if (!alphaRoute(route))
+                        check(expectedLayer[3] > layer(e, supersampledHudEdge, 0, true)[3] && expectedLayer[3] < 255.f,
+                            "native coverage edge crosses only one third of a scene texel");
+                    else check(expectedLayer[0] > 0 &&
+                        expectedLayer[0] < hudLayer(route, e, supersampledHudEdge, y * 3 / 2, true)[0],
+                        "true alpha HUD keeps the existing fractional area footprint at a supersampled edge");
+                }
                 const auto* actual = static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch + x * 4;
                 if(translated&&((p>0&&p<phases)||p==nativeWorldImage))
                     for(unsigned c=0;c<4;++c)check(actual[c]==expectedWorld[c],
@@ -617,20 +674,46 @@ void run() {
                 for (unsigned c = 0; c < 3; ++c) {
                     float result = expectedLayer[c] + expectedWorld[c] * (expectedLayer[3] / 255.f) * (mult[c] / 255.f);
                     if((p>0&&p<phases)||p==nativeWorldImage)result=expectedWorld[c];
-                    if (p == uiImage && !covered) result = 0;
+                    if (p == uiImage) result = alphaRoute(route) ? expectedLayer[c] : covered ? result : 0;
                     check(std::abs(int(actual[c]) - int(std::lround(result))) <= 1,
-                        p==nativeWorldImage?"raw native world supports matching HUD composition":p==uiImage?"native-pose UI coverage retains exact production color":
+                        p==nativeWorldImage?"raw native world supports matching HUD composition":p==uiImage?
+                            (alphaRoute(route)?"alpha UI exports only area-filtered native layer RGB, with no world contribution":
+                                "native-pose UI coverage retains exact production color"):
                         p ? "generated world contains no native HUD"
                           : "native endpoint preserves original UI blend");
                 }
-                check(actual[3] == (p == uiImage ? (covered ? 255 : 0) : expectedWorld[3]),
-                    "native UI footprint alpha is opaque or transparent; world alpha is preserved");
+                const float expectedAlpha = p == uiImage ?
+                    (alphaRoute(route) ? 255.f - expectedLayer[3] : covered ? 255.f : 0.f) : float(expectedWorld[3]);
+                check(std::abs(int(actual[3]) - int(std::lround(expectedAlpha))) <= (alphaRoute(route) && p == uiImage ? 1 : 0),
+                    "alpha UI opacity is one minus area-filtered transmittance; legacy coverage and world alpha remain unchanged");
+                if (alphaRoute(route) && p == uiImage) {
+                    if (empty) check(actual[0] == 0 && actual[1] == 0 && actual[2] == 0 && actual[3] == 0,
+                        "empty true alpha HUD exports exactly RGBA zero in both eyes");
+                    if (expectedLayer[3] == 255 && expectedLayer[0] != 0)
+                        check(actual[0] != 0 && actual[3] == 0, "additive native HUD retains RGB even with zero opacity");
+                    if (expectedLayer[3] == 0)
+                        check(actual[3] == 255, "opaque native HUD exports fully opaque alpha");
+                    if (expectedLayer[3] > 0 && expectedLayer[3] < 255)
+                        check(actual[3] > 0 && actual[3] < 255, "translucent native HUD retains fractional opacity");
+                    if (route < 24) {
+                        const unsigned pair = (route - firstAlphaRoute) / 2;
+                        Pixel actualPixel{}; std::memcpy(actualPixel.data(), actual, sizeof(Pixel));
+                        auto& baseline = alphaBaseline[pair][e];
+                        if (!alphaWorldVariant(route)) baseline.push_back(actualPixel);
+                        else {
+                            check(nativeWorld(route, e, x, y) != nativeWorld(route - 1, e, x, y),
+                                "world-invariance probe changes the actual native world, including alpha");
+                            check(baseline.size() == width * height && baseline[y * width + x] == actualPixel,
+                                "2x/5x/6x left/right UI RGB and alpha are byte-identical when only native world changes");
+                        }
+                    }
+                }
             }
             runtime.consumerContext->Unmap(staging[p][e].Get(), 0);
         }
         check(output->collect() && output->drain(0), "final fence + consumer completion + released leases permit safe drain");
-        std::printf("route=%u multiplier=%u phaseMask=%u stereoPhases=%u mapBusyRetries=%u HUD=exact-production-shader syntheticNGXAdmission=1 PASS\n",
-            route, multiplier, batch.phaseMask, phases, readbackRetries);
+        std::printf("route=%u multiplier=%u phaseMask=%u stereoPhases=%u mapBusyRetries=%u HUD=production-shader uiFlags=%u worldVariant=%u syntheticNGXAdmission=1 PASS\n",
+            route, multiplier, batch.phaseMask, phases, readbackRetries, batch.uiFlags, alphaWorldVariant(route) ? 1u : 0u);
     }
     check(output->drain(2000), "final bounded drain"); delete output; delete keepAlive;
 }

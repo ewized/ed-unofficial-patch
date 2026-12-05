@@ -2,6 +2,7 @@
 #include "launch_centre_cases.h"
 #include "../../src/openxr/native_fg_overlay.h"
 #include "../../src/common/system_d3d11.h"
+#include <cstdio>
 
 namespace edvr::openxr::test::fgbootstrap_fixture {
 struct ExclusiveExecutor final : ImmediateExecutor {
@@ -23,7 +24,7 @@ struct ResumeSink final : FrameSink {
   void sceneFinished(bool pixels,XrResult result) override {if(pixels&&result==XR_SUCCESS)++finished;}
 };
 struct Provider {
-  bool allowed=false,taken=false,rejectRequest2=false;
+  bool allowed=false,taken=false,rejectRequest2=false,rejectRequest3=false;
   unsigned requestVersion=0;
   unsigned announced=0;
   unsigned discarded=0,released=0,retired=0,closeCalls=0,pendingCloses=0,invalidations=0;
@@ -51,9 +52,11 @@ extern "C" HRESULT WINAPI edvrAcquireNativeFrameGeneration(const EdvrFgRequest* 
   using namespace edvr::openxr::test::fgbootstrap_fixture;
   if(!provider.allowed)return E_NOINTERFACE;
   if(!request||request->size!=sizeof(*request)||
-    (request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_1&&request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_2))return E_INVALIDARG;
+    (request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_1&&request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_2&&
+     request->version!=EDVR_NATIVE_FRAME_GENERATION_VERSION_3))return E_INVALIDARG;
   provider.requestVersion=request->version;
   if(provider.rejectRequest2&&request->version==EDVR_NATIVE_FRAME_GENERATION_VERSION_2)return E_NOINTERFACE;
+  if(provider.rejectRequest3&&request->version==EDVR_NATIVE_FRAME_GENERATION_VERSION_3)return E_NOINTERFACE;
   *table={sizeof(*table),1,&provider,status,begin,poll,retain,release,retire,discard,invalidate,close};return S_OK;
 }
 
