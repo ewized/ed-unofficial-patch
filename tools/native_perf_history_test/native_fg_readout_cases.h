@@ -36,8 +36,22 @@ template<class Check> void nativeFgReadoutCases(Check check) {
           "native FG: compact FPS card uses native presentation metrics");
     r.automatic=false;
     formatNativeFgOverlay(r,999,"   gpu 13.3 ms   cpu 1.4 ms",text,sizeof(text));
-    check(std::string(text)=="90 fps | 45 native + 45 gen | x2",
-          "native FG: active fixed mode shows exactly the split without the render rate or timings");
+    check(std::string(text)=="90 fps | 45 native + 45 gen | x2   gpu 13.3 ms   cpu 1.4 ms",
+          "native FG: active fixed mode retains the measured split and both timing readings");
+    for (unsigned multiplier : {2u,3u,4u,5u,6u,kNativeFgMaxMultiplier}) for (bool automatic : {false,true}) {
+        auto active=r;active.automatic=automatic;active.selectedMultiplier=multiplier;
+        active.totals.activeMultiplier=multiplier;
+        formatNativeFgOverlay(active,999,"   gpu 13.3 ms   cpu 1.4 ms",text,sizeof(text));
+        check(std::string(text)=="90 fps | 45 native + 45 gen | x"+std::to_string(multiplier)+"   gpu 13.3 ms   cpu 1.4 ms",
+            "native FG: every active fixed/Auto multiplier retains CPU and GPU timings without inventing FPS");
+        formatNativeFgOverlay(active,999,"   gpu -- ms   cpu -- ms",text,sizeof(text));
+        check(std::string(text).find("   gpu -- ms   cpu -- ms")!=std::string::npos,
+            "native FG: unavailable CPU and GPU timing fields remain explicit while generation is active");
+        formatNativeFgOverlay(active,999,"   gpu 999.9 ms   cpu (pre-submit) 999.9 ms",text,sizeof(text));
+        check(std::string(text).find("   gpu 999.9 ms   cpu (pre-submit) 999.9 ms")!=std::string::npos &&
+            std::strlen(text)<=kNativeFgCompactMaxChars,
+            "native FG: long timing values and the older CPU definition fit with the active multiplier");
+    }
     auto stale=h.read(4001);formatNativeFgRates(stale,text,sizeof(text));
     check(stale.measurement==NativeFgMeasureState::Stale&&std::string(text)=="FG counts stale"&&stale.totals.generatedFrames==145,"native FG: stale counts keep the last total but never claim a current FPS");
     stale.automatic=true;stale.selectedMultiplier=2;
@@ -61,7 +75,7 @@ template<class Check> void nativeFgReadoutCases(Check check) {
     r=h.read(2000);check(nearValue(r.generatedFps,5)&&nearValue(r.repeatedFps,55)&&nearValue(r.submittedFps,90),
         "native FG: repeated frames remain separate from generated frames and still count in submission totals");
     formatNativeFgOverlay(r,90,"   gpu 4.0 ms",text,sizeof(text));
-    check(std::string(text)=="35 fps | 30 native + 5 gen | x2","native FG: repeated submissions are excluded from the compact headline");
+    check(std::string(text)=="35 fps | 30 native + 5 gen | x2   gpu 4.0 ms","native FG: repeated submissions are excluded from the compact headline without dropping GPU timing");
     formatNativeFgRates(r,text,sizeof(text));
     check(std::string(text)=="native 30.0 + gen 5.0 + repeat 55.0 fps","native FG: detailed rates retain repeats");
     h.clear();s=sample(1000,100,0);h.observe(s,1000);

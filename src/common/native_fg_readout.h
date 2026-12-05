@@ -156,13 +156,13 @@ inline bool formatNativeFgCompact(const NativeFgReadout& r,char* text,size_t siz
     else std::snprintf(text,size,"fps %s | %s",nativeFgMeasureWord(r.measurement),label);
     return false;
 }
-// Include timings on the fallback line only when all its fields fit.
+// Retain timings alongside the FPS breakdown whenever all fields fit.
 constexpr size_t kNativeFgCompactMaxChars=95;
 inline void formatNativeFgOverlay(const NativeFgReadout& r,double renderFps,const char* timings,char* text,size_t size) {
     if(!text||!size)return;
     char line[kNativeFgCompactMaxChars+1];
-    const bool breakdown=formatNativeFgCompact(r,line,sizeof(line),renderFps);
-    const bool includeTimings=!breakdown&&timings&&std::strlen(line)+std::strlen(timings)<=kNativeFgCompactMaxChars;
+    formatNativeFgCompact(r,line,sizeof(line),renderFps);
+    const bool includeTimings=timings&&std::strlen(line)+std::strlen(timings)<=kNativeFgCompactMaxChars;
     std::snprintf(text,size,"%s%s",line,includeTimings?timings:"");
 }
 

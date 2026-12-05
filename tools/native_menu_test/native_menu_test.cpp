@@ -832,9 +832,9 @@ int wmain(int argc, wchar_t** argv) {
         fg.totals.generatedFrames=1234567890123456789ull;
         char fgLine[160];edvr::formatNativeFgOverlay(fg,45,"   gpu 13.3 ms   cpu 1.4 ms",fgLine,sizeof(fgLine));
         edvr::MenuContent fgContent{};
-        check(std::strcmp(fgLine,"90 fps | 45 native + 45 gen | x2")==0 &&
+        check(std::strcmp(fgLine,"90 fps | 45 native + 45 gen | x2   gpu 13.3 ms   cpu 1.4 ms")==0 &&
               edvr::menuPanelBuildOverlayContent(fgContent,fgLine,1.1f,nullptr),
-              "native FG compact readout shows the measured split and applied multiplier in the production panel");
+              "native FG compact readout fits measured rates, applied multiplier and CPU/GPU timings in the production panel");
         fg.measurement=edvr::NativeFgMeasureState::Unavailable;fg.totals.fgEnabled=false;
         edvr::formatNativeFgOverlay(fg,58.4,"   gpu 13.3 ms   cpu 1.4 ms",fgLine,sizeof(fgLine));
         check(edvr::menuPanelBuildOverlayContent(fgContent,fgLine,1.1f,nullptr),
