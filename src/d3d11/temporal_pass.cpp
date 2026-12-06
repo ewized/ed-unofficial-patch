@@ -3148,7 +3148,7 @@ void diagnosticDeltaFromRows(const float prev[12], const float now[12],
 // else the frame's latest. The bound block at the first scene draw held
 // a reflection face's camera on half the frames in space (2026-09-04):
 // the game draws into the scene's depth before it rewrites the block.
-void chooseCameraRows() {
+void chooseCameraRows(const EyeState& eyeState, int eye, const float* eyeDelta) {
     if (g_chosenThisFrame) return;
     g_chosenThisFrame = true;
     g_curValid = false;
@@ -3178,6 +3178,19 @@ void chooseCameraRows() {
         temporalRot3Of34(g_prevRows, rp);
         temporalTranspose3(rp, rpT);
     }
+    const bool headCurrent = eyeState.headNoted && eyeState.headNotedFrame == g_rowsFrame &&
+                             eyeState.eyesNotedFrame == g_rowsFrame;
+    const auto continuousCamera = [&](const RowsWrite& write) {
+        float residual = 0;
+        if (headCurrent && temporalCameraHeadResidual(g_prevRows, write.rows, g_prevRowsEye, write.eye,
+                eye, eyeState.eyesPrev, eyeState.eyesNow, eyeDelta, residual)) return residual < 3.0f;
+        // Without exact eye/head provenance retain the original continuity
+        // rule. No unmeasured head turn widens the camera admission limit.
+        float rn[9], delta[9];
+        temporalRot3Of34(write.rows, rn);
+        temporalMul3(rpT, rn, delta);
+        return temporalRotationAngleDeg(delta) < 3.0f;
+    };
     // The eye-target rule (camera_target_tag.h; always on in VR): a write qualifies as the scene's camera only if its first draw went into an eye-sized
     // target that is NOT the texture being submitted. The reflection probe's cube faces share the eyes' scene block and are picked when one lies within
     // the 3 degree gate: most are drawn into 256, 512, 1024 or 2048x1024 targets (the size rule), but the forward face has no draw of its own and the
@@ -3216,10 +3229,7 @@ void chooseCameraRows() {
             if (!w.valid || w.frame != g_rowsFrame) continue;
             if (filter && camtag::rejectsFor(w.tag, g_chooseEyeW, g_chooseEyeH, g_chooseSubmit)) continue;
             if (!g_prevValid) continue;
-            float rn[9], d[9];
-            temporalRot3Of34(w.rows, rn);
-            temporalMul3(rpT, rn, d);
-            if (!(temporalRotationAngleDeg(d) < 3.0f)) continue;
+            if (!continuousCamera(w)) continue;
             if (memcmp(w.rows, g_prevRows, sizeof(w.rows)) == 0) continue;
             const bool bound = g_boundSeen && w.buf == g_boundBuf;
             if (best < 0 || (bound && !bBound) || (bound == bBound && w.seq > bSeq)) { best = i; bSeq = w.seq; bBound = bound; }
@@ -3250,10 +3260,7 @@ void chooseCameraRows() {
         if (bound) ++boundCount;
         bool continuous = false;
         if (g_prevValid) {
-            float rn[9], d[9];
-            temporalRot3Of34(w.rows, rn);
-            temporalMul3(rpT, rn, d);
-            continuous = temporalRotationAngleDeg(d) < 3.0f;
+            continuous = continuousCamera(w);
         }
         if (continuous) {
             ++continuousCount;
@@ -3987,7 +3994,7 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
         g_chooseSubmit.fmt = static_cast<uint16_t>(sd.Format);
         g_chooseSubmit.w = static_cast<uint16_t>(std::min<uint32_t>(w, 0xFFFFu));   // the region, as the "first trained frame" line names it: 2016x2016 per eye
         g_chooseSubmit.h = static_cast<uint16_t>(std::min<uint32_t>(h, 0xFFFFu));
-        chooseCameraRows();
+        chooseCameraRows(e, eye, deltaHead);
         // A map is open (flags bit 8, native_temporal's treat()): its screens write no depth, so the only motion this pass has is the head's, and the history is
         // right only while the map camera is at rest. The signal is the map camera's own pose, published by the renderer hook (mapCameraChanges): head-free, and
         // identical to the last digit at rest (docs\galaxy-map-vr-2026-11-03.md, Fix 2). Any change since this eye's last look, and the look after one, resets the
@@ -4086,6 +4093,9 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
         float tvCam[3] = {0.0f, 0.0f, 0.0f};
         float worldDelta[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
         bool worldValid = false;
+        int cameraGateVerdict = -1;
+        float cameraHeadResidualDeg = -1;
+        bool cameraResidualMapped = false;
         const uint32_t sceneDraws = depthProbeSceneDraws();
         if (candValid[2]) {
             // The delta and its z flip: temporalWorldFromRows (temporal_math.h).
@@ -4103,6 +4113,13 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
                 temporalTranspose3(deltaHead, ht);
                 temporalMul3(worldDelta, ht, diff);
                 diffDeg = temporalRotationAngleDeg(diff);
+                // The chosen write can belong to the opposite canted eye.
+                // Judge ownership in the same eye basis as deltaHead; the
+                // world-motion conversion below retains its existing owner.
+                if (e.headNoted && e.headNotedFrame == g_rowsFrame && e.eyesNotedFrame == g_rowsFrame)
+                    cameraResidualMapped = temporalCameraHeadResidual(g_prevRows, g_curRows, g_prevRowsEye,
+                        g_rowsChoice.selectedEye, eye, e.eyesPrev, e.eyesNow, deltaHead, diffDeg, diff);
+                cameraHeadResidualDeg = diffDeg;
                 g_camHeadDiffSum += diffDeg;
                 // The residual against the head's turn, on the frames the
                 // delta is accepted: its size by head speed (a still head
@@ -4172,6 +4189,7 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
             // witness on the line.
             const TemporalCameraStep step = temporalCameraGateStep(
                 g_cameraGate, g_prevRows, g_curRows, move, diffDeg, worldDelta, tvCam);
+            cameraGateVerdict = static_cast<int>(step.verdict);
             if (step.jump) {
                 ++g_camDropMove;
                 // The jump's frame, for the eye run's trace and the
@@ -5287,6 +5305,10 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
                             guide.eyesFrame = e.eyesNotedFrame; guide.sceneDraws = sceneDraws;
                             guide.selectedEye = g_rowsChoice.selectedEye; guide.previousSelectedEye = g_prevRowsEye;
                             guide.rawProjection[0] = g_curProjection.legacyA; guide.rawProjection[1] = g_curProjection.legacyB;
+                            guide.cameraGateVerdict = cameraGateVerdict;
+                            guide.cameraHeadResidualDeg = cameraHeadResidualDeg;
+                            guide.cameraResidualMapped = cameraResidualMapped;
+                            guide.cameraChoiceFlags = g_rowsChoice.flags;
                             // Both guides are copied immediately at this exact
                             // successful SR evaluation, before any eye reuses them.
                             if(eye==0 && g_eyeRunLeft>0 && g_eyeRunTaken==0 && g_eyeInputCaptureAttempted &&

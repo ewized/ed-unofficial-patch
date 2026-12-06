@@ -81,9 +81,12 @@ edvr::TemporalCameraStep gateEye(edvr::TemporalCameraGate& g, const float prev[1
 
 bool same9(const float a[9], const float b[9]) { return memcmp(a, b, sizeof(float) * 9) == 0; }
 
+#include "fg_head_continuity_tests.h"
+
 }  // namespace
 
 int main() {
+    fgHeadContinuityTests();
     for (float scale : {0.5f, 0.65f, 0.999f}) {
         if (strcmp(edvr::temporalNvidiaLabel(scale), "DLSS")) { ++g_fails; puts("FAIL: upscaling label"); }
     }

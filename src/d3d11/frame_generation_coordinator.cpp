@@ -1598,9 +1598,10 @@ void nativeFgCaptureGuides(ID3D11DeviceContext* context, const NativeFgGuides& g
         if (!camera(guides, c->capture.cameras[guides.eye], &cameraRefusal)) {
             const auto count = c->refusedPairs.load() + 1;
             if (count <= 12 || count % 600 == 0)
-                Log::get().note("native fg: camera refused sequence=%llu eye=%u slot=%u mask=0x%08x provenance=0x%08x scene_frame=%u head_frame=%u eyes_frame=%u selected_eye=%d previous_eye=%d draws=%u scene_projection=(%.9g,%.9g) raw_projection=(%.9g,%.9g) previous_projection=(%.9g,%.9g) jitter=(%.6g,%.6g) size=%ux%u.",
+                Log::get().note("native fg: camera refused sequence=%llu eye=%u slot=%u mask=0x%08x provenance=0x%08x scene_frame=%u head_frame=%u eyes_frame=%u selected_eye=%d previous_eye=%d draws=%u gate=%d residual_deg=%.6g mapped=%u choice=0x%08x scene_projection=(%.9g,%.9g) raw_projection=(%.9g,%.9g) previous_projection=(%.9g,%.9g) jitter=(%.6g,%.6g) size=%ux%u.",
                     (unsigned long long)c->captureSequence,guides.eye,guides.internalEye,cameraRefusal,guides.provenance,
                     guides.sceneFrame,guides.headFrame,guides.eyesFrame,guides.selectedEye,guides.previousSelectedEye,guides.sceneDraws,
+                    guides.cameraGateVerdict,double(guides.cameraHeadResidualDeg),unsigned(guides.cameraResidualMapped),guides.cameraChoiceFlags,
                     double(guides.sceneProjectionA),double(guides.sceneProjectionB),double(guides.rawProjection[0]),double(guides.rawProjection[1]),
                     double(guides.previousProjectionA),double(guides.previousProjectionB),double(guides.jitterPixels[0]),double(guides.jitterPixels[1]),guides.width,guides.height);
             abortCapture(*c, Camera); return;

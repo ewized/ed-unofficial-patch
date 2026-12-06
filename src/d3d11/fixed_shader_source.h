@@ -232,7 +232,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 k0 = max(int2(floor(x0)), int2(0, 0));
     int2 k1 = min(int2(ceil(x1)) - 1, int2(layerSize) - 1);
     float4 acc = float4(0, 0, 0, 0);
-    float3 accM = float3(0, 0, 0);
+    float3 accAttenuation = float3(0, 0, 0);
     float wsum = 0;
     [loop] for (int j = k0.y; j <= min(k1.y, k0.y + 3); ++j) {
         float wy = min(x1.y, (float)j + 1.0) - max(x0.y, (float)j);
@@ -240,8 +240,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         [loop] for (int i = k0.x; i <= min(k1.x, k0.x + 3); ++i) {
             float wx = min(x1.x, (float)i + 1.0) - max(x0.x, (float)i);
             if (wx <= 0) continue;
-            acc += Layer.Load(int3(i, j, 0)) * (wx * wy);
-            if (useMult != 0) accM += Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
+            float4 tap = Layer.Load(int3(i, j, 0));
+            acc += tap * (wx * wy);
+            // Integrate the joint operator: mean(T*M), not mean(T)*mean(M).
+            if (useMult != 0) accAttenuation += tap.a * Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
             wsum += wx * wy;
         }
     }
@@ -254,18 +256,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         Out[id.xy] = float4(l.rgb, 1.0 - l.a);
         return;
     }
-    float3 m = (useMult != 0 && wsum > 0) ? accM / wsum : float3(1, 1, 1);
-    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - l.a * dot(m, 1.0 / 3.0))
-                         : l.rgb + f.rgb * l.a * m;
+    float3 attenuation = (useMult != 0 && wsum > 0) ? accAttenuation / wsum : l.aaa;
+    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - dot(attenuation, 1.0 / 3.0))
+                         : l.rgb + f.rgb * attenuation;
     if (mode == 4) {
         // NVIDIA DLSS-G v2.14.16, section 5.1: UI pixels need nonzero alpha,
         // and UI.rgb + (1-UI.a)*HUDless.rgb must equal the complete frame.
-        bool covered = any(l.rgb != 0) || l.a != 1.0 || any(m != 1.0);
+        bool covered = any(l.rgb != 0) || any(attenuation != 1.0);
         // RGBA8 needs a whole alpha step even for additive light. Round up
         // the strongest RGB attenuation so UI RGB stays nonnegative. Ordinary
         // over opacity changes by at most one byte; additive coverage is 1/255.
         float opacity = covered
-            ? max(1.0, ceil(saturate(1.0 - l.a * min(m.r, min(m.g, m.b))) * 255.0)) / 255.0
+            ? max(1.0, ceil(saturate(1.0 - min(attenuation.r, min(attenuation.g, attenuation.b))) * 255.0)) / 255.0
             : 0.0;
         // Compensate the quantized alpha against the exact clamped native
         // color. Additive UI borrows at most one byte of world per channel,
@@ -277,7 +279,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Preserve the game's stored-space blend, including colored multiply.
         // Native pixels beneath translucent UI travel with that UI's pose;
         // there is no approximation as a linear-space alpha-only UI layer.
-        bool covered = any(l.rgb != 0) || l.a != 1.0 || any(m != 1.0);
+        bool covered = any(l.rgb != 0) || any(attenuation != 1.0);
         Out[id.xy] = covered ? float4(saturate(c), 1.0) : float4(0,0,0,0);
     } else Out[id.xy] = float4(saturate(c), f.a);
 }
@@ -315,7 +317,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 k0 = max(int2(floor(x0)), int2(0, 0));
     int2 k1 = min(int2(ceil(x1)) - 1, int2(layerSize) - 1);
     float4 acc = float4(0, 0, 0, 0);
-    float3 accM = float3(0, 0, 0);
+    float3 accAttenuation = float3(0, 0, 0);
     float wsum = 0;
     [loop] for (int j = k0.y; j <= min(k1.y, k0.y + 3); ++j) {
         float wy = min(x1.y, (float)j + 1.0) - max(x0.y, (float)j);
@@ -323,17 +325,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         [loop] for (int i = k0.x; i <= min(k1.x, k0.x + 3); ++i) {
             float wx = min(x1.x, (float)i + 1.0) - max(x0.x, (float)i);
             if (wx <= 0) continue;
-            acc += Layer.Load(int3(i, j, 0)) * (wx * wy);
-            if (useMult != 0) accM += Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
+            float4 tap = Layer.Load(int3(i, j, 0));
+            acc += tap * (wx * wy);
+            // Integrate the joint operator: mean(T*M), not mean(T)*mean(M).
+            if (useMult != 0) accAttenuation += tap.a * Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
             wsum += wx * wy;
         }
     }
     float4 l = wsum > 0 ? acc / wsum : float4(0, 0, 0, 1);
-    float3 m = (useMult != 0 && wsum > 0) ? accM / wsum : float3(1, 1, 1);
-    if (mode == 0 && all(l.rgb == float3(0, 0, 0)) && l.a == 1.0 && all(m == float3(1, 1, 1))) return;
+    float3 attenuation = (useMult != 0 && wsum > 0) ? accAttenuation / wsum : l.aaa;
+    if (mode == 0 && all(l.rgb == float3(0, 0, 0)) && all(attenuation == float3(1, 1, 1))) return;
     float4 f = Frame[p];
-    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - l.a * dot(m, 1.0 / 3.0))
-                         : l.rgb + f.rgb * l.a * m;
+    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - dot(attenuation, 1.0 / 3.0))
+                         : l.rgb + f.rgb * attenuation;
     Frame[p] = float4(saturate(c), f.a);
 }
 )HLSL";
@@ -366,7 +370,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 k0 = max(int2(floor(x0)), int2(0, 0));
     int2 k1 = min(int2(ceil(x1)) - 1, int2(layerSize) - 1);
     float4 acc = float4(0, 0, 0, 0);
-    float3 accM = float3(0, 0, 0);
+    float3 accAttenuation = float3(0, 0, 0);
     float wsum = 0;
     [loop] for (int j = k0.y; j <= min(k1.y, k0.y + 3); ++j) {
         float wy = min(x1.y, (float)j + 1.0) - max(x0.y, (float)j);
@@ -376,14 +380,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (wx <= 0) continue;
             float4 tap = float4(Layer.Load(int3(i, j, 0)).rgb, saturate(HdrAlpha.Load(int3(i, j, 0)).a));
             acc += tap * (wx * wy);
-            if (useMult != 0) accM += Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
+            // Integrate the joint operator: mean(T*M), not mean(T)*mean(M).
+            if (useMult != 0) accAttenuation += tap.a * Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
             wsum += wx * wy;
         }
     }
     float4 l = wsum > 0 ? acc / wsum : float4(0, 0, 0, 1);
-    float3 m = (useMult != 0 && wsum > 0) ? accM / wsum : float3(1, 1, 1);
-    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - l.a * dot(m, 1.0 / 3.0))
-                         : l.rgb + f.rgb * l.a * m;
+    float3 attenuation = (useMult != 0 && wsum > 0) ? accAttenuation / wsum : l.aaa;
+    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - dot(attenuation, 1.0 / 3.0))
+                         : l.rgb + f.rgb * attenuation;
     Out[id.xy] = float4(saturate(c), f.a);
 }
 )HLSL";
@@ -412,7 +417,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 k0 = max(int2(floor(x0)), int2(0, 0));
     int2 k1 = min(int2(ceil(x1)) - 1, int2(layerSize) - 1);
     float4 acc = float4(0, 0, 0, 0);
-    float3 accM = float3(0, 0, 0);
+    float3 accAttenuation = float3(0, 0, 0);
     float wsum = 0;
     [loop] for (int j = k0.y; j <= min(k1.y, k0.y + 3); ++j) {
         float wy = min(x1.y, (float)j + 1.0) - max(x0.y, (float)j);
@@ -422,16 +427,17 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (wx <= 0) continue;
             float4 tap = float4(Layer.Load(int3(i, j, 0)).rgb, saturate(HdrAlpha.Load(int3(i, j, 0)).a));
             acc += tap * (wx * wy);
-            if (useMult != 0) accM += Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
+            // Integrate the joint operator: mean(T*M), not mean(T)*mean(M).
+            if (useMult != 0) accAttenuation += tap.a * Mult.Load(int3(i, j, 0)).rgb * (wx * wy);
             wsum += wx * wy;
         }
     }
     float4 l = wsum > 0 ? acc / wsum : float4(0, 0, 0, 1);
-    float3 m = (useMult != 0 && wsum > 0) ? accM / wsum : float3(1, 1, 1);
-    if (mode == 0 && all(l.rgb == float3(0, 0, 0)) && l.a == 1.0 && all(m == float3(1, 1, 1))) return;
+    float3 attenuation = (useMult != 0 && wsum > 0) ? accAttenuation / wsum : l.aaa;
+    if (mode == 0 && all(l.rgb == float3(0, 0, 0)) && all(attenuation == float3(1, 1, 1))) return;
     float4 f = Frame[p];
-    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - l.a * dot(m, 1.0 / 3.0))
-                         : l.rgb + f.rgb * l.a * m;
+    float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - dot(attenuation, 1.0 / 3.0))
+                         : l.rgb + f.rgb * attenuation;
     Frame[p] = float4(saturate(c), f.a);
 }
 )HLSL";

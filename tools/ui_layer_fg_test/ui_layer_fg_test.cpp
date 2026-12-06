@@ -8,6 +8,7 @@
 #include "temporal_shader_bytecode.h" // build-generated production bytecode include directory
 #include <windows.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
 #include <climits>
@@ -98,7 +99,7 @@ static void contracts() {
     check(observeStart != std::string::npos && observeEnd != std::string::npos,
         "production HUD door exposes current coverage without a producer");
     const auto observe = text.substr(observeStart, observeEnd - observeStart);
-    const auto admission = observe.find("uiLayerFgSource(nullptr, sequence, eye, frame, region, layerUv, facts, nullptr, nullptr)");
+    const auto admission = observe.find("uiLayerFgSource(nullptr, sequence, eye, frame, region, layerUv, facts, nullptr, &info)");
     check(observe.find("hasUi = false;") < admission && admission < observe.find("hasUi = facts.hasUi;") &&
         observe.find("hasUi = facts.hasUi;") != std::string::npos && observe.find("g_fgCaptureCache") == std::string::npos,
         "coverage reads current admitted draw facts without obtaining capture planes or storage");
@@ -813,6 +814,269 @@ static void directCaptureCases(ID3D11Device* device, ID3D11DeviceContext* contex
     }
 }
 
+namespace joint_filter_test {
+// A dense, small version of the 3560/5340 WARP counterexample. The OM draws
+// use production blend conversion; the oracle integrates the rendered pixels
+// on an integer subtexel grid, independently of the shader's float footprint.
+constexpr unsigned width = 32, height = 24;
+struct Surface : Image { ComPtr<ID3D11RenderTargetView> rtv; };
+
+static Surface surface(ID3D11Device* device, ID3D11DeviceContext* context,
+                       unsigned w, unsigned h, const float clear[4]) {
+    Surface result;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w; d.Height = h; d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    hr(device->CreateTexture2D(&d, nullptr, &result.tex), "joint filter render target");
+    hr(device->CreateShaderResourceView(result.tex.Get(), nullptr, &result.srv), "joint filter SRV");
+    hr(device->CreateRenderTargetView(result.tex.Get(), nullptr, &result.rtv), "joint filter RTV");
+    context->ClearRenderTargetView(result.rtv.Get(), clear);
+    return result;
+}
+
+// Only the fixture's raster shaders are compiled at runtime. All four tested
+// composite variants below use the build-generated production bytecode.
+static ComPtr<ID3DBlob> rasterShader(const char* source, const char* entry, const char* profile) {
+    wchar_t path[MAX_PATH]{};
+    check(GetSystemDirectoryW(path, MAX_PATH) && !wcscat_s(path, L"\\d3dcompiler_47.dll"), "system compiler path");
+    // Blobs retain compiler-owned vtables, so keep their module resident.
+    static HMODULE module = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto compile = module ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(module, "D3DCompile")) : nullptr;
+    check(compile != nullptr, "system fixture compiler");
+    ComPtr<ID3DBlob> code, errors;
+    const auto result = compile(source, std::strlen(source), "joint filter raster fixture", nullptr, nullptr,
+        entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+    if (FAILED(result) && errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+    hr(result, "joint filter raster shader");
+    return code;
+}
+
+struct Raster {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11Buffer> constants;
+    ComPtr<ID3D11RasterizerState> state;
+    ComPtr<ID3D11DepthStencilState> depth;
+    explicit Raster(ID3D11Device* device) {
+        const char source[] =
+            "cbuffer C:register(b0){float4 colour;uint phase;uint3 pad;}"
+            "float4 vs(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?3:-1,0,1);}"
+            "float4 ps(float4 at:SV_Position):SV_Target{uint2 p=uint2(at.xy);"
+            "bool hit=p.x<8?((p.x+p.y)&1)==phase:p.y>=p.x/2+phase;"
+            "if(!hit)discard;return colour;}";
+        auto code = rasterShader(source, "vs", "vs_5_0");
+        hr(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs), "joint fixture VS");
+        code = rasterShader(source, "ps", "ps_5_0");
+        hr(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps), "joint fixture PS");
+        D3D11_BUFFER_DESC cb{}; cb.ByteWidth = 32; cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        hr(device->CreateBuffer(&cb, nullptr, &constants), "joint fixture draw constants");
+        D3D11_RASTERIZER_DESC rs{}; rs.FillMode = D3D11_FILL_SOLID; rs.CullMode = D3D11_CULL_NONE;
+        hr(device->CreateRasterizerState(&rs, &state), "joint fixture rasterizer");
+        D3D11_DEPTH_STENCIL_DESC ds{};
+        hr(device->CreateDepthStencilState(&ds, &depth), "joint fixture depth disabled");
+    }
+    void draw(ID3D11Device* device, ID3D11DeviceContext* context, const Surface& target,
+              unsigned w, unsigned h, const edvr::UiBlendRt& blend, const float colour[4], unsigned phase) {
+        struct Params { float colour[4]; unsigned phase, pad[3]; } params{};
+        std::memcpy(params.colour, colour, sizeof(params.colour)); params.phase = phase;
+        context->UpdateSubresource(constants.Get(), 0, nullptr, &params, 0, 0);
+        const auto description = edvr::uiLayerBlendDesc(blend);
+        ComPtr<ID3D11BlendState> stateObject;
+        hr(device->CreateBlendState(&description, &stateObject), "joint production blend state");
+        auto* rtv = target.rtv.Get(); auto* cb = constants.Get();
+        context->OMSetRenderTargets(1, &rtv, nullptr); context->OMSetBlendState(stateObject.Get(), nullptr, UINT_MAX);
+        context->OMSetDepthStencilState(depth.Get(), 0); context->RSSetState(state.Get());
+        const D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1}; context->RSSetViewports(1, &vp);
+        context->IASetInputLayout(nullptr); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(vs.Get(), nullptr, 0); context->PSSetShader(ps.Get(), nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, &cb); context->Draw(3, 0);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+};
+
+// Joint per-channel attenuation and layer colour, integrated with exact integer
+// areas for the supported 1, 5/4 and 6/4 scales. No product of filtered means.
+struct Expected { double light[3]{}, attenuation[3]{}, transmittance = 0, direct[3]{}; };
+static Expected integrate(const std::vector<Pixel>& layer, const std::vector<Pixel>& mult,
+                          const std::vector<Pixel>& direct, unsigned layerWidth,
+                          unsigned x, unsigned y, unsigned numerator, bool useMult) {
+    Expected result;
+    const unsigned x0 = x*numerator, x1 = (x+1)*numerator;
+    const unsigned y0 = y*numerator, y1 = (y+1)*numerator;
+    for (unsigned sy = y0/4; sy < (y1+3)/4; ++sy) for (unsigned sx = x0/4; sx < (x1+3)/4; ++sx) {
+        const unsigned wx = (std::min)(x1, (sx+1)*4) - (std::max)(x0, sx*4);
+        const unsigned wy = (std::min)(y1, (sy+1)*4) - (std::max)(y0, sy*4);
+        const double weight = double(wx*wy)/double(numerator*numerator);
+        const auto i = size_t(sy)*layerWidth+sx;
+        result.transmittance += weight*layer[i][3]/255.;
+        for (unsigned c = 0; c < 3; ++c) {
+            result.light[c] += weight*layer[i][c]/255.;
+            result.attenuation[c] += weight*layer[i][3]/255.*(useMult ? mult[i][c]/255. : 1.);
+            result.direct[c] += weight*direct[i][c]/255.;
+        }
+    }
+    return result;
+}
+static int byte(double value) { return int(std::floor((std::max)(0., (std::min)(1., value))*255.+.5)); }
+
+// Dispatch every native/debug twin and every export mode against the same
+// finished layer. HDR twins receive deliberately stale LDR alpha, so equality
+// requires them to use the per-tap HDR alpha rather than a filtered scalar.
+static std::vector<Pixel> dispatch(ID3D11Device* device, ID3D11DeviceContext* context,
+    ID3D11ComputeShader* shader, ID3D11Buffer* constants, unsigned variant, unsigned mode,
+    unsigned lw, unsigned lh, bool useMult, Pixel world, ID3D11ShaderResourceView* layer,
+    ID3D11ShaderResourceView* mult, ID3D11ShaderResourceView* hdr) {
+    auto frame = image(device, world, false, width, height);
+    auto output = image(device, world, true, width, height);
+    edvr::UiLayerCompositeParams p{};
+    p.region[2] = p.outSize[0] = width; p.region[3] = p.outSize[1] = height;
+    p.uv[2] = p.uv[3] = 1; p.layerSize[0] = float(lw); p.layerSize[1] = float(lh);
+    p.useMult = useMult ? 1u : 0u; p.mode = mode;
+    context->UpdateSubresource(constants, 0, nullptr, &p, 0, 0);
+    ID3D11ShaderResourceView* views[4] = {variant%2 ? nullptr : frame.srv.Get(), layer, mult, hdr};
+    auto* uav = output.uav.Get(); context->CSSetShader(shader, nullptr, 0);
+    context->CSSetConstantBuffers(0, 1, &constants); context->CSSetShaderResources(0, 4, views);
+    context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    context->Dispatch((width+31)/32, (height+7)/8, 1);
+    ID3D11ShaderResourceView* empty[4]{}; uav = nullptr;
+    context->CSSetShaderResources(0, 4, empty); context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    return readAll(device, context, output.tex.Get());
+}
+
+static void run(ID3D11Device* device, ID3D11DeviceContext* context) {
+    Raster raster(device);
+    const struct { const void* bytes; size_t size; } shaders[] = {
+        {edvr::kUiLayerCompositeBytecode, sizeof(edvr::kUiLayerCompositeBytecode)},
+        {edvr::kUiLayerCompositeInPlaceBytecode, sizeof(edvr::kUiLayerCompositeInPlaceBytecode)},
+        {edvr::kUiLayerCompositeHdrAlphaBytecode, sizeof(edvr::kUiLayerCompositeHdrAlphaBytecode)},
+        {edvr::kUiLayerCompositeInPlaceHdrAlphaBytecode, sizeof(edvr::kUiLayerCompositeInPlaceHdrAlphaBytecode)},
+    };
+    ComPtr<ID3D11ComputeShader> cs[4];
+    for (unsigned i = 0; i < 4; ++i)
+        hr(device->CreateComputeShader(shaders[i].bytes, shaders[i].size, nullptr, &cs[i]), "joint production shader twin");
+    D3D11_BUFFER_DESC bd{}; bd.ByteWidth = sizeof(edvr::UiLayerCompositeParams); bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    ComPtr<ID3D11Buffer> constants; hr(device->CreateBuffer(&bd, nullptr, &constants), "joint composite constants");
+    edvr::UiBlendRt opaque, multiply;
+    multiply.enable = true; multiply.src = edvr::uiblend::kZero; multiply.dst = edvr::uiblend::kSrcColor;
+    multiply.mask = edvr::uiblend::kWriteRgb;
+    edvr::UiBlendRt overState, multiplyState, planeState;
+    check(edvr::uiLayerConvertBlend(opaque, &overState) && edvr::uiLayerConvertBlend(multiply, &multiplyState) &&
+        edvr::uiLayerMultiplyBlend(multiply, &planeState), "joint fixture accepted production blend shapes");
+    const float black[4] = {0,0,0,1}, white[4] = {1,1,1,1};
+    unsigned cases = 0, changed[3]{};
+    for (unsigned numerator : {4u, 5u, 6u}) {
+        const unsigned lw = width*numerator/4, lh = height*numerator/4;
+        check(edvr::uiLayerFgSupportedSize(width, height, lw, lh), "joint native 100/125/150 dimensions");
+        edvr::UiLayerSmaa smaa; edvr::UiLayerFxaa fxaa; edvr::UiLayerSmaaFail failure;
+        check(edvr::uiLayerSmaaEnsure(smaa, device, lw, lh, &failure) == edvr::UiLayerSmaaState::kMade,
+            "joint production SMAA resources");
+        check(edvr::uiLayerFxaaEnsure(fxaa, device, lw, lh, &failure) == edvr::UiLayerSmaaState::kMade,
+            "joint production FXAA resources");
+        // Ordinary opacity, multiply only, coincident and offset overlaps,
+        // coloured translucent/multiply overlap, and additive-only light.
+        for (unsigned fixture = 0; fixture < 6; ++fixture) {
+            const bool useMult = fixture != 0 && fixture != 5;
+            auto layer = surface(device, context, lw, lh, edvr::kUiLayerClear);
+            auto mult = surface(device, context, lw, lh, edvr::kUiLayerMultClear);
+            auto direct = surface(device, context, lw, lh, white);
+            if (fixture != 1) {
+                edvr::UiBlendRt game = opaque, converted = overState;
+                const float ink[4] = {16.f/255, 8.f/255, 4.f/255, 128.f/255};
+                const float* colour = black;
+                if (fixture >= 4) {
+                    game.enable = true; game.src = edvr::uiblend::kOne;
+                    game.dst = fixture == 4 ? edvr::uiblend::kInvSrcAlpha : edvr::uiblend::kOne;
+                    check(edvr::uiLayerConvertBlend(game, &converted), "joint coloured or additive blend converts");
+                    colour = ink;
+                }
+                raster.draw(device, context, layer, lw, lh, converted, colour, 0);
+                raster.draw(device, context, direct, lw, lh, game, colour, 0);
+            }
+            if (useMult) {
+                const unsigned phase = fixture == 3 ? 1 : 0;
+                const float tint[4] = {64.f/255, 128.f/255, 192.f/255, 1};
+                const float* colour = fixture == 4 ? tint : black;
+                raster.draw(device, context, layer, lw, lh, multiplyState, colour, phase);
+                raster.draw(device, context, mult, lw, lh, planeState, colour, phase);
+                raster.draw(device, context, direct, lw, lh, multiply, colour, phase);
+            }
+            const auto original = readAll(device, context, layer.tex.Get());
+            const auto multPixels = readAll(device, context, mult.tex.Get());
+            const auto directPixels = readAll(device, context, direct.tex.Get());
+            for (unsigned aa = 0; aa < 3; ++aa) {
+                auto* filtered = aa == 1 ? edvr::uiLayerSmaaRun(smaa, context, layer.srv.Get()) :
+                    aa == 2 ? edvr::uiLayerFxaaRun(fxaa, context, layer.srv.Get()) : layer.srv.Get();
+                check(filtered != nullptr, "joint production smoothing output");
+                ComPtr<ID3D11Resource> resource; ComPtr<ID3D11Texture2D> filteredTexture;
+                filtered->GetResource(&resource); hr(resource.As(&filteredTexture), "joint finished layer texture");
+                const auto pixels = readAll(device, context, filteredTexture.Get());
+                if (pixels != original) ++changed[aa];
+                // The AA algorithms intentionally remain unchanged. This
+                // oracle starts AFTER they filter L/T, with M still separate;
+                // it does not claim equivalence to smoothing the pre-AA affine
+                // operator, which would require sharing the AA weights with M.
+                auto stalePixels = pixels; for (auto& pixel : stalePixels) pixel[3] = 255;
+                auto stale = image(device, {}, false, lw, lh);
+                context->UpdateSubresource(stale.tex.Get(), 0, nullptr, stalePixels.data(), lw*sizeof(Pixel), 0);
+                std::vector<Pixel> native;
+                for (unsigned variant = 0; variant < 4; ++variant) for (unsigned mode = 0; mode < (variant ? 2u : 5u); ++mode) {
+                    const auto got = dispatch(device, context, cs[variant].Get(), constants.Get(), variant, mode,
+                        lw, lh, useMult, Pixel{255,255,255,173}, variant >= 2 ? stale.srv.Get() : filtered,
+                        mult.srv.Get(), filtered);
+                    if (!variant && !mode) native = got;
+                    if (mode == 0) check(got == native, "joint native, in-place and HDR-alpha twins are byte-identical");
+                    unsigned maxError = 0;
+                    for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+                        const auto at = size_t(y)*width+x;
+                        const auto expected = integrate(pixels, multPixels, directPixels, lw, x, y, numerator, useMult);
+                        bool covered = false;
+                        double minAttenuation = 1, meanAttenuation = 0;
+                        for (unsigned c = 0; c < 3; ++c) {
+                            covered = covered || expected.light[c] != 0 || expected.attenuation[c] < 1.-1e-12;
+                            minAttenuation = (std::min)(minAttenuation, expected.attenuation[c]);
+                            meanAttenuation += expected.attenuation[c]/3.;
+                        }
+                        const int alpha = covered ? (std::max)(1, int(std::ceil((1-minAttenuation)*255.-1e-10))) : 0;
+                        for (unsigned c = 0; c < 3; ++c) {
+                            const double colour = expected.light[c]+expected.attenuation[c];
+                            int want = byte(colour);
+                            if (mode == 1) want = byte(expected.light[c]+(c == 1 ? .08 : c == 2 ? .25 : 0)*(1-meanAttenuation));
+                            if (mode == 2 && !covered) want = 0;
+                            if (mode == 3) want = byte(expected.light[c]);
+                            if (mode == 4) want = byte((std::min)(1., colour)-(1-got[at][3]/255.));
+                            const unsigned error = unsigned(std::abs(int(got[at][c])-want));
+                            maxError = (std::max)(maxError, error);
+                            if (!aa && !mode) {
+                                const int directError = std::abs(int(got[at][c])-byte(expected.direct[c]));
+                                if (directError > 1) std::printf("joint direct quality=%u fixture=%u x=%u y=%u channel=%u got=%u want=%d\n",
+                                    numerator*25, fixture, x, y, c, got[at][c], byte(expected.direct[c]));
+                                check(directError <= 1, "joint actual converted draws equal direct rendering before area filtering");
+                            }
+                            if (mode == 4) check(std::abs(int(got[at][c])+255-int(got[at][3])-int(native[at][c])) <= 1,
+                                "joint NVIDIA UI plus HUDless reconstructs native within one UNORM step");
+                        }
+                        const int wantAlpha = mode == 2 ? (covered ? 255 : 0) : mode == 3 ? byte(1-expected.transmittance) :
+                            mode == 4 ? alpha : 173;
+                        check(std::abs(int(got[at][3])-wantAlpha) <= (mode == 3 || mode == 4 ? 1 : 0),
+                            "joint coverage, legacy alpha and NVIDIA alpha keep their respective contracts");
+                        if (mode == 4 && !covered) check(got[at] == Pixel{}, "joint neutral export remains RGBA0");
+                    }
+                    if (maxError > 1) std::printf("joint filter quality=%u fixture=%u aa=%u variant=%u mode=%u max_error=%u\n",
+                        numerator*25, fixture, aa, variant, mode, maxError);
+                    check(maxError <= 1, "joint production sampling matches independent dense operator oracle within one UNORM step");
+                    ++cases;
+                }
+            }
+        }
+        context->ClearState();
+    }
+    check(changed[1] && changed[2], "joint SMAA and FXAA controls actually change raster edges");
+    std::printf("joint filter: %u shader cases, 100/125/150, raw/SMAA/FXAA, four native/debug twins and three exports; changed SMAA=%u FXAA=%u\n",
+        cases, changed[1], changed[2]);
+}
+} // namespace joint_filter_test
+
 static void gpu() {
     namespace adapter = edvr::ui_layer_fg;
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
@@ -822,6 +1086,7 @@ static void gpu() {
     retirementCases(device.Get(), context.Get());
     for (unsigned layerSize : {8u, 10u, 12u})
         directCaptureCases(device.Get(), context.Get(), layerSize);
+    joint_filter_test::run(device.Get(), context.Get());
     ComPtr<ID3D11ComputeShader> sentinelShader;
     hr(device->CreateComputeShader(edvr::kUiLayerCompositeInPlaceBytecode, sizeof(edvr::kUiLayerCompositeInPlaceBytecode),
         nullptr, &sentinelShader), "distinct sentinel CS");

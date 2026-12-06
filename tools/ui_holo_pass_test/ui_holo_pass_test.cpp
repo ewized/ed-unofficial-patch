@@ -1115,10 +1115,10 @@ void testCompositeInPlace(Device& d) {
     // The controls: a shader that drifts from the composite must be caught by these same cases.
     struct Mutant { const char* name; const char* from; const char* to; };
     static const Mutant mutants[] = {
-        {"drops the multiply", "l.rgb + f.rgb * l.a * m;", "l.rgb + f.rgb * l.a;"},
-        {"skips when the layer is only mostly transparent", "l.a == 1.0 &&", "l.a > 0.5 &&"},
+        {"drops the multiply", "l.rgb + f.rgb * attenuation;", "l.rgb + f.rgb * l.a;"},
+        {"skips when attenuation is only mostly transparent", "all(attenuation == float3(1, 1, 1))", "all(attenuation > float3(0.5, 0.5, 0.5))"},
         {"ignores the region's origin", "int2 p = region.xy + int2(id.xy);", "int2 p = int2(id.xy);"},
-        {"skips every texel", "if (mode == 0 && all(l.rgb == float3(0, 0, 0)) && l.a == 1.0 && all(m == float3(1, 1, 1))) return;", "return;"},
+        {"skips every texel", "if (mode == 0 && all(l.rgb == float3(0, 0, 0)) && all(attenuation == float3(1, 1, 1))) return;", "return;"},
         {"stores the frame's alpha as 1", "Frame[p] = float4(saturate(c), f.a);", "Frame[p] = float4(saturate(c), 1.0);"},
     };
     ComPtr<ID3D11ComputeShader> mutantCs[std::size(mutants)];

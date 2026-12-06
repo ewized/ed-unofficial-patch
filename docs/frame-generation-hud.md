@@ -2,15 +2,19 @@
 
 ## Status
 
-The latest flight matches installed `d07840883`; the user reports reduced but
-remaining UI blur and generated delivery stopping when shaking their head. The
-log proves a camera-ownership rejection and native fallback while 2x stays
-requested, not the timing of the reported head shake. The later fixed-2x
-selection is logged. Exact persistent recovery and live full/HUDless/UI
-ownership remain unresolved. Earlier `2bf062c49` logs include two multiply
-draws per source; that establishes routing, not their color or affected pixels.
-The history correction was installed with all 98 protected paths unchanged.
-Synthetic clean-input NVIDIA stroke errors remain. No game setting is changed.
+Baseline `982bbf473` retains the earlier history correction and changes only
+Auto thresholds. The user still reports UI blur and head-shake dropouts. New
+code proofs identify two candidate defects: absolute camera continuity can
+select stale rows during a matching fast head turn, and independent filtering
+of layer transmittance and multiply shading darkens their shared edges. The
+camera candidate also compares selected-camera and runtime-head deltas in the
+same treated-eye basis. The 3-degree disagreement limit is unchanged. The
+production chooser changes from 41/45 failed assertions to 45/45 passing; 563
+temporal assertions pass. The corrected final UI resampler passes 765,849 WARP
+checks including 594 native/debug/export cases; the real D3D12 output path
+passes 3,264,652 checks with synthetic NGX admission. All 302 full native
+Windows checks pass in 302.6 seconds; the corrections are ready for a local
+headset test. No game setting is changed.
 
 The shared HUD Panels path includes ship and on-foot families at 100%, 125% and
 150%. Its old export used one minus layer transmittance as UI alpha; additive
@@ -19,13 +23,10 @@ nonzero-alpha requirement for UI pixels. Numeric production-shader regression
 fails on the old source. NVIDIA-recomposed generated pixels are copied once,
 without separate HUD textures or another projection.
 
-The candidate encodes a whole RGBA8 alpha step for additive light and rounds
-ordinary/multiply attenuation upward. It compensates UI RGB against clamped
-native color, preserving the full/UI/HUDless identity and neutral RGBA0.
-Additive coverage carries at most one byte of world per channel, instead of the
-complete opaque world patch. Ordinary opacity changes by at most one byte. This
-is an input-contract correction; the numeric thin-HUD comparison does not
-establish a headset improvement.
+The installed export encodes a whole RGBA8 alpha step for additive light and
+rounds attenuation upward, compensating UI RGB against clamped native color.
+This preserves the full/UI/HUDless identity and neutral RGBA0; it does not
+establish a headset improvement or correct a wrongly filtered native target.
 
 The corrected source-proven gap is temporal history: a recognized HUD fallback
 can pollute SR history, while old admission forgets it on the next sequence.
@@ -60,6 +61,58 @@ world input or that the affected element reached the UI input.
 
 ## Evidence and ruled-out causes
 
+- Full native validation of both corrections passes all 302 named checks in
+  302.6 seconds, including the gated HUD WARP regression and temporal
+  arithmetic. Optional FSR3/FSR4 SDK cases, archived game builds 332841/334473,
+  D3D debug-layer linkage and the symlink-privilege fixture are skipped for the
+  same unavailable dependencies/host capabilities as the baseline. The settings
+  audit and full check/skip names are retained with the local install record.
+  No screenshots or new vendor-interpolation quality claim are used as proof.
+- The 3-degree limit is ED-UP's camera-selection/ownership heuristic,
+  documented in `temporal_math.h` with its stale/parked-camera history. It is
+  not a numeric requirement found in NVIDIA's pinned [DLSS-G integration
+  guide](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_G.md).
+  The candidate corrects which motions and bases are compared; it retains the
+  existing limit on disagreement with measured head motion.
+- December 6 head-motion proof on `982bbf473`: the complete production chooser,
+  extracted unchanged into a native MSVC CPU harness, fails 41 of 45
+  assertions. The candidate passes the same 45. Fast yaw/pitch with stale,
+  twin, auxiliary, and wrong-camera competitors retain the current measured
+  camera. Another camera more than 3 degrees from the head remains excluded;
+  missing head metadata and null deltas retain legacy behavior. Separate
+  physical canted-eye poses with a 12-degree pitch produce a false 6.201-degree
+  residual in the old comparison; mapping both endpoints to the actual treated
+  eye reduces it to 0.000000214 degrees and all four ownership checks pass at
+  the unchanged 3-degree limit. The shared arithmetic passes 563 assertions,
+  including stale cameras, invalid poses, ambiguous canted switches and the
+  existing parked-camera controls. This proves selection/basis defects, not the
+  exact timestamp or all causes of the reported head-shake dropout. Historical
+  `d07840883` geometry reports parallel eyes; the canted cases protect other
+  eye geometry and do not establish that flight's cause.
+- December 6 UI sampling proof on `982bbf473`: the actual production blend
+  conversion and WARP shader produce RGB 50 instead of 113 at coincident opaque
+  coverage and multiply edges when downsampling 5340 to 3560. The old shader
+  computes `mean(T)*mean(M)` instead of `mean(T*M)`. Its 100% unsmoothed
+  control and full/UI/HUDless identity pass, so identity alone cannot certify
+  native color correctness. The candidate must cofilter the attenuation in
+  native, in-place, HDR-alpha and NVIDIA export twins. This fixture does not
+  establish the affected game's pixel ownership or eliminate NVIDIA
+  interpolation error. The same full-extent witness passes after correction:
+  170,963 checks, RGB 113, no differing sampled channels. The gated dense WARP
+  suite covers 100/125/150%, raw/SMAA/FXAA, four native/debug twins and three
+  exports; native/export identity and original error bounds remain enforced.
+  Its oracle begins after the existing Layer L/T smoothing, with Mult separate.
+  Equivalence to smoothing the pre-AA joint operator is unproved; the AA
+  algorithms and vendor interpolation behavior are unchanged.
+- Ruled out as an independent clean-input recovery deadlock: the unchanged
+  coordinator passes 890 existing plus 632 added scratch checks, recovering
+  within four clean sources after camera aborts, generic invalidation, split
+  eye resets, sequence gaps and long door refusal. The historical 70-second
+  ARMING interval also recovers without a configuration change; unknown
+  coverage rises by 5,586 while refused/busy counts stay flat. Exact upstream
+  UI-door admission remains unproved. Keep recovery policy unchanged on this
+  negative evidence; log the actual UI refusal and per-source camera verdict
+  rather than interpreting generic failure 3 as an unsupported engine.
 - December 6 `d07840883` flight: SteamVR/OpenXR, 90 Hz, 1780x1780 source and
   3560x3560 output per eye. Sequence 9481 logs camera refusal `0x31`, followed
   by source refusal 5 and native fallback. Provenance lacks `g_rowsDeltaOwn`:

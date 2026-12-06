@@ -61,6 +61,12 @@ struct NativeFgGuides {
     uint32_t provenance = 0, sceneFrame = 0, headFrame = 0, eyesFrame = 0, sceneDraws = 0;
     int selectedEye = -1, previousSelectedEye = -1;
     float rawProjection[2]{};
+    // Actual per-eye temporal gate result; -1 means not measured. Logging
+    // evidence only: neither this nor chooser flags authorize FG admission.
+    int cameraGateVerdict = -1;
+    float cameraHeadResidualDeg = -1;
+    bool cameraResidualMapped = false;
+    uint32_t cameraChoiceFlags = 0;
 };
 // Called only in the successful full-eye SR branch, before guide reuse.
 void nativeFgCaptureGuides(ID3D11DeviceContext*, const NativeFgGuides&) noexcept;

@@ -458,6 +458,36 @@ inline bool temporalFgEyePair(const float prev[12], const float now[12],
     return true;
 }
 
+// Compare a selected scene camera with the runtime's measured eye delta in
+// the SAME eye basis. A large matching head turn is continuous; only its
+// disagreement with the head is judged against the camera gate's 3 degrees.
+// Optional differenceOut receives that same-basis residual rotation. False
+// leaves outputs untouched: missing/invalid poses or ambiguous canted source
+// changes cannot authorize a head-relative camera choice.
+inline bool temporalCameraHeadResidual(const float prev[12], const float now[12],
+                                       int prevSource, int nowSource, int target,
+                                       const float prevEyes[2][12], const float nowEyes[2][12],
+                                       const float* eyeDelta, float& residual,
+                                       float* differenceOut = nullptr) noexcept {
+    if (!eyeDelta || !temporalRowsAreRotation(prev) || !temporalRowsAreRotation(now)) return false;
+    for (int i = 0; i < 12; ++i)
+        if (!std::isfinite(prev[i]) || !std::isfinite(now[i])) return false;
+    float headRows[12]{};
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) headRows[r * 4 + c] = eyeDelta[r * 3 + c];
+    if (!temporalRowsAreRotation(headRows)) return false;
+    float before[12], after[12];
+    if (!temporalFgEyePair(prev, now, prevSource, nowSource, target, prevEyes, nowEyes, before, after)) return false;
+    float cameraDelta[9], ignoredTv[3], ignoredMove[3], headT[9], difference[9];
+    temporalWorldFromRows(before, after, cameraDelta, ignoredTv, ignoredMove);
+    temporalTranspose3(eyeDelta, headT);
+    temporalMul3(cameraDelta, headT, difference);
+    const float angle = temporalRotationAngleDeg(difference);
+    if (!std::isfinite(angle)) return false;
+    residual = angle;
+    if (differenceOut) memcpy(differenceOut, difference, sizeof(difference));
+    return true;
+}
+
 // A camera translation of at least this many metres in one frame is the
 // floating origin moving, not the camera: Elite re-anchors its world about
 // every 5 km of travel. The VR gate below and the flat resolver share it.

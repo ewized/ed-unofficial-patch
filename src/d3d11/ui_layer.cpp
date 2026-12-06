@@ -8309,7 +8309,42 @@ bool uiLayerFgObserveCoverage(uint64_t sequence, unsigned eye, ID3D11Texture2D* 
     const uint32_t region[4], const float layerUv[4], bool& hasUi) noexcept {
     hasUi = false;
     UiLayerFgFacts facts;
-    if (!uiLayerFgSource(nullptr, sequence, eye, frame, region, layerUv, facts, nullptr, nullptr)) return false;
+    UiLayerFgInfo info;
+    const bool admitted = uiLayerFgSource(nullptr, sequence, eye, frame, region, layerUv, facts, nullptr, &info);
+    // Telemetry only. Foreign-owner refusals can arrive on another thread;
+    // their counters must not race the render owner's observations.
+    struct CoverageNote {
+        std::atomic<uint64_t> failures{0};
+        std::atomic<uint64_t> nextTransitionAt{0};
+        std::atomic<UiLayerFgRefusal> refusal{UiLayerFgRefusal::None};
+    };
+    static CoverageNote notes[3];
+    auto& note = notes[eye < 2 ? eye : 2];
+    const auto refusal = admitted ? UiLayerFgRefusal::None : info.refusal;
+    const auto previous = note.refusal.exchange(refusal, std::memory_order_relaxed);
+    const auto failures = admitted ? note.failures.load(std::memory_order_relaxed) :
+        note.failures.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool countedNote = !admitted && (failures <= 12 || failures % 600 == 0);
+    bool transitionNote = false;
+    if (!countedNote && refusal != previous) {
+        const uint64_t now = GetTickCount64();
+        auto next = note.nextTransitionAt.load(std::memory_order_relaxed);
+        transitionNote = now >= next && note.nextTransitionAt.compare_exchange_strong(
+            next, now + 1000, std::memory_order_relaxed);
+    }
+    if (countedNote || transitionNote) {
+        // Canonical bits 0..11, in this order; true means the fact is set,
+        // including exclusion facts such as scope, world and sceneUi.
+        const bool fields[] = {facts.arguments, facts.owner, facts.available, facts.sequence,
+            facts.eye, facts.size, facts.scope, facts.ripple, facts.world, facts.sceneUi,
+            facts.complete, facts.hasUi};
+        uint32_t mask = 0;
+        for (unsigned bit = 0; bit < 12; ++bit) if (fields[bit]) mask |= 1u << bit;
+        Log::get().note("fg ui coverage: seq=%llu eye=%u refusal=%u facts=0x%03X failures=%llu",
+            static_cast<unsigned long long>(sequence), eye, static_cast<unsigned>(refusal), mask,
+            static_cast<unsigned long long>(failures));
+    }
+    if (!admitted) return false;
     hasUi = facts.hasUi;
     return true;
 }

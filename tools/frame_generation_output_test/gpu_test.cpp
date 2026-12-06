@@ -163,6 +163,16 @@ FilteredPixel filterHud(unsigned x, unsigned y, bool supersampled, Sample sample
     for (auto& channel : filtered) channel /= 9.f;
     return filtered;
 }
+// Integrate the rendered affine operator before reducing the footprint. A
+// multiply correlated with coverage cannot use a product of filtered means.
+template<class LayerSample, class MultSample>
+FilteredPixel filterAttenuation(unsigned x, unsigned y, bool supersampled, LayerSample layerSample, MultSample multSample) {
+    return filterHud(x, y, supersampled, [&](unsigned sx, unsigned sy) {
+        const auto l = layerSample(sx, sy), m = multSample(sx, sy);
+        return FilteredPixel{float(l[3])*m[0]/255.f, float(l[3])*m[1]/255.f,
+            float(l[3])*m[2]/255.f, float(l[3])};
+    });
+}
 ComPtr<ID3D11Texture2D> image(ID3D11Device* device, DXGI_FORMAT format, const void* pixels, UINT pitch,
                              bool shared = false, unsigned imageWidth = width, unsigned imageHeight = height) {
     D3D11_TEXTURE2D_DESC desc{}; desc.Width = imageWidth; desc.Height = imageHeight;
@@ -345,7 +355,10 @@ void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3
         const auto mult=filterHud(x,y,supersampled,[&](unsigned sx,unsigned) {
             return ui[eye].useMult && !ui[eye].empty ? multiplyAt(eye,sx,supersampled) : emptyMultiply;
         });
-        const bool covered=nativeHud!=FilteredPixel{0,0,0,255} || mult!=FilteredPixel{255,255,255,255};
+        const auto attenuation = filterAttenuation(x, y, supersampled,
+            [&](unsigned sx, unsigned sy) { return ui[eye].empty ? emptyLayer : hudLayer(route,eye,sx,sy,supersampled); },
+            [&](unsigned sx, unsigned) { return ui[eye].useMult && !ui[eye].empty ? multiplyAt(eye,sx,supersampled) : emptyMultiply; });
+        const bool covered=nativeHud!=FilteredPixel{0,0,0,255} || attenuation!=FilteredPixel{255,255,255,255};
         check(std::memcmp(hudless, scene.data(), sizeof(scene)) == 0, "borrowed HUD-less is the exact stereo world");
         if (covered && coverage[3] == 0) std::printf(
             "prep coverage failure route=%u eye=%u x=%u y=%u layer=(%.9g,%.9g,%.9g,%.9g) multiply=(%.9g,%.9g,%.9g) UI8=(%u,%u,%u,%u)\n",
@@ -372,7 +385,7 @@ void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3
         if (!covered) check(coverage[0] == 0 && coverage[1] == 0 && coverage[2] == 0 && coverage[3] == 0,
             "the exact neutral operator exports transparent black");
         for (unsigned c = 0; c < 3; ++c) {
-            const float expected = nativeHud[c] + scene[c] * nativeHud[3] * mult[c] / (255.f * 255.f);
+            const float expected = nativeHud[c] + scene[c] * attenuation[c] / 255.f;
             // These are stored-space byte values, with no extra gamma decode.
             // The production full target is UNORM: clamp both the native blend
             // and UI-over-HUDless before comparing their quantized pixels.
@@ -746,11 +759,11 @@ void run() {
                 const auto expectedLayer = filterHud(x, y, supersampled, [&](unsigned sx, unsigned sy) {
                     return empty ? emptyLayer : hudLayer(route, e, sx, sy, supersampled);
                 });
-                const auto mult = filterHud(x, y, supersampled, [&](unsigned sx, unsigned) {
-                    return ui[e].useMult && !empty ? multiplyAt(e, sx, supersampled) : emptyMultiply;
-                });
+                const auto attenuation = filterAttenuation(x, y, supersampled,
+                    [&](unsigned sx, unsigned sy) { return empty ? emptyLayer : hudLayer(route,e,sx,sy,supersampled); },
+                    [&](unsigned sx, unsigned) { return ui[e].useMult && !empty ? multiplyAt(e,sx,supersampled) : emptyMultiply; });
                 const bool covered = expectedLayer != FilteredPixel{0, 0, 0, 255} ||
-                    mult != FilteredPixel{255, 255, 255, 255};
+                    attenuation != FilteredPixel{255, 255, 255, 255};
                 if (p == uiImage && supersampled && x == hudEdge) {
                     if (!alphaRoute(route))
                         check(expectedLayer[3] > layer(e, supersampledHudEdge, 0, true)[3] && expectedLayer[3] < 255.f,
@@ -764,7 +777,7 @@ void run() {
                     for(unsigned c=0;c<4;++c)check(actual[c]==expectedWorld[c],
                         "translated world and all generated phases preserve exact pixels even under protected native HUD regions");
                 for (unsigned c = 0; c < 3; ++c) {
-                    float result = expectedLayer[c] + expectedWorld[c] * (expectedLayer[3] / 255.f) * (mult[c] / 255.f);
+                    float result = expectedLayer[c] + expectedWorld[c] * attenuation[c] / 255.f;
                     if((p>0&&p<phases)||p==nativeWorldImage)result=expectedWorld[c];
                     if (p == uiImage) result = alphaRoute(route) ? expectedLayer[c] : covered ? result : 0;
                     check(std::abs(int(actual[c]) - int(std::lround(result))) <= 1,
