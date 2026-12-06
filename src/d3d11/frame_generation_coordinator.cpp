@@ -2460,7 +2460,7 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     c->producer=std::make_shared<Producer>(); c->producer->resourceEpoch=c->resourceEpoch.load();
     const auto* sameProducer=c->producer.get();
     check(nativeFgAutoRequested()&&report.requestedMultiplier==0&&report.state==EDVR_FG_ARMING);
-    fg_auto::Sample load;load.valid=true;load.session=7;load.cpuMs=14;load.gpuMs=13;load.periodMs=1000./90;
+    fg_auto::Sample load;load.valid=true;load.session=7;load.cpuMs=20;load.gpuMs=19;load.periodMs=1000./90;
     for(unsigned i=1;i<=250;++i){load.nowMs=i*11;load.cpuSequence=load.gpuSequence=i;nativeFgAutoObserve(load);}
     table.getStatus(table.context,&report);
     check(report.requestedMultiplier==2&&report.configGeneration==autoConfiguration&&c->producer.get()==sameProducer);

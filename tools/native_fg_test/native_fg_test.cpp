@@ -23,7 +23,7 @@ void automaticPolicy() {
   Policy policy;Sample s;s.valid=true;s.session=1;s.periodMs=1000./90;s.cpuMs=4;s.gpuMs=7;
   for(unsigned i=1;i<=250;++i){s.nowMs=i*11;s.cpuSequence=s.gpuSequence=i;policy.observe(s);}
   check(policy.status().multiplier==0,"Auto retains native90 with measured headroom");
-  s.cpuMs=14;s.gpuMs=13;
+  s.cpuMs=20;s.gpuMs=19;
   for(unsigned i=0;i<100;++i){s.nowMs+=11;++s.cpuSequence;++s.gpuSequence;policy.observe(s);}
   check(policy.status().multiplier==2,"sustained real work pressure enables2x");
   const auto entered=policy.status().transitions;
@@ -41,7 +41,7 @@ void automaticPolicy() {
   check(policy.status().multiplier==0&&policy.status().reason==Reason::Fault,"terminal fault stays native until explicit reset");
   policy.reset();s.fault=false;s.valid=false;policy.observe(s);
   check(policy.status().multiplier==0,"missing measurements never guess that generation is beneficial");
-  policy.reset();s={};s.valid=true;s.session=1;s.cpuMs=14;s.gpuMs=13;
+  policy.reset();s={};s.valid=true;s.session=1;s.cpuMs=20;s.gpuMs=19;
   bool stable=true;
   for(unsigned i=1;i<=1800;++i){
     const auto cadence=policy.status().multiplier;
@@ -52,6 +52,43 @@ void automaticPolicy() {
   check(stable&&policy.status().transitions==1,"panel90 budget stays fixed when native credits change from90 to45");
   check(panelPeriodMs(0)==0&&panelPeriodMs(-1)==0&&panelPeriodMs(10000)==0,
     "unknown or invalid physical refresh cannot authorize Auto");
+
+  // These are native-work rates at 90 Hz, scaled with the physical panel.
+  // They exclude generated FPS and the runtime's half-rate credit wait.
+  for(double hz:{60.,72.,80.,90.,120.,144.}){
+    Policy thresholds;Sample t;t.valid=true;t.session=1;t.periodMs=panelPeriodMs(hz);
+    const double scale=90./hz;
+    auto workRate=[&](double fps,unsigned count){
+      t.cpuMs=4*scale;t.gpuMs=1000./fps*scale;
+      for(unsigned i=0;i<count;++i){t.nowMs+=20;++t.cpuSequence;++t.gpuSequence;thresholds.observe(t);}
+    };
+    workRate(85,250);
+    check(thresholds.status().multiplier==0,"native rate above80/90 of refresh leaves Auto off");
+    workRate(70,250);
+    check(thresholds.status().multiplier==0,"usable native70/90 rate leaves Auto off");
+    workRate(56,250);
+    check(thresholds.status().multiplier==0,"native rate above55/90 of refresh does not enable2x");
+    workRate(54,250);
+    check(thresholds.status().multiplier==2,"native rate below55/90 of refresh enables2x");
+    workRate(75,400);
+    check(thresholds.status().multiplier==2,"native recovery inside55-to80 band retains2x");
+    workRate(81,400);
+    check(thresholds.status().multiplier==0,"native recovery above80/90 of refresh disables2x");
+  }
+
+  policy.reset();s={};s.valid=true;s.session=1;s.periodMs=panelPeriodMs(90);s.cpuMs=20;s.gpuMs=4;
+  for(unsigned i=0;i<17;++i){s.nowMs+=100;++s.cpuSequence;++s.gpuSequence;policy.observe(s);}
+  check(policy.status().multiplier==0,"elapsed dwell alone cannot replace18 fresh pressure updates");
+  for(unsigned i=0;i<20;++i){s.nowMs+=100;policy.observe(s);}
+  check(policy.status().multiplier==0,"duplicate pressure updates cannot enable2x after dwell");
+  s.nowMs+=100;++s.cpuSequence;++s.gpuSequence;policy.observe(s);
+  check(policy.status().multiplier==2,"CPU work alone can enable2x after18 pressure updates");
+  const auto enabledAt=s.nowMs;
+  s.cpuMs=s.gpuMs=4;
+  for(unsigned i=0;i<150;++i){s.nowMs+=20;++s.cpuSequence;++s.gpuSequence;policy.observe(s);}
+  check(policy.status().multiplier==2,"recovery updates cannot bypass the five-second active dwell");
+  s.nowMs=enabledAt+5001;++s.cpuSequence;++s.gpuSequence;policy.observe(s);
+  check(policy.status().multiplier==0,"sustained recovery disables2x after the active dwell");
 }
 void lifecycle() {
   fglifecycle::Reporter report;fglifecycle::Key key;

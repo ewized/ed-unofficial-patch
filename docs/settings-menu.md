@@ -17,7 +17,7 @@
     `advanced.ui_replay` (retired 48ad7689), the Foveation centre row
     (`experimental.foveation_centre`) and the three `Trim view` rows (ini-only
     since 2026-09-29). Its `Settlement detail` row: removed 2026-10-08 (claude/remove-settlement-detail).
-  - **NVIDIA low latency:** [Reflex frame timing](input-latency.md#reflex-frame-timing) describes how the native VR session qualifies its source. 2026-12-05: native FG menu choices follow verified GPU/driver limits through 32x, retaining saved settings; not built or tested. See "Frame generation in native OpenXR VR" below.
+  - **NVIDIA low latency:** [Reflex frame timing](input-latency.md#reflex-frame-timing) describes how the native VR session qualifies its source. 2026-12-05: native FG menu choices follow verified GPU/driver limits through 32x, retaining saved settings; not built or tested. 2026-12-06: Auto targets estimated native 55/80 FPS at 90 Hz, scaled with refresh; all 302 full native checks pass in 207.7 s. See "Frame generation in native OpenXR VR" below.
   - Monitor page: no rows the compositor's frame timing filled (frame_flag v34).
   - Single-line overlay: fits text, keeps font size across OpenXR resolutions,
     and shows application GPU/CPU timings. Full desktop gates passed;
@@ -380,6 +380,21 @@ native cadence and switches between native and 2x using recent CPU and GPU
 application timing. You can change the multiplier during a session. If both
 frame generation and NVIDIA low latency were Off at launch, select frame
 generation and restart Elite to start Reflex.
+
+Auto keeps native rendering through modest slowdowns and enables 2x only under
+sustained load. The [policy](../src/d3d11/frame_generation_auto_policy.h)
+smooths fresh CPU-work and application-render GPU measurements independently
+with an exponential moving average (EMA), weighting each new sample by 0.1.
+Work is the larger of those estimates; pose-credit pacing waits are excluded.
+Auto enables 2x when `work > period * 90 / 55` for 18 consecutive fresh
+qualifying updates and native mode has lasted at least 1.5 seconds. It returns
+to native when `work < period * 90 / 80` for 120 consecutive fresh qualifying
+updates and 2x has lasted at least 5 seconds. These are minimum times in the
+current mode, alongside the update counts. The period comes from the physical
+display refresh rate. At 90 Hz, the thresholds mean enabling below an estimated
+native 55 FPS and disabling above 80 FPS; equality and the band between them
+retain the current cadence. Both FPS thresholds scale proportionally with
+refresh: `55 * refreshHz / 90` and `80 * refreshHz / 90`.
 
 Opening the VR menu requests a background capability query on the game's
 adapter, including while frame generation is Off. The menu offers **Off**,

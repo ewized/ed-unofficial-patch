@@ -36,6 +36,10 @@ struct Status {
 // includes the pose-credit wait, and overlapping CPU/GPU intervals are not added.
 // This is a load policy, not a measurement of total multi-queue GPU cost.
 class Policy {
+    // At 90 Hz, enable below an estimated native-work rate of 55 FPS and
+    // recover above 80 FPS. Scale both rates with physical panel refresh;
+    // generated FPS and pose-credit waits never determine this load estimate.
+    static constexpr double enableWorkPeriods=90./55.,disableWorkPeriods=90./80.;
     Status out_{};
     uint64_t session_=0,lastCpu_=0,lastGpu_=0,lastValid_=0,changed_=0,cooldown_=0;
     unsigned pressured_=0,recovered_=0;
@@ -73,11 +77,11 @@ class Policy {
         if(s.nowMs<cooldown_){out_.reason=Reason::Measuring;return out_.multiplier;}
         const double work=(std::max)(out_.cpuMs,out_.gpuMs);
         if(!out_.multiplier){
-            recovered_=0;pressured_=work>s.periodMs*.96?pressured_+1:0;
+            recovered_=0;pressured_=work>s.periodMs*enableWorkPeriods?pressured_+1:0;
             out_.reason=pressured_?Reason::Measuring:Reason::NativeHeadroom;
             if(pressured_>=18&&s.nowMs-changed_>=1500)choose(2,Reason::SustainedLoad,s.nowMs);
         }else{
-            pressured_=0;recovered_=work<s.periodMs*.70?recovered_+1:0;
+            pressured_=0;recovered_=work<s.periodMs*disableWorkPeriods?recovered_+1:0;
             if(recovered_>=120&&s.nowMs-changed_>=5000)choose(0,Reason::RecoveredHeadroom,s.nowMs);
         }
         return out_.multiplier;
