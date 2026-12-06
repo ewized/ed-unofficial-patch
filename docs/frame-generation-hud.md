@@ -3,17 +3,15 @@
 ## Status
 
 The user reports game-HUD ghosting with NVIDIA UI Recomposition and considers
-the replacement a failed headset test on December 6. Both latest available
-flight logs match installed `57aa4974c`; they show 2x, requested
-`ui_recomposition=1`, qualified stereo and generated delivery. This proves
-generation ran, rather than that every UI pixel was handled correctly. The
-coverage correction passes full native Windows validation in 260.0 seconds,
-with 302 named checks; it does not establish game-HUD stability. Live
-full/HUDless/UI ownership remains unproved. The current source does not remove
-HUD from the captured world plane; it assumes the earlier redirect/temporal
-path excluded it. The current candidate corrects the UI export's documented
-alpha contract; this does not establish the cause of the reported ghosting. No
-game setting is changed.
+the replacement a failed headset test on December 6. The latest inspected
+flight matches `2bf062c49`: Auto selected 2x with HUD Panels at 150%, including
+two multiply draws per source. Those draws establish routing, not their color
+or the affected pixels. The history correction `d07840883` is now installed and
+verified after Elite was closed, with all 98 protected paths unchanged. There
+is no headset result for it yet. Live full/HUDless/UI ownership remains
+unproved; extraction and SR history must both exclude HUD. Synthetic
+clean-input NVIDIA stroke errors are still unresolved. No game setting is
+changed.
 
 The shared HUD Panels path includes ship and on-foot families at 100%, 125% and
 150%. Its old export used one minus layer transmittance as UI alpha; additive
@@ -37,10 +35,13 @@ successful, exact-source NVIDIA SR reset before HUDless admission recovers;
 clean extraction alone cannot acknowledge it. Activation of HUD extraction also
 invalidates earlier scene history. No saved setting changes.
 
-The history correction passes full native Windows validation in 220.9 seconds,
-including the real UI-module bridge and production-shader residual witness. The
-remaining clean-input NVIDIA stroke tests are separate; this build is not proof
-of an artifact-free headset result.
+The history correction passes all 302 named full native Windows checks in 220.9
+seconds, including the real UI-module bridge and production-shader residual
+witness. Clean-version promotion passes in 57.4 seconds. This build is not
+proof of an artifact-free headset result. Keeping NVIDIA UI/HUDless inputs
+while disabling its recomposition mode reduces, but does not eliminate, the
+separate synthetic stroke errors; that private variant is not adopted. Fresh
+3560x3560 clean-input checks also retain quality failures at 2x/3x.
 
 The measured compact readout layout correction is retained. Automatic eye-run
 requests are removed; optional input 19 remains available through the normal
@@ -60,6 +61,38 @@ world input or that the affected element reached the UI input.
 
 ## Evidence and ruled-out causes
 
+- Native-size numeric check: 3560x3560 full/UI/HUDless inputs and 2314x2314
+  world guides complete 12 yaw sources in both eyes at 2x and 3x. All six
+  warmed eye/phases retain existing image-quality failures. The local stroke
+  detector flags no displacement at 2x but five at 3x, with 15 and 12
+  unobserved stroke observations respectively; unobserved is not passing.
+  Maximum registered normal shift is 4.25 pixels at 3x. Endpoint support alone
+  does not establish duplicated geometry. This is a clean synthetic input test,
+  not a measurement of the affected game HUD or the history correction's
+  effect. The earlier native attempts are incomplete: diagnostic hashing read
+  mapped write-combined upload memory byte by byte. Hashing identical cached
+  RAM bytes before copying to the upload heap fixes the harness stall. Original
+  120-second case budget, 5-second backend limit, inputs and error bounds
+  remain unchanged; new GPU runs complete in 42.0 and 46.2 seconds.
+- December 6 installation: `d07840883` passes the owner's dry run, install and
+  verify-only routes, the matching clean full-build receipt, and a
+  byte/identity audit of 98 protected settings and original-runtime paths.
+  Current Auto, HUD Panels 150% and sharp HUD antialiasing remain unchanged.
+  Optional FSR3/FSR4 SDKs and archived builds 332841/334473 are unavailable;
+  debug-layer linkage controls and the symlink-privilege fixture are skipped
+  for host capability. The complete check names and skip reasons are retained
+  with the installation verification record.
+- Ruled out as a complete clean-input fix: in four private RTX 5090 runs,
+  disabling the UI Recomposition create flag while keeping identical UI and
+  HUDless inputs reduces displaced-stroke observations from 13 to 5 for the
+  production minimal-alpha encoding, and from 4 to 0 for ordinary-alpha inputs.
+  The SDK accepts both 2x/3x cases. Existing moving intensity bounds still
+  fail; one formerly displaced minimal-alpha observation becomes unobserved,
+  not a pass. Input fingerprints and all 180 fixed CPU detector controls match.
+  Proper-alpha RGB differs between all three tested routes (recomposition on
+  with auxiliaries, off with auxiliaries, off without auxiliaries), so the
+  requested flag and auxiliary presence each affect this fixture. Neither
+  effective driver override state nor game-HUD stability is established.
 - Cross-frame ownership regression: installed `2bf062c49` passes its original
   138 CPU checks but fails the new fallback-then-clean-redirect assertion. A
   coordinator abort does not guarantee SR reset: the runtime invalidation path
