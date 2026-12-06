@@ -2,16 +2,15 @@
 
 ## Status
 
-The user reports game-HUD ghosting with NVIDIA UI Recomposition and considers
-the replacement a failed headset test on December 6. The latest inspected
-flight matches `2bf062c49`: Auto selected 2x with HUD Panels at 150%, including
-two multiply draws per source. Those draws establish routing, not their color
-or the affected pixels. The history correction `d07840883` is now installed and
-verified after Elite was closed, with all 98 protected paths unchanged. There
-is no headset result for it yet. Live full/HUDless/UI ownership remains
-unproved; extraction and SR history must both exclude HUD. Synthetic
-clean-input NVIDIA stroke errors are still unresolved. No game setting is
-changed.
+The latest flight matches installed `d07840883`; the user reports reduced but
+remaining UI blur and generated delivery stopping when shaking their head. The
+log proves a camera-ownership rejection and native fallback while 2x stays
+requested, not the timing of the reported head shake. The later fixed-2x
+selection is logged. Exact persistent recovery and live full/HUDless/UI
+ownership remain unresolved. Earlier `2bf062c49` logs include two multiply
+draws per source; that establishes routing, not their color or affected pixels.
+The history correction was installed with all 98 protected paths unchanged.
+Synthetic clean-input NVIDIA stroke errors remain. No game setting is changed.
 
 The shared HUD Panels path includes ship and on-foot families at 100%, 125% and
 150%. Its old export used one minus layer transmittance as UI alpha; additive
@@ -28,9 +27,9 @@ complete opaque world patch. Ordinary opacity changes by at most one byte. This
 is an input-contract correction; the numeric thin-HUD comparison does not
 establish a headset improvement.
 
-The next source-proven gap is temporal history: a recognized HUD fallback can
-pollute SR history, while old admission forgets the contamination on the next
-sequence. A new regression fails on installed source. The correction requires a
+The corrected source-proven gap is temporal history: a recognized HUD fallback
+can pollute SR history, while old admission forgets it on the next sequence.
+The regression fails on pre-fix `2bf062c49`. The correction requires a
 successful, exact-source NVIDIA SR reset before HUDless admission recovers;
 clean extraction alone cannot acknowledge it. Activation of HUD extraction also
 invalidates earlier scene history. No saved setting changes.
@@ -61,6 +60,23 @@ world input or that the affected element reached the UI input.
 
 ## Evidence and ruled-out causes
 
+- December 6 `d07840883` flight: SteamVR/OpenXR, 90 Hz, 1780x1780 source and
+  3560x3560 output per eye. Sequence 9481 logs camera refusal `0x31`, followed
+  by source refusal 5 and native fallback. Provenance lacks `g_rowsDeltaOwn`:
+  the temporal ownership gate short-circuits guide construction, so the two
+  zero-matrix refusal bits do not prove malformed game matrices or a wrong
+  anatomical eye. The ownership alternatives are Another (camera/head delta
+  disagreement above 3 degrees) and Parked; the log lacks the verdict/residual
+  to distinguish them. This is not a proven angular-speed cutoff. History
+  invalidation, bilateral SR HUD-history reset and native seeding precede new
+  generated pairs. The exact original HUD contamination trigger is unlogged.
+  The only logged Auto-off event is waiting for measurements while the overlay
+  is visible. A later logged user selection changes Auto to fixed 2x.
+  Persistent fallback samples retain request 2x, ARMING and no ready source;
+  they do not identify the producer admission blocker. Head-shake timing and
+  the cause of remaining blur are not established. Keep camera safety checks
+  intact; the next probe needs ownership verdict/residual and producer
+  plane/admission facts from the same source.
 - Native-size numeric check: 3560x3560 full/UI/HUDless inputs and 2314x2314
   world guides complete 12 yaw sources in both eyes at 2x and 3x. All six
   warmed eye/phases retain existing image-quality failures. The local stroke
