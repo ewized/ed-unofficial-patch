@@ -105,6 +105,10 @@ struct Stubs {
     uint64_t seq = 0;
     bool jitterOk = true;
     float jx = 0.0f, jy = 0.0f;
+    // Opt-in render-owner identity for the real FG reset bridge only.
+    bool ownerValid = false;
+    ID3D11Device* ownerDevice = nullptr;
+    ID3D11DeviceContext* ownerContext = nullptr;
     // the journal, the eye table
     bool journalKnown = true, journalOnFoot = true;
     const void* eyeRes[2] = {nullptr, nullptr};
@@ -125,8 +129,10 @@ Stubs g_stubs;
 
 // ============================================================================== the neighbours, stubbed
 namespace edvr {
-// This isolated WARP fixture never registers a live game render owner.
-bool renderBoundaryValidateOwner(ID3D11Device*, ID3D11DeviceContext*, bool) noexcept { return false; }
+// Existing cases have no render owner; the FG bridge case opts in to this fixture's exact device/context.
+bool renderBoundaryValidateOwner(ID3D11Device* device, ID3D11DeviceContext* context, bool) noexcept {
+    return g_stubs.ownerValid && device == g_stubs.ownerDevice && context == g_stubs.ownerContext;
+}
 
 thread_local bool g_flatComputeInternal = false;
 thread_local bool g_vrWorldInternal = false;
@@ -180,6 +186,7 @@ bool nativeTemporalDrawJitter(uint32_t eye, uint64_t* sequence, float* jx, float
     if (h) *h = kEyeH;
     return true;
 }
+uint64_t nativeTemporalFrameSequence() { return g_stubs.seq; }
 // The world/device fixtures have no live runtime or presentation publisher.
 // Missing telemetry must leave the diagnostic idle, with rendering unchanged.
 NativePresentationSnapshot g_probePresentation{};
@@ -1933,6 +1940,88 @@ static void testFgCameraProbeCpu() {
           "FG camera: gate shutdown expires once and gate recovery alone cannot rearm");
 }
 
+static void testFgTemporalResetBridge(Rig& rig, Config& cfg) {
+    const auto saved = g_stubs;
+    const auto savedProfile = runtimeProfileValue();
+    const auto savedQuality = cfg.getString("fix.ui_quality", "100");
+    const auto savedTemporal = cfg.getString("fix.temporal_aa", "off");
+    const auto bindings = take(rig.ctx.Get());
+    uiLayerDeviceReset();
+    runtimeProfileSet(RuntimeProfile::Vr);
+    cfg.set("fix.ui_quality", "off");
+    cfg.set("fix.temporal_aa", "dlss");
+    uiLayerConfigure(cfg);
+    cfg.set("fix.ui_quality", "100");
+    uiLayerConfigure(cfg); // The real activation path marks both SR histories untrusted.
+    g_stubs = Stubs{};
+    g_stubs.seq = 6001;
+    g_stubs.jitterOk = false; // native_temporal's held treat cannot answer DrawJitter.
+    g_stubs.ownerDevice = rig.dev.Get();
+    g_stubs.ownerContext = rig.ctx.Get();
+    auto* context = rig.ctx.Get();
+    auto* leftSource = rig.eye[0].tex.Get();
+    auto* rightSource = rig.eye[1].tex.Get();
+    uiLayerNoteSubmitted(g_stubs.seq, 0, leftSource);
+    uiLayerNoteSubmitted(g_stubs.seq, 1, rightSource);
+    check(uiLayerQualityLive() && !nativeTemporalDrawJitter(0, nullptr, nullptr, nullptr, nullptr, nullptr),
+          "FG reset bridge: VR HUD Panels 100 is live while held-treat DrawJitter is unavailable");
+    check(!uiLayerFgBeginTemporalReset(context, leftSource), "FG reset bridge: default owner refusal is preserved");
+    g_stubs.ownerValid = true;
+    const auto left = uiLayerFgBeginTemporalReset(context, leftSource);
+    const auto right = uiLayerFgBeginTemporalReset(context, rightSource);
+    check(left && right && left.sequence == g_stubs.seq && right.sequence == g_stubs.seq &&
+          left.eye == 0 && right.eye == 1 && left.source == leftSource && right.source == rightSource,
+          "FG reset bridge: actual wrappers identify both submitted eyes through the lock-free sequence");
+    check(left.revision == right.revision && left.revision != 0,
+          "FG reset bridge: activation receipts have coincident per-eye revisions for identity rejection controls");
+    check(!uiLayerFgBeginTemporalReset(context, rig.tiny.tex.Get()) &&
+          !uiLayerFgAcceptTemporalReset(context, rig.tiny.tex.Get(), left, true),
+          "FG reset bridge: an unsubmitted same-device source cannot query or acknowledge");
+    check(!uiLayerFgBeginTemporalReset(context, nullptr) &&
+          !uiLayerFgAcceptTemporalReset(context, nullptr, left, true), "FG reset bridge: null source refuses");
+    g_stubs.ownerValid = false;
+    check(!uiLayerFgBeginTemporalReset(context, leftSource) &&
+          !uiLayerFgAcceptTemporalReset(context, leftSource, left, true), "FG reset bridge: a lost owner cannot acknowledge");
+    g_stubs.ownerValid = true;
+    check(!uiLayerFgBeginTemporalReset(nullptr, leftSource) &&
+          !uiLayerFgAcceptTemporalReset(nullptr, leftSource, left, true), "FG reset bridge: null context refuses");
+    ++g_stubs.seq;
+    check(!uiLayerFgBeginTemporalReset(context, leftSource) &&
+          !uiLayerFgAcceptTemporalReset(context, leftSource, left, true), "FG reset bridge: stale submitted sequence refuses");
+    g_stubs.seq = 0;
+    check(!uiLayerFgBeginTemporalReset(context, leftSource) &&
+          !uiLayerFgAcceptTemporalReset(context, leftSource, left, true), "FG reset bridge: no active frame refuses");
+    g_stubs.seq = left.sequence;
+    uiLayerNoteSubmitted(g_stubs.seq, 1, leftSource);
+    check(!uiLayerFgBeginTemporalReset(context, leftSource) &&
+          !uiLayerFgAcceptTemporalReset(context, leftSource, left, true), "FG reset bridge: ambiguous submitted eye refuses");
+    uiLayerNoteSubmitted(g_stubs.seq, 1, rightSource);
+    check(!uiLayerFgAcceptTemporalReset(context, rightSource, left, true),
+          "FG reset bridge: the peer source cannot consume a coincident-revision left receipt");
+    auto changed = left; changed.eye = 1;
+    check(!uiLayerFgAcceptTemporalReset(context, leftSource, changed, true), "FG reset bridge: changed receipt eye refuses");
+    changed = left; ++changed.sequence;
+    check(!uiLayerFgAcceptTemporalReset(context, leftSource, changed, true), "FG reset bridge: changed receipt sequence refuses");
+    changed = left; ++changed.revision;
+    check(!uiLayerFgAcceptTemporalReset(context, leftSource, changed, true), "FG reset bridge: changed receipt revision refuses");
+    check(!uiLayerFgAcceptTemporalReset(context, leftSource, left, false) &&
+          uiLayerFgBeginTemporalReset(context, leftSource).revision == left.revision,
+          "FG reset bridge: reset=false leaves the activation receipt pending");
+    check(uiLayerFgAcceptTemporalReset(context, leftSource, left, true) &&
+          !uiLayerFgBeginTemporalReset(context, leftSource), "FG reset bridge: successful exact-source reset recovers without repetition");
+    check(uiLayerFgBeginTemporalReset(context, rightSource).revision == right.revision &&
+          uiLayerFgAcceptTemporalReset(context, rightSource, right, true) &&
+          !uiLayerFgBeginTemporalReset(context, rightSource), "FG reset bridge: the peer needs its own successful reset");
+    check(!uiLayerFgAcceptTemporalReset(context, leftSource, left, true), "FG reset bridge: consumed receipt cannot acknowledge twice");
+    uiLayerDeviceReset();
+    g_stubs = saved;
+    runtimeProfileSet(savedProfile);
+    cfg.set("fix.ui_quality", savedQuality.c_str());
+    cfg.set("fix.temporal_aa", savedTemporal.c_str());
+    uiLayerConfigure(cfg);
+    check(same(bindings, take(rig.ctx.Get())), "FG reset bridge: device bindings survive fixture cleanup");
+}
+
 static void testFgInputCaptureOnce(Rig& rig, Config& cfg) {
     const auto saved = g_stubs;
     const auto initial = edvr::g_probeEyeRuns;
@@ -2013,6 +2102,7 @@ int main(int argc, char** argv) {
     uiLayerConfigure(cfg);
     check(uiLayerQualityLive(), "the layer is live for the rig (fix.ui_quality 100, dlss, jitter as shipped)");
     testFgInputCaptureOnce(r, cfg);
+    testFgTemporalResetBridge(r, cfg);
     // The first boundary computes the world-screen gate (the journal: on foot) and warms the layer's shaders.
     uiLayerFrameBoundary(r.ctx.Get());
     check(uiLayerWorldScreenHeld(), "the gate holds the screen after the first boundary");

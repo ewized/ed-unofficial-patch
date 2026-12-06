@@ -1169,6 +1169,14 @@ UN[id.xy]=uiEvidence(id.xy);Result[id.xy]=adaptiveUiReactive(id.xy,float2(id.xy)
     // noninteger output ratios catch holes/overlap in block ownership.
     {
         ctx->ClearState();
+        // Keep this fixture tied to the current production source, including
+        // its generator's source name, profile and zero compile flags.
+        ComPtr<ID3DBlob> resolveCode,resolveErrors;
+        hr(D3DCompile(kUiResolve,std::strlen(kUiResolve),"UI resolve",nullptr,nullptr,
+                      "main","cs_5_0",0,0,&resolveCode,&resolveErrors));
+        check(resolveCode->GetBufferSize()==sizeof(kUiResolveBytecode) &&
+              std::memcmp(resolveCode->GetBufferPointer(),kUiResolveBytecode,sizeof(kUiResolveBytecode))==0,
+              "UI resolve fixture bytecode matches the current production source and compile contract");
         ComPtr<ID3D11ComputeShader> cs;
         hr(dev->CreateComputeShader(kUiResolveBytecode,sizeof(kUiResolveBytecode),nullptr,&cs));
         auto texture=[&](UINT w,UINT h,DXGI_FORMAT f){
@@ -1225,6 +1233,50 @@ UN[id.xy]=uiEvidence(id.xy);Result[id.xy]=adaptiveUiReactive(id.xy,float2(id.xy)
             for(UINT i=0;i<ow*oh;++i)check(std::fabs(resolvedValues[i]-model[4*i]/255.f)<1e-6,"UI resolve copies every world output pixel unchanged");
             for(float a:read(dev.Get(),ctx.Get(),output.Get(),3))check(std::fabs(a-127/255.f)<1e-6,"UI resolve preserves submission alpha");
             for(float a:read(dev.Get(),ctx.Get(),next.Get(),3))check(a==0,"unmarked scene cannot grow UI influence");
+            // A recovered HUD redirect does not prove that SR history is
+            // HUDless. Supply a departed footprint with raw RGB (0,128,0)
+            // and a controlled trained residual (8,128,0). The production
+            // resolve intentionally admits this residual and releases its
+            // influence. This witnesses admission risk, not an NGX run or
+            // evidence that the model produced these pixels in a game.
+            {
+                const bool savedOn=detail::g_uiDepthOn,savedStoodDown=detail::g_uiDepthStoodDown;
+                detail::g_uiDepthOn=true;detail::g_uiDepthStoodDown=false;
+                const float tolerance=uiDepthGhostTolerance()/255.0f,hold=uiDepthCoronaHold();
+                detail::g_uiDepthOn=savedOn;detail::g_uiDepthStoodDown=savedStoodDown;
+                check(tolerance==12.0f/255.0f,"departed HUD witness binds the production twelve-step tolerance");
+                for(UINT i=0;i<w*h;++i){colour[4*i+1]=128;old[4*i+3]=255;}
+                for(UINT i=0;i<ow*oh;++i){model[4*i]=8;model[4*i+1]=128;model[4*i+2]=0;}
+                auto witness=[&](long red,const char* phase){
+                    resolvedValues=run(true,tolerance,hold);
+                    const auto green=read(dev.Get(),ctx.Get(),output.Get(),1);
+                    const auto blue=read(dev.Get(),ctx.Get(),output.Get(),2);
+                    const auto alpha=read(dev.Get(),ctx.Get(),output.Get(),3);
+                    const auto influence=read(dev.Get(),ctx.Get(),next.Get(),3);
+                    for(UINT i=0;i<ow*oh;++i)
+                        check(std::lround(resolvedValues[i]*255.0f)==red &&
+                              std::lround(green[i]*255.0f)==128 && std::lround(blue[i]*255.0f)==0 &&
+                              std::lround(alpha[i]*255.0f)==127,
+                              "departed HUD witness preserves exact trained RGBA bytes at every output pixel");
+                    for(float a:influence)check(a==0,"departed HUD witness clears every influence byte");
+                    std::printf("UI history witness: WARP %ux%u -> %ux%u %s raw=(0,128,0) "
+                                "output=(%ld,%ld,%ld,%ld) next_alpha=%ld tolerance_steps=%.0f hold_steps=%.0f\n",
+                        w,h,ow,oh,phase,std::lround(resolvedValues[0]*255.0f),std::lround(green[0]*255.0f),
+                        std::lround(blue[0]*255.0f),std::lround(alpha[0]*255.0f),
+                        std::lround(influence[0]*255.0f),tolerance*255.0f,hold*255.0f);
+                    return influence;
+                };
+                const auto expired=witness(8,"departed-footprint");
+                for(UINT i=0;i<w*h;++i)old[4*i+3]=static_cast<unsigned char>(std::lround(expired[i]*255.0f));
+                witness(8,"released-footprint");
+                // Clean post-reset SR colour is a supplied control, not a
+                // simulated NVIDIA reset acknowledgement. The resolve must
+                // not reintroduce the old red signal on its own.
+                for(UINT i=0;i<ow*oh;++i)model[4*i]=0;
+                witness(0,"clean-trained-control");
+                colour.assign(w*h*4,0);old.assign(w*h*4,0);
+                for(UINT i=0;i<ow*oh;++i){model[4*i]=static_cast<unsigned char>(64+i%100);model[4*i+1]=model[4*i+2]=0;}
+            }
             // An exposed world pixel carries last frame's UI six pixels
             // sideways and four down. Neither current coverage nor the old
             // screen position includes the new trail (104513 RIKEN dump).

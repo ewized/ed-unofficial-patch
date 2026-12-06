@@ -166,6 +166,7 @@ void refreshLive() {
     // ui_layer_math.h's uiLayerLiveFor: the one statement of "the layer is live", which the VR world route reads
     // through uiLayerLiveForWorldRoute (tools/ui_quality_test pins it equal to the expression it replaced).
     const bool quality = uiLayerLiveFor(g_target, g_temporal, g_jitterAsShipped, g_stoodDown);
+    if (quality && !detail::g_uiQualityLive) g_fgSceneSafety.invalidateHistory();
     g_weaponsLive = uiLayerWeaponsLiveFor(g_temporal, g_jitterAsShipped, g_stoodDown || g_weaponsStoodDown);
     g_rippleLive = uiLayerRippleLiveFor(g_temporal, g_jitterAsShipped, g_stoodDown || g_rippleStoodDown);
     detail::g_uiQualityLive = quality;
@@ -8174,6 +8175,37 @@ constexpr uint32_t kEyeRearmWindow = 2000, kEyeSwapPersist = 30;
 static bool fgOwner(ID3D11DeviceContext* context, ID3D11Device* device) {
     return context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
            renderBoundaryValidateOwner(device, context, true);
+}
+
+UiLayerFgTemporalReset uiLayerFgBeginTemporalReset(ID3D11DeviceContext* context, ID3D11Texture2D* source) noexcept {
+    try {
+        if (!source || runtimeFlatProfile() || !detail::g_uiQualityLive || g_draw.active) return {};
+        Ptr<ID3D11Device> device; source->GetDevice(&device);
+        if (!fgOwner(context, device.Get())) return {};
+        // SR runs inside native_temporal's held treat mutex. Its frame
+        // sequence is the lock-free owner publication; DrawJitter deliberately
+        // refuses calls from inside treat and cannot identify this boundary.
+        const uint64_t sequence = nativeTemporalFrameSequence();
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            const auto& e = g_eye[eye];
+            if (e.submitted != source || g_eye[1 - eye].submitted == source ||
+                !sequence || e.submittedSeq != sequence) continue;
+            const auto revision = g_fgSceneSafety.resetToken(sequence, eye);
+            if (revision) return {sequence, revision, eye, source};
+        }
+    } catch (...) {}
+    return {};
+}
+
+bool uiLayerFgAcceptTemporalReset(ID3D11DeviceContext* context, ID3D11Texture2D* source,
+    const UiLayerFgTemporalReset& receipt, bool reset) noexcept {
+    if (!reset) return false;
+    const auto currentReset = uiLayerFgBeginTemporalReset(context, source);
+    if (!uiLayerFgTemporalResetMatches(receipt, currentReset, reset)) return false;
+    if (!g_fgSceneSafety.acceptReset(receipt.sequence, receipt.eye, receipt.revision)) return false;
+    Log::get().note("native fg: SR HUD history reset accepted sequence=%llu eye=%u revision=%llu; clean-source reset queued before HUDless capture.",
+        (unsigned long long)receipt.sequence, receipt.eye, (unsigned long long)receipt.revision);
+    return true;
 }
 
 bool uiLayerFgGetPlanes(const std::shared_ptr<const UiLayerFgSnapshot>& snapshot,

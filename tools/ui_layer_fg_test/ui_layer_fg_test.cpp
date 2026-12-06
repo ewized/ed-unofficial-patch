@@ -10,6 +10,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -216,13 +217,21 @@ static void sceneSafetyCases() {
         check(uiLayerFgAdmission(facts) == UiLayerFgRefusal::SceneContainsUi,
             "a forwarded HUD rejects both an empty and a partially populated layer");
     }
-    check(safety.clean(41, 1) && safety.clean(42, 0), "contamination is specific to its eye and sequence");
+    check(safety.clean(41, 1), "contamination is specific to its eye");
     safety.recognize(41, 0);
     safety.finishDraw(true, false, true, true);
     check(!safety.clean(41, 0), "a later successful HUD take cannot clear an earlier scene write");
+    // Frame 41's recognized HUD reached the scene before SR. Frame 42
+    // redirects it cleanly, but no SR-history reset has been acknowledged.
     safety.recognize(42, 0);
     safety.finishDraw(true, false, true, true);
-    check(safety.clean(42, 0), "a successful take or after-UI retry recovers on the next sequence");
+    // Keep this red/green observation runtime-visible under /O2 /WX.
+    const volatile bool nextFrameClean = safety.clean(42, 0);
+    check(!nextFrameClean,
+        "two-frame HUDless safety: clean redirect after pre-SR HUD fallback requires SR reset acknowledgement");
+    const auto recovery = safety.resetToken(42, 0);
+    check(recovery && safety.acceptReset(42, 0, recovery) && safety.clean(42, 0),
+        "a successful SR reset of the clean source permits recovery");
     safety.recognize(42, 1);
     safety.finishDraw(false, false, false, true);
     check(safety.clean(42, 1), "a known withheld draw does not contaminate the scene");
@@ -238,6 +247,7 @@ static void sceneSafetyCases() {
     safety.issueRefused();
     safety.finishDraw(true, false, true, true);
     check(!safety.clean(45, 0), "an earlier redirected attempt cannot hide a failed primary begin followed by forwarding");
+    safety.reset(); // The following no-issue control starts without earlier contaminated history.
     safety.recognize(46, 0);
     safety.issueRefused();
     safety.finishDraw(false, false, false, true);
@@ -245,21 +255,183 @@ static void sceneSafetyCases() {
     safety.recognize(47, -1);
     safety.finishDraw(true, false, false, true);
     check(!safety.clean(47, 0) && !safety.clean(47, 1), "an unproven eye refuses both captures for that sequence");
-    check(safety.clean(48, 0) && safety.clean(48, 1), "both eyes recover on a fresh sequence");
+    check(!safety.clean(48, 0) && !safety.clean(48, 1), "an unproven-eye scene write remains unsafe on the next sequence");
+    safety.reset(); // Isolate the bloom provenance controls from the prior unknown-eye write.
     safety.hudGlowBound(48, 1);
-    check(safety.clean(48, 0) && !safety.clean(48, 1) && safety.clean(49, 1),
-        "actually bound HUD bloom refuses only its eye and sequence");
+    check(safety.clean(48, 0) && !safety.clean(48, 1) && !safety.clean(49, 1),
+        "actually bound HUD bloom taints its eye and its retained history");
     safety.recognize(48, 0);
     safety.finishDraw(true, false, true, true);
     check(!safety.clean(48, 1), "successful body extraction does not erase HUD bloom contamination");
+    safety.reset(); // Invalid provenance must leave a clean history clean.
     safety.hudGlowBound(49, -1);
     safety.hudGlowBound(0, 0);
     check(safety.clean(49, 0) && safety.clean(49, 1), "invalid bloom provenance cannot contaminate another eye or sequence");
+    safety.invalidateHistory();
     safety.recognize(50, 0);
     safety.reset();
     safety.finishDraw(true, false, false, true);
     check(safety.clean(47, 0) && safety.clean(48, 1) && safety.clean(50, 0),
         "device reset drops prior contamination and any pending draw candidate");
+    check(!safety.resetToken(50, 0) && !safety.resetToken(50, 1),
+        "device reset leaves no pending temporal-history reset revision");
+}
+
+static void sceneHistoryResetCases() {
+    using namespace edvr;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        UiLayerFgSceneSafety safety;
+        const unsigned peer = 1 - eye;
+        safety.recognize(101, static_cast<int>(eye));
+        safety.finishDraw(true, false, false, true);
+        check(!safety.clean(101, eye) && !safety.resetToken(101, eye),
+            "a recognized pre-SR HUD fallback taints the current source and cannot request detox");
+        for (uint64_t sequence : {102ull, 103ull}) {
+            safety.recognize(sequence, static_cast<int>(eye));
+            safety.finishDraw(true, false, true, true);
+            check(!safety.clean(sequence, eye), "clean redirects at N+1 and N+2 do not clear SR contamination");
+            check(safety.clean(sequence, peer), "one eye's contaminated history does not taint its clean peer");
+        }
+        const auto token = safety.resetToken(103, eye);
+        check(token != 0 && token == safety.resetToken(103, eye),
+            "queries without an acknowledgement retain the same pending revision");
+        check(!safety.acceptReset(101, eye, token), "a reset receipt cannot acknowledge a tainted current source");
+        check(!safety.resetToken(103, peer) && !safety.acceptReset(103, peer, token),
+            "a receipt for the dirty eye cannot acknowledge its clean peer");
+        check(!safety.resetToken(0, eye) && !safety.acceptReset(0, eye, token),
+            "sequence zero cannot request or acknowledge a reset");
+        for (unsigned invalidEye : {2u, UINT_MAX})
+            check(!safety.resetToken(103, invalidEye) && !safety.acceptReset(103, invalidEye, token),
+                "an invalid eye cannot request or acknowledge a reset");
+        check(!safety.acceptReset(103, eye, 0), "revision zero cannot acknowledge contamination");
+        check(!safety.acceptReset(103, eye, token + 1), "an unissued revision cannot acknowledge contamination");
+        check(!safety.clean(103, eye) && safety.resetToken(103, eye) == token,
+            "invalid receipts leave the pending revision unchanged");
+
+        safety.recognize(103, static_cast<int>(eye));
+        check(!safety.clean(103, eye) && !safety.resetToken(103, eye) && !safety.acceptReset(103, eye, token),
+            "a pending draw prevents certification, reset queries and acknowledgement for its eye");
+        check(!safety.clean(104, eye) && !safety.resetToken(104, eye) && !safety.acceptReset(104, eye, token),
+            "a pending recognized draw blocks queries and receipts for a different sequence too");
+        check(safety.clean(103, peer), "a pending draw does not block the independent peer");
+        safety.finishDraw(false, false, false, true);
+        check(safety.resetToken(103, eye) == token && !safety.clean(103, eye),
+            "a withheld pending draw preserves the earlier dirty history");
+        // A failed SR evaluation never calls acceptReset. Its old token must
+        // remain pending when the next clean native source arrives.
+        check(!safety.clean(104, eye) && safety.resetToken(104, eye) == token,
+            "failed SR without acknowledgement cannot claim HUDless on the next frame");
+        safety.recognize(104, static_cast<int>(eye));
+        safety.finishDraw(true, false, false, true);
+        check(!safety.resetToken(104, eye) && !safety.acceptReset(104, eye, token),
+            "a new scene fallback cannot acknowledge an earlier clean-source receipt");
+        safety.recognize(105, static_cast<int>(eye));
+        safety.finishDraw(true, false, true, true);
+        const auto newer = safety.resetToken(105, eye);
+        check(newer > token, "a newer fallback advances the contamination revision");
+        check(!safety.acceptReset(105, eye, token) && !safety.clean(105, eye),
+            "a stale revision cannot clear a newer fallback");
+        UiLayerFgFacts facts;
+        facts.arguments = facts.owner = facts.available = facts.sequence = true;
+        facts.eye = facts.size = facts.complete = true;
+        facts.sceneUi = !safety.clean(105, eye);
+        for (bool hasUi : {false, true}) {
+            facts.hasUi = hasUi;
+            check(uiLayerFgAdmission(facts) == UiLayerFgRefusal::SceneContainsUi,
+                "unacknowledged history refuses both empty and populated HUD publications");
+        }
+        check(safety.acceptReset(105, eye, newer) && safety.clean(105, eye),
+            "the exact current revision recovers after a successful reset of clean raw input");
+        facts.sceneUi = !safety.clean(105, eye);
+        for (bool hasUi : {false, true}) {
+            facts.hasUi = hasUi;
+            check(uiLayerFgAdmission(facts) == UiLayerFgRefusal::None,
+                "acknowledged clean history admits both empty and populated HUD publications");
+        }
+        check(!safety.resetToken(105, eye) && !safety.resetToken(106, eye),
+            "acknowledged history does not request repeated resets");
+        check(!safety.acceptReset(105, eye, newer) && safety.clean(106, eye) && safety.clean(106, peer),
+            "a duplicate acknowledgement is refused without disturbing either clean eye");
+
+        UiLayerFgSceneSafety requestedSequence;
+        requestedSequence.invalidateHistory();
+        const auto requested = requestedSequence.resetToken(301, eye);
+        check(requested != 0, "a clean raw source requests a sequence-bound history reset");
+        check(!requestedSequence.acceptReset(302, eye, requested) && !requestedSequence.clean(302, eye),
+            "the same revision cannot acknowledge an unrequested sequence");
+        check(!requestedSequence.acceptReset(301, peer, requested) && !requestedSequence.clean(301, peer),
+            "a receipt cannot acknowledge another dirty eye that made no reset request");
+        check(requestedSequence.resetToken(302, eye) == requested,
+            "a later clean source requests the still-pending revision for its own sequence");
+        check(!requestedSequence.acceptReset(301, eye, requested),
+            "a newer reset query invalidates the older sequence's receipt");
+        check(requestedSequence.acceptReset(302, eye, requested) && requestedSequence.clean(303, eye) &&
+            !requestedSequence.clean(303, peer),
+            "only the latest requested sequence acknowledges its own eye's reset");
+    }
+
+    UiLayerFgSceneSafety activation;
+    check(activation.clean(201, 0) && activation.clean(201, 1), "fresh device history is initially clean");
+    activation.invalidateHistory();
+    check(!activation.clean(201, 0) && !activation.clean(201, 1),
+        "HUD extraction activation marks both accumulated histories untrusted");
+    const auto left = activation.resetToken(201, 0);
+    const auto right = activation.resetToken(201, 1);
+    check(left && right, "activation permits reset queries without inventing a current scene HUD write");
+    activation.recognize(201, 0);
+    check(!activation.resetToken(201, 0) && !activation.acceptReset(201, 0, left),
+        "activation cannot be acknowledged while the same eye's draw is pending");
+    check(activation.resetToken(201, 1) == right && activation.acceptReset(201, 1, right),
+        "a pending left draw does not prevent right-eye reset acknowledgement");
+    activation.finishDraw(true, false, true, true);
+    check(!activation.clean(201, 0) && activation.clean(201, 1),
+        "one eye's reset acknowledgement does not certify the other eye's history");
+    check(activation.resetToken(201, 0) == left && activation.acceptReset(201, 0, left),
+        "the left eye recovers after its pending draw was safely redirected");
+    check(activation.clean(202, 0) && activation.clean(202, 1) &&
+        !activation.resetToken(202, 0) && !activation.resetToken(202, 1),
+        "both acknowledged eyes remain clean without repeated reset requests");
+    activation.invalidateHistory();
+    const auto reactivatedLeft = activation.resetToken(202, 0);
+    const auto reactivatedRight = activation.resetToken(202, 1);
+    check(reactivatedLeft > left && reactivatedRight > right,
+        "a later quality activation advances both histories beyond earlier receipts");
+    check(!activation.acceptReset(202, 0, left) && !activation.acceptReset(202, 1, right) &&
+        !activation.clean(202, 0) && !activation.clean(202, 1),
+        "receipts from an earlier quality activation cannot certify the new histories");
+    activation.reset();
+    check(activation.clean(203, 0) && activation.clean(203, 1) &&
+        !activation.resetToken(203, 0) && !activation.resetToken(203, 1),
+        "device teardown clears contamination and acknowledged revisions together");
+}
+
+static void temporalResetReceiptCases() {
+    using namespace edvr;
+    // Real objects supply distinct source identities; the matcher compares
+    // their addresses only and never treats them as graphics resources.
+    const unsigned sourceA = 0, sourceB = 0;
+    const UiLayerFgTemporalReset valid{501, 7, 0, &sourceA};
+    check(uiLayerFgTemporalResetMatches(valid, valid, true), "an exact valid receipt matches a successful reset");
+    check(!uiLayerFgTemporalResetMatches(valid, valid, false), "reset=false cannot acknowledge a matching receipt");
+    struct Mismatch { UiLayerFgTemporalReset value; const char* name; };
+    const Mismatch mismatches[] = {
+        {{501, 7, 0, &sourceB}, "swapped source identity rejects coincident sequence, eye and revision"},
+        {{501, 7, 1, &sourceA}, "swapped eye rejects even when the per-eye revision coincides"},
+        {{501, 7, 1, &sourceB}, "the peer eye and its own source cannot reuse a coincident revision"},
+        {{502, 7, 0, &sourceA}, "a newer sequence rejects the old receipt"},
+        {{1, 7, 0, &sourceA}, "a runtime sequence restart rejects an earlier receipt"},
+        {{501, 8, 0, &sourceA}, "a changed contamination revision rejects the receipt"},
+        {{0, 7, 0, &sourceA}, "sequence zero is an invalid receipt"},
+        {{501, 0, 0, &sourceA}, "revision zero is an invalid receipt"},
+        {{501, 7, 2, &sourceA}, "an invalid eye is an invalid receipt"},
+        {{501, 7, 0, nullptr}, "a null source is an invalid receipt"},
+        {{}, "an empty receipt cannot acknowledge a reset"},
+    };
+    for (const auto& mismatch : mismatches) {
+        check(!uiLayerFgTemporalResetMatches(valid, mismatch.value, true), mismatch.name);
+        check(!uiLayerFgTemporalResetMatches(mismatch.value, valid, true), mismatch.name);
+    }
+    check(!uiLayerFgTemporalResetMatches({}, {}, true), "two matching empty receipts are still invalid");
 }
 
 using Pixel = std::array<unsigned char, 4>;
@@ -797,6 +969,8 @@ int main(int argc, char** argv) {
         check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--gpu")), "optional --gpu only");
         contracts();
         sceneSafetyCases();
+        sceneHistoryResetCases();
+        temporalResetReceiptCases();
         if (argc == 2) gpu();
         std::printf("PASS ui_layer_fg_test: %u checks; WARP=%s; live calls=0\n", checks, argc == 2 ? "yes" : "not run");
         return 0;

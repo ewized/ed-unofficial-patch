@@ -531,7 +531,16 @@ inline bool uiLayerFgHudFamily(UiLayerFamily family) noexcept {
 // until the existing draw-outcome callback finishes it.
 class UiLayerFgSceneSafety {
     uint64_t sceneUi_[2]{}, pending_[2]{};
+    uint64_t historyRevision_[2]{}, clearedRevision_[2]{}, resetSequence_[2]{};
     bool issueRefused_ = false;
+    void dirtyHistory(unsigned eye) noexcept {
+        // Exhaustion stays unsafe until device teardown rather than reusing
+        // a reset receipt that belonged to an earlier contamination.
+        if (historyRevision_[eye] != UINT64_MAX) ++historyRevision_[eye];
+    }
+    bool currentClean(uint64_t sequence, unsigned eye) const noexcept {
+        return sequence && eye < 2 && sceneUi_[eye] != sequence && !pending_[eye];
+    }
 public:
     void recognize(uint64_t sequence, int eye) noexcept {
         if (!sequence) return;
@@ -543,18 +552,61 @@ public:
         // redirected means ANY attempt redirected. A later failed begin can
         // still forward the original or substitute into the game's scene.
         if ((!redirected || issueRefused_) && (forwarded || substituted || !known))
-            for (unsigned e = 0; e < 2; ++e) if (pending_[e]) sceneUi_[e] = pending_[e];
+            for (unsigned e = 0; e < 2; ++e) if (pending_[e]) {
+                sceneUi_[e] = pending_[e];
+                dirtyHistory(e);
+            }
         pending_[0] = pending_[1] = 0;
         issueRefused_ = false;
     }
     void hudGlowBound(uint64_t sequence, int eye) noexcept {
-        if (sequence && eye >= 0 && eye < 2) sceneUi_[eye] = sequence;
+        if (sequence && eye >= 0 && eye < 2) {
+            sceneUi_[eye] = sequence;
+            dirtyHistory(unsigned(eye));
+        }
+    }
+    // UI extraction becoming live cannot certify history accumulated while
+    // HUD was still drawn into the scene. The next clean SR source must seed it.
+    void invalidateHistory() noexcept {
+        for (unsigned eye = 0; eye < 2; ++eye) dirtyHistory(eye);
+    }
+    uint64_t resetToken(uint64_t sequence, unsigned eye) noexcept {
+        if (!currentClean(sequence, eye) || historyRevision_[eye] == UINT64_MAX ||
+            historyRevision_[eye] == clearedRevision_[eye]) return 0;
+        resetSequence_[eye] = sequence;
+        return historyRevision_[eye];
+    }
+    bool acceptReset(uint64_t sequence, unsigned eye, uint64_t revision) noexcept {
+        if (!revision || !currentClean(sequence, eye) || resetSequence_[eye] != sequence ||
+            historyRevision_[eye] == UINT64_MAX || revision != historyRevision_[eye] ||
+            revision == clearedRevision_[eye]) return false;
+        clearedRevision_[eye] = revision;
+        resetSequence_[eye] = 0;
+        return true;
     }
     bool clean(uint64_t sequence, unsigned eye) const noexcept {
-        return sequence && eye < 2 && sceneUi_[eye] != sequence;
+        return currentClean(sequence, eye) && historyRevision_[eye] != UINT64_MAX &&
+            historyRevision_[eye] == clearedRevision_[eye];
     }
     void reset() noexcept { *this = UiLayerFgSceneSafety{}; }
 };
+
+// Render-owner receipt for an exact submitted eye before SR. Only successful
+// SR evaluation with reset=true may acknowledge it; a new HUD write invalidates
+// the revision. An FG admission failure must not prevent this recovery query.
+struct UiLayerFgTemporalReset {
+    uint64_t sequence = 0, revision = 0;
+    uint32_t eye = 2;
+    const void* source = nullptr;
+    explicit operator bool() const noexcept { return sequence && revision && eye < 2 && source; }
+};
+inline bool uiLayerFgTemporalResetMatches(const UiLayerFgTemporalReset& receipt,
+    const UiLayerFgTemporalReset& current, bool reset) noexcept {
+    return reset && receipt && current && receipt.source == current.source && receipt.eye == current.eye &&
+        receipt.sequence == current.sequence && receipt.revision == current.revision;
+}
+UiLayerFgTemporalReset uiLayerFgBeginTemporalReset(ID3D11DeviceContext*, ID3D11Texture2D*) noexcept;
+bool uiLayerFgAcceptTemporalReset(ID3D11DeviceContext*, ID3D11Texture2D*, const UiLayerFgTemporalReset&, bool reset) noexcept;
 
 inline UiLayerFgRefusal uiLayerFgAdmission(const UiLayerFgFacts& f) noexcept {
     if (!f.arguments) return UiLayerFgRefusal::InvalidArgument;

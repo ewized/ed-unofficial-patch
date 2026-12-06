@@ -1,6 +1,7 @@
 #include "fixed_shader_source.h"
 #include "temporal_pass.h"
 #include "frame_generation_coordinator.h"
+#include "ui_layer.h"
 #include "scene_projection_capture.h"
 #include "temporal_history.h"
 #include "flat_stationary_camera_capture.h"   // mapCameraChanges, mapCameraAnyOpen: the map camera's pose is the map frames' stillness signal
@@ -5172,8 +5173,13 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
                     // NVIDIA's evaluation. Its history restarts only when it is
                     // broken: this eye's first frame, a withhold (flags bit 0),
                     // rebuilt textures, or a frame the pass's own history ran in
-                    // between -- never every frame (the review's F1, 2026-09-04).
-                    const bool resetHist = (flags & 1u) != 0 || !e.dlHaveHistory;
+                    // between, or a recognized HUD ownership transition. A
+                    // previously forwarded HUD must leave SR history before
+                    // this output can become the FG HUDless source.
+                    const bool nvidiaEngine = !amdEngine && !intelEngine && !dittoEngine && !fsr4Engine;
+                    const auto hudHistoryReset = nvidiaEngine && !edvr::nativeFgManualOff()
+                        ? uiLayerFgBeginTemporalReset(ctx, static_cast<ID3D11Texture2D*>(srcTex)) : UiLayerFgTemporalReset{};
+                    const bool resetHist = (flags & 1u) != 0 || !e.dlHaveHistory || bool(hudHistoryReset);
                     if (eye == 0 && g_eyeRunLeft > 0 && g_eyeRunTaken < kEyeRun) {
                         g_eyeDecisions[g_eyeRunTaken].dlssReset = resetHist;
                         g_eyeDecisions[g_eyeRunTaken].dlssHistory = !resetHist;
@@ -5244,6 +5250,11 @@ void* temporalInner(void* srcTex, int eye, const float* bounds,
                         gpuCensusEnd(ctx, GpuCensusSection::DoorUpscaler);
                         usedDlaa = true;
                         e.dlHaveHistory = true;
+                        // Only the successful reset evaluation can retire the
+                        // exact eye/source/revision request. A failed evaluation
+                        // or another HUD write leaves admission blocked.
+                        if (hudHistoryReset) uiLayerFgAcceptTemporalReset(ctx,
+                            static_cast<ID3D11Texture2D*>(srcTex), hudHistoryReset, resetHist);
                         if (fgEligible) {
                             guide.eye = fgAnatomicalEye; guide.internalEye = static_cast<unsigned>(eye);
                             guide.source = static_cast<ID3D11Texture2D*>(srcTex);
