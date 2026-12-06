@@ -91,7 +91,9 @@ static std::vector<LegacyContract> coreLegacyContracts() {
         // 2026-11-16: mode 2 exports native XR HUD coverage; modes 0/1 retain
         // their original color formula. Real output GPU tests pin both paths.
         // Re-pinned 2026-12-05: mode 3 exports native HUD alpha without world backing.
-        {"ui_layer_composite_cs", "main", "cs_5_0", nullptr, 0xD49A77DCCDF3CB83ull},
+        // Re-pinned 2026-12-06: mode 4 encodes quantized NVIDIA UI coverage;
+        // modes 0-3 retain their native/projection blend contracts.
+        {"ui_layer_composite_cs", "main", "cs_5_0", nullptr, 0x9EE6053F1572DBDAull},
         {"ui_layer_coverage_vs", "main", "vs_5_0", nullptr, 0xC0A9BDF65E71A8DCull},
         {"ui_layer_coverage_ps", "main", "ps_5_0", nullptr, 0xA12E6D166D50BDA1ull},
         {"ui_layer_seed", "main", "vs_5_0", nullptr, 0xCC059AB4FCFA26BCull},

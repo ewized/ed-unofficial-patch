@@ -629,8 +629,7 @@ FrameGenerationRecompositionTicket FrameGenerationOutput::prepareRecomposition(
     try {
         if (!data.owning() || !data.status.initialized || !data.collect()) return ticket;
         if (!input || input->sequence() != source.current.sequence || input->historyGeneration() != source.historyGeneration ||
-            !pairValid(source, data.width, data.height, false) || !uiValid(ui[0]) || !uiValid(ui[1]) ||
-            ui[0].useMult || ui[1].useMult) {
+            !pairValid(source, data.width, data.height, false) || !uiValid(ui[0]) || !uiValid(ui[1])) {
             data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
         }
         auto* producer = input->producerFence();
@@ -664,9 +663,9 @@ FrameGenerationRecompositionTicket FrameGenerationOutput::prepareRecomposition(
             auto coverage = ui[e];
             coverage.empty = false; // Neutral input becomes transparent RGBA.
             // NVIDIA's UI contract: full = UI.rgb + (1-UI.a) * HUDless.
-            // Preserve the layer RGB and convert transmittance to opacity;
-            // colored multiply is refused before recording any GPU work.
-            data.composite(slot, world, kUiImage, e, coverage, D3D12_RESOURCE_STATE_COMMON, 3);
+            // Quantize nonzero UI coverage explicitly and compensate RGB to
+            // preserve native color, including additive and multiply operators.
+            data.composite(slot, world, kUiImage, e, coverage, D3D12_RESOURCE_STATE_COMMON, 4);
             for (unsigned i = 1; i < 3; ++i)
                 transition(list, slot.inputs[e][i].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }

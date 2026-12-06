@@ -215,7 +215,7 @@ cbuffer P : register(b0) {
     float4 uv;         // the layer's rectangle for that region: u0, v0, u1, v1
     float2 layerSize;  // the layer, texels
     uint2  outSize;    // the region's size, which is the output's
-    uint   mode;       // 0 composite, 1 debug, 2 native coverage, 3 native HUD alpha
+    uint   mode;       // 0 composite, 1 debug, 2 native coverage, 3 native HUD alpha, 4 NGX UI
     uint   useMult;    // 1: a multiply drew into M this frame
     uint2  pad;
 };
@@ -257,6 +257,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 m = (useMult != 0 && wsum > 0) ? accM / wsum : float3(1, 1, 1);
     float3 c = mode == 1 ? l.rgb + float3(0.0, 0.08, 0.25) * (1.0 - l.a * dot(m, 1.0 / 3.0))
                          : l.rgb + f.rgb * l.a * m;
+    if (mode == 4) {
+        // NVIDIA DLSS-G v2.14.16, section 5.1: UI pixels need nonzero alpha,
+        // and UI.rgb + (1-UI.a)*HUDless.rgb must equal the complete frame.
+        bool covered = any(l.rgb != 0) || l.a != 1.0 || any(m != 1.0);
+        // RGBA8 needs a whole alpha step even for additive light. Round up
+        // the strongest RGB attenuation so UI RGB stays nonnegative. Ordinary
+        // over opacity changes by at most one byte; additive coverage is 1/255.
+        float opacity = covered
+            ? max(1.0, ceil(saturate(1.0 - l.a * min(m.r, min(m.g, m.b))) * 255.0)) / 255.0
+            : 0.0;
+        // Compensate the quantized alpha against the exact clamped native
+        // color. Additive UI borrows at most one byte of world per channel,
+        // instead of carrying the entire native world with opaque UI coverage.
+        Out[id.xy] = float4(saturate(saturate(c) - f.rgb * (1.0 - opacity)), opacity);
+        return;
+    }
     if (mode == 2) {
         // Preserve the game's stored-space blend, including colored multiply.
         // Native pixels beneath translucent UI travel with that UI's pose;

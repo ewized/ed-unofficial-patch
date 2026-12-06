@@ -98,9 +98,10 @@ public:
         const FrameGenerationNgxTicket&, const FrameGenerationOutputUi (&)[2],
         const FrameGenerationOutputSource&, bool nativeOnly = false) noexcept;
     // Worker-only preparation for UI recomposition, with no XR publication.
-    // UI contains layer RGB and opacity (1-transmittance), without world
-    // backing. Colored multiply cannot be encoded and is refused. HUD-less
-    // aliases the immutable source.
+    // UI uses nonzero, quantized scalar coverage for every HUD operator and
+    // compensates RGB to preserve native color. Ordinary opacity differs by
+    // at most one byte; additive light has 1/255 coverage. Neutral is RGBA0.
+    // HUD-less aliases the immutable world.
     FrameGenerationRecompositionTicket prepareRecomposition(const std::shared_ptr<FrameGenerationInteropLease>&,
         const FrameGenerationOutputUi (&)[2], const FrameGenerationOutputSource&) noexcept;
     // Worker loop calls collect even when capture has no free source slot:

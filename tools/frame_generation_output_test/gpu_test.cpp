@@ -5,6 +5,7 @@
 #include "../../src/d3d11/frame_generation_output.h"
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -83,9 +84,11 @@ Pixel world(unsigned phase, unsigned eye, unsigned x, unsigned y) {
 }
 constexpr Pixel emptyLayer{0, 0, 0, 255}, emptyMultiply{255, 255, 255, 255};
 constexpr unsigned firstAlphaRoute = 18;
+constexpr unsigned precisionPreparationRoute = 27;
 bool alphaRoute(unsigned route) { return route >= firstAlphaRoute; }
 bool alphaWorldVariant(unsigned route) { return route < 24 && alphaRoute(route) && route % 2 != 0; }
 Pixel nativeWorld(unsigned route, unsigned eye, unsigned x, unsigned y) {
+    if (route == precisionPreparationRoute) return Pixel{255, 80, 40, static_cast<unsigned char>(173 + eye * 24)};
     auto pixel = world(alphaWorldVariant(route) ? 8 : 0, eye, x, y);
     if (alphaWorldVariant(route)) pixel[3] = static_cast<unsigned char>(29 + eye * 19);
     return pixel;
@@ -96,17 +99,38 @@ bool emptyHud(unsigned route, unsigned eye) {
 // Cover a supersampled HUD with multiply on the left, an empty right eye,
 // then a supersampled HUD with a scene-sized neutral multiply on the right.
 bool supersampledHud(unsigned route, unsigned eye) {
-    return (route == 4 && eye == 0) || (route == 5 && eye == 1) ||
+    return route == precisionPreparationRoute || ((route == 3 || route == 4) && eye == 0) || (route == 5 && eye == 1) ||
         ((route == 18 || route == 19) && eye == 0) ||
         ((route == 20 || route == 21) && eye == 1) || route == 22 || route == 23;
 }
 unsigned hudBoundary(bool supersampled) { return supersampled ? supersampledHudEdge : hudEdge; }
+// Disjoint 2x2 source tiles under even output pixels at 150%. Their area
+// weights are 4/9, 2/9, 2/9, 1/9. One or two one-step opacity samples
+// therefore straddle half an RGBA8 step without relying on a tie rule.
+Pixel precisionLayer(unsigned eye, unsigned x, unsigned y) {
+    if (y < 6 || y > 7) return emptyLayer;
+    for (unsigned tile = 0; tile < 6; ++tile) {
+        const unsigned sourceX = (8 + tile * 8) * 3 / 2;
+        if (x < sourceX || x > sourceX + 1) continue;
+        const unsigned dx = x - sourceX, dy = y - 6;
+        switch (tile) {
+        case 0: return Pixel{static_cast<unsigned char>(12 + eye * 8), 6, 3, 128};
+        case 1: return Pixel{4, 2, 1, static_cast<unsigned char>(dx == 0 && dy == 0 ? 254 : 255)};
+        case 2: return Pixel{4, 2, 1, static_cast<unsigned char>(dx == dy ? 254 : 255)};
+        case 3: return Pixel{12, 6, 3, 255}; // Additive light, exactly zero opacity.
+        case 4: return Pixel{255, 0, 0, 127}; // Over followed by additive; red saturates.
+        default: return Pixel{7, 2, 1, 0};
+        }
+    }
+    return emptyLayer;
+}
 Pixel layer(unsigned eye, unsigned x, unsigned y, bool supersampled) {
     if (x < hudBoundary(supersampled)) return emptyLayer;
     return Pixel{static_cast<unsigned char>(12 + eye * 8 + x % 8), static_cast<unsigned char>(5 + y % 4),
         static_cast<unsigned char>(3 + eye), static_cast<unsigned char>(128 + eye * 16)};
 }
 Pixel hudLayer(unsigned route, unsigned eye, unsigned x, unsigned y, bool supersampled) {
+    if (route == precisionPreparationRoute) return precisionLayer(eye, x, y);
     auto pixel = layer(eye, x, y, supersampled);
     if (alphaRoute(route) && x >= hudBoundary(supersampled)) {
         // Independently exercise opacity, translucency, and additive color.
@@ -203,16 +227,16 @@ EdvrFgSource metadata(uint64_t sequence) {
 void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3D12CommandQueue* queue,
     ID3D12Fence* producerGate, const std::shared_ptr<FrameGenerationInteropLease>& captured,
     const FrameGenerationOutputUi (&ui)[2], const FrameGenerationOutputSource& source,
-    std::vector<ComPtr<IUnknown>>& keepAlive) {
+    std::vector<ComPtr<IUnknown>>& keepAlive,unsigned route) {
     const auto initialOwners = captured.use_count();
     const auto initialStatus = output.status();
-    FrameGenerationOutputUi colored[] = {ui[0],ui[1]};colored[0].useMult=true;
-    const auto unrepresentable=output.prepareRecomposition(captured,colored,source);
+    FrameGenerationOutputUi invalid[] = {ui[0],ui[1]};invalid[0].empty=true;invalid[0].useMult=true;
+    const auto unrepresentable=output.prepareRecomposition(captured,invalid,source);
     check(!unrepresentable.accepted && !unrepresentable.lease &&
         output.status().failure==FrameGenerationOutputFailure::InvalidMetadata &&
         output.status().recompositionSubmitted==initialStatus.recompositionSubmitted &&
         captured.use_count()==initialOwners,
-        "colored multiply cannot enter the scalar-alpha NVIDIA UI contract or submit GPU work");
+        "contradictory empty UI and multiply metadata cannot submit NVIDIA preparation work");
     check(captured->producerFence()->GetCompletedValue() < captured->producerValue(),
         "the real producer queue is blocked ahead of source publication");
     FrameGenerationRecompositionTicket tickets[3];
@@ -308,27 +332,86 @@ void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3
     const D3D12_RANGE reads{0, SIZE_T(readDesc.Width)};
     hr(readback->Map(0, &reads, &opaque), "map fenced private RGB planes");
     const auto* data = static_cast<const unsigned char*>(opaque);
+    unsigned ordinaryPixels = 0, belowHalfPixels = 0, aboveHalfPixels = 0, saturatedPixels = 0;
     for (unsigned eye = 0; eye < 2; ++eye) for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
         const auto* color = data + eye * 3 * imageStride + y * rowPitch + x * sizeof(Pixel);
         const auto* hudless = color + imageStride;
         const auto* coverage = hudless + imageStride;
-        const Pixel scene = world(0, eye, x, y);
-        const auto nativeHud = filterHud(x, y, eye == 0, [&](unsigned sx, unsigned sy) {
-            return eye == 0 ? layer(eye, sx, sy, true) : emptyLayer;
+        const bool supersampled=supersampledHud(route,eye);
+        const Pixel scene = nativeWorld(route, eye, x, y);
+        const auto nativeHud = filterHud(x, y, supersampled, [&](unsigned sx, unsigned sy) {
+            return ui[eye].empty ? emptyLayer : hudLayer(route,eye,sx,sy,supersampled);
         });
-        const auto mult = emptyMultiply;
+        const auto mult=filterHud(x,y,supersampled,[&](unsigned sx,unsigned) {
+            return ui[eye].useMult && !ui[eye].empty ? multiplyAt(eye,sx,supersampled) : emptyMultiply;
+        });
+        const bool covered=nativeHud!=FilteredPixel{0,0,0,255} || mult!=FilteredPixel{255,255,255,255};
         check(std::memcmp(hudless, scene.data(), sizeof(scene)) == 0, "borrowed HUD-less is the exact stereo world");
+        if (covered && coverage[3] == 0) std::printf(
+            "prep coverage failure route=%u eye=%u x=%u y=%u layer=(%.9g,%.9g,%.9g,%.9g) multiply=(%.9g,%.9g,%.9g) UI8=(%u,%u,%u,%u)\n",
+            route, eye, x, y, double(nativeHud[0]), double(nativeHud[1]), double(nativeHud[2]), double(nativeHud[3]),
+            double(mult[0]), double(mult[1]), double(mult[2]), unsigned(coverage[0]), unsigned(coverage[1]),
+            unsigned(coverage[2]), unsigned(coverage[3]));
+        check(!covered||coverage[3]!=0,
+            "HUD Panels: every non-neutral operator, including additive light, has NVIDIA UI coverage at native and supersampled sizes");
+        check(coverage[3]!=0||(coverage[0]==0&&coverage[1]==0&&coverage[2]==0),
+            "NVIDIA premultiplied UI never has visible RGB at zero opacity");
+        const float opacitySteps = 255.f - nativeHud[3];
+        const bool scalarTransmission = mult == FilteredPixel{255,255,255,255};
+        if (covered && scalarTransmission && nativeHud[3] == 255.f)
+            check(coverage[3] == 1, "additive HUD uses one RGBA8 alpha step instead of opaque world coverage");
+        if (covered && scalarTransmission && opacitySteps > .5f) {
+            // Rounding or conservative upward quantization may differ by one
+            // byte. An opaque-everywhere export must not satisfy this check.
+            check(std::abs(float(coverage[3]) - opacitySteps) <= 1.001f,
+                "ordinary NVIDIA UI opacity is preserved within one RGBA8 step");
+            ++ordinaryPixels;
+        }
+        if (covered && scalarTransmission && opacitySteps > 0.f && opacitySteps < .5f) ++belowHalfPixels;
+        if (covered && scalarTransmission && opacitySteps > .5f && opacitySteps < 1.f) ++aboveHalfPixels;
+        if (!covered) check(coverage[0] == 0 && coverage[1] == 0 && coverage[2] == 0 && coverage[3] == 0,
+            "the exact neutral operator exports transparent black");
         for (unsigned c = 0; c < 3; ++c) {
             const float expected = nativeHud[c] + scene[c] * nativeHud[3] * mult[c] / (255.f * 255.f);
-            check(std::abs(int(color[c]) - int(std::lround(expected))) <= 1, "full native color uses the shared supersampled blend");
-            check(std::abs(int(coverage[c])-int(std::lround(nativeHud[c])))<=1,
-                "NVIDIA UI RGB contains the filtered native HUD with no world backing");
+            // These are stored-space byte values, with no extra gamma decode.
+            // The production full target is UNORM: clamp both the native blend
+            // and UI-over-HUDless before comparing their quantized pixels.
+            const float nativeClamped = (std::max)(0.f, (std::min)(255.f, expected));
+            check(std::abs(int(color[c]) - int(std::lround(nativeClamped))) <= 1,
+                "full native UNORM color is the physically clamped supersampled blend");
             const float recomposed=coverage[c]+scene[c]*(1.f-coverage[3]/255.f);
-            check(std::abs(int(color[c])-int(std::lround(recomposed)))<=1,
-                "NVIDIA premultiplied UI blending reproduces the complete native color");
+            check(std::abs(float(color[c]) - recomposed) <= 1.001f,
+                "exported NVIDIA inputs satisfy the blend identity before an extra clamp");
+            const float recomposedClamped = (std::max)(0.f, (std::min)(255.f, recomposed));
+            check(std::abs(int(color[c])-int(std::lround(recomposedClamped)))<=1,
+                "physically clamped stored-space NVIDIA UI blending reproduces native UNORM color");
+            if (expected > 255.f) ++saturatedPixels;
         }
-        check(color[3] == scene[3] && std::abs(int(coverage[3])-int(std::lround(255-nativeHud[3])))<=1,
-            "NVIDIA UI opacity is one minus native transmittance, with exact transparent peer");
+        check(color[3] == scene[3] && (covered || coverage[3]==0),
+            "native alpha is preserved and neutral UI has zero NVIDIA coverage");
+    }
+    if (route == precisionPreparationRoute) {
+        check(ordinaryPixels && belowHalfPixels && aboveHalfPixels && saturatedPixels,
+            "preparation precision fixture exercises ordinary, below/above half-step and saturated inputs");
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            const auto opacityAt = [&](unsigned x) {
+                return 255.f - filterHud(x, 4, true, [&](unsigned sx, unsigned sy) {
+                    return precisionLayer(eye, sx, sy);
+                })[3];
+            };
+            const auto* uiRow = data + (eye * 3 + 2) * imageStride + 4 * rowPitch;
+            check(std::abs(opacityAt(16) - 4.f / 9.f) < .0001f &&
+                  std::abs(opacityAt(24) - 5.f / 9.f) < .0001f,
+                "independent area oracle places opacity on both sides of half an RGBA8 step");
+            check(uiRow[16 * sizeof(Pixel) + 3] != 0 && uiRow[24 * sizeof(Pixel) + 3] != 0,
+                "fractional opacity that rounds to zero still receives NVIDIA UI coverage");
+            std::printf("prep precision eye=%u belowHalfStep=%.6f aboveHalfStep=%.6f belowAlpha8=%u aboveAlpha8=%u ordinaryAlpha8=%u saturatedAlpha8=%u PASS\n",
+                eye, double(opacityAt(16)), double(opacityAt(24)), unsigned(uiRow[16 * sizeof(Pixel) + 3]),
+                unsigned(uiRow[24 * sizeof(Pixel) + 3]), unsigned(uiRow[8 * sizeof(Pixel) + 3]),
+                unsigned(uiRow[40 * sizeof(Pixel) + 3]));
+        }
+        std::printf("prep precision ordinaryPixels=%u belowHalfPixels=%u aboveHalfPixels=%u saturatedChannels=%u noXRPublication=1 PASS\n",
+            ordinaryPixels, belowHalfPixels, aboveHalfPixels, saturatedPixels);
     }
     const D3D12_RANGE noWrites{}; readback->Unmap(0, &noWrites);
     for (auto& ticket : tickets) ticket = {};
@@ -401,7 +484,7 @@ void run() {
     check(syntheticReady->GetCompletedValue() == 1, "synthetic inputs ready before admission stub");
     uint64_t previousAllocation=0;
     std::array<std::vector<Pixel>, 2> alphaBaseline[3];
-    for (unsigned route = 0; route < 27; ++route) {
+    for (unsigned route = 0; route <= precisionPreparationRoute; ++route) {
         const uint64_t sequence = route + 2;
         admission = route == 1 || route == 26 ? FrameGenerationNgxCompletion::Suppressed :
             route == 2 ? FrameGenerationNgxCompletion::FailedEvaluation :
@@ -416,7 +499,8 @@ void run() {
         Gate producerGate;
         ComPtr<ID3D11Fence> producerGate11;
         Handle producerGateHandle;
-        if (route == 4) {
+        if (route == 3 || route == 4 || route == 5 || route == 18 || route == 20 || route == 22 || route == 24 || route == 25 ||
+            route == precisionPreparationRoute) {
             hr(producer5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&producerGate11)), "real producer gate");
             hr(producerGate11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &producerGateHandle.value),
                 "producer gate NT handle");
@@ -466,10 +550,19 @@ void run() {
             for (auto& eye : source.previous.views) eye.position[0] -= .025f;
         FrameGenerationOutputUi ui[2]; ui[0].useMult = alphaRoute(route) ? route >= 25 : route != 11 && route != 4;
         ui[1].useMult = route >= 25;
+        if (route == precisionPreparationRoute) ui[0].useMult = ui[1].useMult = false;
         ui[0].empty = emptyHud(route, 0);
         ui[1].empty = emptyHud(route, 1);
         if(route==0)source.previous={}; // First native seed has no publishable generated history.
-        if (route == 4) checkRecomposition(*output, device12, queue.Get(), producerGate.fence.Get(), captured, ui, source, *keepAlive);
+        if (producerGate.fence) checkRecomposition(*output, device12, queue.Get(), producerGate.fence.Get(), captured, ui, source, *keepAlive,route);
+        if (route == precisionPreparationRoute) {
+            // This source exists only to test NVIDIA input preparation. All
+            // original publication/XR-style retirement routes above still run.
+            check(captured->cancel(), "release preparation-only immutable input after completed readback");
+            captured.reset();
+            check(interop.retired(), "preparation-only source retires without synthetic NGX or XR publication");
+            continue;
+        }
         hr(queue->Wait(captured->producerFence(), captured->producerValue()), "synthetic backend completion covers current immutable producer");
         hr(queue->Signal(syntheticReady.Get(), sequence), "synthetic backend source completion signal");
         const auto sourceStart = GetTickCount64();

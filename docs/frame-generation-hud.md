@@ -2,20 +2,33 @@
 
 ## Status
 
-The December 5 `5deebe603` flight is a failed UI-stability test, as reported by
-the user; the graphics log version matches. The user requests replacing the
-independent native-HUD projection approach with NVIDIA UI Recomposition while
-preserving game settings. The advertisement's root cause remains unproved.
-Current work restores a single composed output per generated phase and feeds
-NVIDIA the full-color, HUD-less and premultiplied UI inputs. Full native
-Windows validation passes in 180.1 seconds. Headset stability of the
-replacement is still untested.
+The user reports game-HUD ghosting with NVIDIA UI Recomposition and considers
+the replacement a failed headset test on December 6. Both latest available
+flight logs match installed `57aa4974c`; they show 2x, requested
+`ui_recomposition=1`, qualified stereo and generated delivery. This proves
+generation ran, rather than that every UI pixel was handled correctly. The
+coverage correction passes full native Windows validation in 260.0 seconds,
+with 302 named checks; it does not establish game-HUD stability. Live
+full/HUDless/UI ownership remains unproved. The current source does not remove
+HUD from the captured world plane; it assumes the earlier redirect/temporal
+path excluded it. The current candidate corrects the UI export's documented
+alpha contract; this does not establish the cause of the reported ghosting. No
+game setting is changed.
 
-The replacement supplies UI RGB from the game layer and alpha equal to one
-minus its transmittance, at the completed frame's resolution. It checks `full =
-UI.rgb + (1-UI.a) * HUDless`. Colored multiply cannot use this scalar alpha
-contract and keeps complete native fallback. NVIDIA-recomposed generated pixels
-are copied once, without separate HUD textures or another projection.
+The shared HUD Panels path includes ship and on-foot families at 100%, 125% and
+150%. Its old export used one minus layer transmittance as UI alpha; additive
+light retained nonzero RGB with zero alpha. That violates NVIDIA's
+nonzero-alpha requirement for UI pixels. Numeric production-shader regression
+fails on the old source. NVIDIA-recomposed generated pixels are copied once,
+without separate HUD textures or another projection.
+
+The candidate encodes a whole RGBA8 alpha step for additive light and rounds
+ordinary/multiply attenuation upward. It compensates UI RGB against clamped
+native color, preserving the full/UI/HUDless identity and neutral RGBA0.
+Additive coverage carries at most one byte of world per channel, instead of the
+complete opaque world patch. Ordinary opacity changes by at most one byte. This
+is an input-contract correction; the numeric thin-HUD comparison does not
+establish a headset improvement.
 
 Across 5,593 FPS-bearing submissions, the quad's placement-change count is
 zero. Changing raster width moves the fixed-center readout's leading edge: 1152
@@ -36,9 +49,9 @@ without the optional image-quality qualification. Their status is logged
 internally, without an extra UI warning. This exception is explicitly requested
 by the user. No saved setting is clamped or rewritten.
 
-NVIDIA UI Recomposition is now explicitly authorized by the user. It processes
-world and UI separately before recomposing the output; its effect on this
-head-turn defect must still be tested.
+NVIDIA UI Recomposition is explicitly authorized by the user. Its synthetic
+qualification does not establish that the game's HUD was excluded from the
+world input or that the affected element reached the UI input.
 
 Earlier flights fixed doubled world backing and HUD ghosting but did not solve
 head-turn instability. Their desktop assertions did not establish headset
@@ -48,6 +61,70 @@ projection path and unresolved camera attribution.
 
 ## Evidence and ruled-out causes
 
+- Source proof, December 6: `uiLayerLiveFor` enables the layer for every
+  positive quality target, including 100%; `uiLayerFamilyEnabled` and
+  `uiLayerFamilyTakesHdr` include both ship and on-foot HUD families.
+  `uiLayerFgSource` exports that same completed layer, with matching eye,
+  sequence, dimensions and HDR tonemap completion. The NGX adapter supplies it
+  as `pUI`, supplies the immutable world as `pHudless`, and requests UI
+  Recomposition at feature creation. No cockpit-only classifier is added.
+- Documented input violation: additive ONE/ONE and SRC_ALPHA/ONE blends retain
+  transmittance 1 while adding RGB. Old shader mode 3 therefore exports visible
+  UI RGB with alpha 0. The pinned [Streamline v2.14.16 guide, section
+  5.1](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_G.md#51-required-and-optional-resources)
+  requires nonzero alpha at UI pixels, neutral RGBA elsewhere, and the stated
+  full/UI/HUDless blend identity. This is a proved contract violation, not a
+  proved cause of headset ghosting.
+- Candidate encoding: with native world `F`, additive/over layer `L`, stored
+  transmittance `T` and RGB multiply `M`, native color is `C = clamp(L +
+  F*T*M)`. At non-neutral pixels, use `A = max(1, ceil(255*(1-T*min(M))))/255`
+  and `UI.rgb = C-F*(1-A)`. This chooses scalar attenuation at least as strong
+  as every multiply channel, leaving nonnegative UI RGB. It also compensates
+  alpha quantization and native saturation. Neutral pixels export RGBA0. The
+  private output and published native frame remain RGBA8; the immutable HUDless
+  world is unchanged.
+- Colored multiply limitation: its scalar-alpha representation can carry
+  substantial world color in the less-attenuated channels. The one-byte world
+  contribution bound applies only to additive light. Matching native blend
+  arithmetic does not prove the multiply representation is harmless in motion.
+- A preparation-only 150% regression places filtered opacity at 4/9 and 5/9 of
+  one RGBA8 step. The initial opaque-only-when-rounded-zero candidate still
+  exported alpha 0 for the 5/9 case and fails at check 3,110,131. Explicit
+  whole-step coverage passes both cases, ordinary-opacity preservation,
+  saturation, bilateral empty peers and active colored multiply. Existing
+  lease, producer fence, consumer retirement and publication tests are
+  retained.
+- Focused native validation of the final candidate passes 3,264,652 production
+  output-shader pixel and lifetime checks, including 100%/150%, supersampled
+  colored multiply, additive alpha exactly one byte and the unclamped NVIDIA
+  blend identity within one byte. NGX admission is synthetic in this rig; it
+  performs no vendor evaluation or OpenXR presentation. The prepared Python
+  packages match pinned NumPy 2.5.5, Pillow 13.0.0 and Capstone 5.0.9 metadata;
+  all their hashed installed RECORD entries verify.
+- Ruled out as causal proof: a channel-separated, additive moving-bar fixture
+  passes both zero-alpha and opaque-native-coverage encodings on real NVIDIA at
+  2x/3x. Full/HUDless inputs are identical; 460,800 CPU blend equations and 90
+  reference/negative-control cases pass. Ordinary FG without auxiliary UI
+  inputs also passes 2x and misses one HUD edge at 3x. A passing broad-bar test
+  alone cannot prove UI Recomposition repaired additive UI.
+- Thin-HUD rotation reproduction: independent projected polygons and physical
+  rays agree exactly, while endpoint copies and crossfades fail fixed bounds.
+  All tested 2x yaw phases pass; three of four 3x yaw phases fail those bounds
+  with both zero-alpha and opaque coverage. Translation fails in both modes at
+  both multipliers. Weighted-centroid errors include uneven stroke loss; these
+  numbers do not establish moved geometry or a doubled game HUD.
+- Minimal additive coverage comparison: both 2x yaw phases pass; only one of
+  four 3x yaw phases passes, and translation still fails. These match the
+  zero-alpha and opaque-coverage pass counts; metric changes are small and
+  mixed. CPU identity error stays below half a byte and the additive world
+  contribution is at most one byte. No quality or headset-fix claim follows.
+- The NGX ticket's `uiRecomposed` field records the requested configuration and
+  successful evaluation. It is not a driver-mode query; NVIDIA's pinned header
+  permits a user override. No driver settings have been changed.
+- Failed on headset: `57aa4974c` still ghosts game HUD elements with FG
+  enabled, according to the user. The verified logs establish requested
+  recomposition and active 2x generated presentation, not correct ownership of
+  every HUD pixel.
 - Failed on headset: the independent native-HUD projection and compact readout
   layout candidate `5deebe603`; the user reports the issue remains. The layout
   regression proves a text-width defect, not a solution to head-turn
