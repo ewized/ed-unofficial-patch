@@ -3874,6 +3874,85 @@ native_hud_projection::Reader g_nativeHudProjectionReader;
 std::unique_ptr<native_hud_inputs::Reader> g_nativeHudInputReader;
 Ptr<ID3D11DeviceContext> g_nativeHudInputContext;
 
+void nativeHudProbeRows(const char* probe,unsigned sample,const char* field,const float* values,unsigned count) {
+    char text[640]{};size_t used=0;
+    for(unsigned i=0;i<count;++i){
+        const int n=std::snprintf(text+used,sizeof(text)-used,"%s%.9g",i?",":"",double(values[i]));
+        if(n>0)used+=std::min(size_t(n),sizeof(text)-used-1);
+    }
+    Log::get().note("native HUD %s values: sample=%u field=%s values=(%s)",probe,sample,field,text);
+}
+
+// A888's original clip transform and the scene camera need a shared coordinate
+// domain before this route can be enabled. Collect original bound values only;
+// no camera interpretation or rendering decision follows from this probe.
+void nativeHudPanelProbe(ID3D11DeviceContext* ctx,unsigned eye,uint64_t sequence,
+                         uint64_t vs,uint64_t ps,uint64_t now=GetTickCount64()) {
+    static unsigned samples=0;
+    static uint64_t lastMs=0;
+    static uint64_t savedPs[sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0])]{};
+    if(!ctx || samples>=12 || !journalGameplay() || vs!=kUiVsPanel ||
+       !uiKnownPs(kUiPanelPs,sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0]),ps))return;
+    if(samples && now-lastMs<2000)return;
+    lastMs=now;const unsigned sample=++samples;
+    native_hud_projection::Reader::Snapshot snapshot;
+    const bool read=g_nativeHudProjectionReader.read(ctx,0,4,snapshot,true);
+    Log::get().note("native HUD panel probe: sample=%u sequence=%llu eye=%u vs=%016llX ps=%016llX read=%u cpu_mirror=%u scene_first=%u scene_count=%u draw_first=%u draw_count=%u camera_domain=unproved",
+        sample,static_cast<unsigned long long>(sequence),eye,static_cast<unsigned long long>(vs),
+        static_cast<unsigned long long>(ps),unsigned(read),unsigned(snapshot.cpuMirror),
+        snapshot.sceneFirst,snapshot.sceneCount,snapshot.drawFirst,snapshot.drawCount);
+    if(read){
+        nativeHudProbeRows("panel",sample,"cb1_233_view",snapshot.scene.view,12);
+        nativeHudProbeRows("panel",sample,"cb1_241_position",snapshot.scenePosition,4);
+        nativeHudProbeRows("panel",sample,"cb1_270_clip",snapshot.scene.clip,16);
+        nativeHudProbeRows("panel",sample,"cb1_275_rebase",snapshot.rebase,4);
+        nativeHudProbeRows("panel",sample,"cb0_4_draw",snapshot.draw,16);
+    }
+    for(unsigned i=0;i<sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0]);++i)if(kUiPanelPs[i]==ps && !savedPs[i]){
+        savedPs[i]=ps;
+        const bool vertex=captureNativeHudProbeShader('v',vs);
+        const bool pixel=captureNativeHudProbeShader('p',ps);
+        Log::get().note("native HUD panel capture: sample=%u vertex_saved=%u pixel_saved=%u",sample,unsigned(vertex),unsigned(pixel));
+    }
+}
+
+// Camera failures already hold both copied snapshots. Record their identities
+// and rows without another GPU read or changing either camera's admission.
+void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
+                          const native_hud_projection::Reader::Snapshot& draw,
+                          const native_hud_camera::Pair& cameras,
+                          native_hud_camera::Refusal refusal,uint64_t now=GetTickCount64()) {
+    static unsigned samples=0;static uint64_t lastMs=0;
+    if(samples>=12 || !journalGameplay() || (samples && now-lastMs<2000))return;
+    lastMs=now;const unsigned sample=++samples;
+    const auto& previous=cameras.previous;const auto& current=cameras.current;
+    Log::get().note("native HUD camera probe: sample=%u eye=%u vs=%016llX ps=%016llX refusal=%u current_sequence=%llu previous_sequence=%llu generation=%llu reference=%llu world_vs=%016llX world_buffer=%p world_first=%u world_count=%u world_frame=%u world_draw=%u hud_buffer=%p hud_first=%u hud_count=%u",
+        sample,eye,static_cast<unsigned long long>(vs),static_cast<unsigned long long>(ps),unsigned(refusal),
+        static_cast<unsigned long long>(current.sequence),static_cast<unsigned long long>(previous.sequence),
+        static_cast<unsigned long long>(current.generation),static_cast<unsigned long long>(current.referenceGeneration),
+        static_cast<unsigned long long>(current.vertexShader),reinterpret_cast<const void*>(current.resource),
+        current.firstConstant,current.constantCount,current.sceneFrame,current.drawOrdinal,
+        static_cast<const void*>(draw.sceneBuffer.Get()),draw.sceneFirst,draw.sceneCount);
+    Log::get().note("native HUD camera provenance: sample=%u hud_finite=%u previous_valid=%u previous_generation=%llu previous_reference=%llu previous_vs=%016llX previous_buffer=%p previous_first=%u previous_count=%u previous_frame=%u previous_draw=%u current_valid=%u draw_buffer=%p draw_first=%u draw_count=%u cpu_mirror=%u",
+        sample,unsigned(native_hud_camera::finiteRows(draw.scene.view)),unsigned(previous.valid),
+        static_cast<unsigned long long>(previous.generation),static_cast<unsigned long long>(previous.referenceGeneration),
+        static_cast<unsigned long long>(previous.vertexShader),reinterpret_cast<const void*>(previous.resource),
+        previous.firstConstant,previous.constantCount,previous.sceneFrame,previous.drawOrdinal,unsigned(current.valid),
+        static_cast<const void*>(draw.drawBuffer.Get()),draw.drawFirst,draw.drawCount,unsigned(draw.cpuMirror));
+    nativeHudProbeRows("camera",sample,"hud_view",draw.scene.view,12);
+    nativeHudProbeRows("camera",sample,"hud_clip",draw.scene.clip,16);
+    nativeHudProbeRows("camera",sample,"hud_draw",draw.draw,16);
+    nativeHudProbeRows("camera",sample,"world_current_view",current.rows,12);
+    nativeHudProbeRows("camera",sample,"world_previous_view",previous.rows,12);
+    native_hud_camera::Pair opposite;
+    const bool other=native_hud_camera::readPair(1-eye,previous.sequence,current.sequence,opposite);
+    Log::get().note("native HUD camera opposite: sample=%u present=%u eye=%u sequence=%llu world_vs=%016llX world_buffer=%p world_first=%u world_count=%u",
+        sample,unsigned(other),1-eye,static_cast<unsigned long long>(opposite.current.sequence),
+        static_cast<unsigned long long>(opposite.current.vertexShader),reinterpret_cast<const void*>(opposite.current.resource),
+        opposite.current.firstConstant,opposite.current.constantCount);
+    if(other)nativeHudProbeRows("camera",sample,"opposite_current_view",opposite.current.rows,12);
+}
+
 bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Source& pair,
     unsigned eye,uint64_t vs,uint64_t ps,const UiLayerNativeHudDrawArguments& args,
     native_hud_phase::DrawGeometry& out) noexcept {
@@ -3972,7 +4051,10 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         case native_hud_camera::Refusal::ReferenceChange:g_nativeHudGeometryDetail="camera_reference_change";break;
         case native_hud_camera::Refusal::None:break;
         }
-        if(camera!=native_hud_camera::Refusal::None)return false;
+        if(camera!=native_hud_camera::Refusal::None){
+            nativeHudCameraProbe(eye,vs,ps,captured,cameras,camera);
+            return false;
+        }
         native_hud_phase::Source stillCurrent;
         g_nativeHudGeometryDetail="source_changed";
         if(!native_hud_phase::source(pair.current.sequence,stillCurrent) || !nativeHudPairMatches(pair,stillCurrent))return false;
@@ -6395,12 +6477,20 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
        !g_draw.counted || g_draw.active || g_draw.saved || g_draw.eye<0 || g_draw.eye>1)return;
     const unsigned eye=static_cast<unsigned>(g_draw.eye);
     const uint64_t sequence=g_draw.seq;
+    const uint64_t vsHash=bindingShaderHash(BindSlot::Vs),psHash=bindingShaderHash(BindSlot::Ps);
+    // An earlier material can already have refused this source. Its refusal
+    // must not hide the original panel inputs needed to diagnose that route.
+    if(g_draw.family==UiLayerFamily::kPanel){
+        const bool computeInternal=g_flatComputeInternal;
+        guarded("uiLayer.nativeHudPanelProbe",[&]{nativeHudPanelProbe(ctx,eye,sequence,vsHash,psHash);});
+        // Hardware SEH need not unwind the reader's internal RAII scope.
+        g_flatComputeInternal=computeInternal;
+    }
     native_hud_phase::Source pair;
     if(!nativeHudFrame(eye,sequence,pair))return;
     if(!arguments.valid()){
         nativeHudRefuse(eye,sequence,17,"exact draw arguments unavailable");return;
     }
-    const uint64_t vsHash=bindingShaderHash(BindSlot::Vs),psHash=bindingShaderHash(BindSlot::Ps);
     NativeHudRefusalDraw refusalDraw;
     refusalDraw.vs=vsHash;refusalDraw.ps=psHash;refusalDraw.family=g_draw.family;
     refusalDraw.arguments=arguments;refusalDraw.ripple=g_draw.ripple;

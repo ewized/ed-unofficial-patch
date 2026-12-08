@@ -1,6 +1,117 @@
 #pragma once
+#include "../../src/d3d11/native_hud_projection_gpu.h"
+
+// Direct reader regression: the same original CB1 range supplies camera rows
+// and both candidate origins, through either one CPU transaction or one GPU Map.
+template<class Check>
+void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* context,Check check) {
+    using Microsoft::WRL::ComPtr;
+    namespace cb=edvr::native_hud_constants;
+    using Reader=edvr::native_hud_projection::Reader;
+    ComPtr<ID3D11DeviceContext1> context1;context->QueryInterface(IID_PPV_ARGS(&context1));
+    struct Restore {
+        ID3D11DeviceContext* context;ID3D11DeviceContext1* context1;
+        ComPtr<ID3D11Buffer> buffers[2];UINT first[2]{},count[2]{};
+        bool enabled=edvr::native_hud_phase::enabled.load();
+        Restore(ID3D11DeviceContext* c,ID3D11DeviceContext1* c1):context(c),context1(c1) {
+            ID3D11Buffer* raw[2]{};
+            if(c1)c1->VSGetConstantBuffers1(0,2,raw,first,count);else c->VSGetConstantBuffers(0,2,raw);
+            for(unsigned i=0;i<2;++i)buffers[i].Attach(raw[i]);
+        }
+        ~Restore() {
+            ID3D11Buffer* raw[]={buffers[0].Get(),buffers[1].Get()};
+            if(context1)context1->VSSetConstantBuffers1(0,2,raw,first,count);else context->VSSetConstantBuffers(0,2,raw);
+            cb::reset();edvr::native_hud_phase::enabled.store(enabled);
+        }
+    } restore(context,context1.Get());
+    cb::reset();edvr::native_hud_phase::enabled.store(true);
+    const UINT first=context1?16u:0u;
+    std::array<float,2048> scene{};std::array<float,256> draw{};
+    for(unsigned i=0;i<12;++i)scene[4*(first+233)+i]=float(i+1);
+    for(unsigned i=0;i<16;++i){scene[4*(first+270)+i]=float(100+i);draw[4*(first+4)+i]=float(200+i);}
+    const float rebase[]={1234.5f,-22.f,9.25f,1.f};
+    const float scenePosition[]={9876.f,-4321.f,77.f,1.f};
+    std::memcpy(scene.data()+4*(first+275),rebase,sizeof(rebase));
+    std::memcpy(scene.data()+4*(first+241),scenePosition,sizeof(scenePosition));
+    auto create=[&](const void* data,UINT bytes) {
+        D3D11_BUFFER_DESC desc{};desc.ByteWidth=bytes;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA init{data,0,0};ComPtr<ID3D11Buffer> b;
+        check(SUCCEEDED(device->CreateBuffer(&desc,&init,&b)),"rebase fixture creates original CB");return b;
+    };
+    auto sceneBuffer=create(scene.data(),sizeof(scene)),drawBuffer=create(draw.data(),sizeof(draw));
+    if(!sceneBuffer || !drawBuffer)return;
+    auto bind=[&] {
+        ID3D11Buffer* raw[]={drawBuffer.Get(),sceneBuffer.Get()};
+        if(context1){UINT starts[]={first,first},counts[]={16,336};context1->VSSetConstantBuffers1(0,2,raw,starts,counts);}
+        else context->VSSetConstantBuffers(0,2,raw);
+    };
+    bind();Reader reader;Reader::Snapshot gpu;
+    check(reader.read(context,0,4,gpu,true) && gpu.hasRebase && !gpu.cpuMirror && reader.gpuReads()==1 &&
+          std::memcmp(gpu.rebase,rebase,sizeof(rebase))==0 &&
+          std::memcmp(gpu.scenePosition,scenePosition,sizeof(scenePosition))==0 &&
+          std::memcmp(gpu.scene.view,scene.data()+4*(first+233),sizeof(gpu.scene.view))==0 &&
+          std::memcmp(gpu.scene.clip,scene.data()+4*(first+270),sizeof(gpu.scene.clip))==0 &&
+          std::memcmp(gpu.draw,draw.data()+4*(first+4),sizeof(gpu.draw))==0,
+          "GPU origin rows 241 and 275 share the exact ranged CB1 camera snapshot and CB0 draw");
+    Reader::Snapshot ordinary;ordinary.hasRebase=true;ordinary.rebase[0]=77;ordinary.scenePosition[0]=88;
+    const float zeros[4]{};
+    check(reader.read(context,0,4,ordinary) && !ordinary.hasRebase &&
+          std::memcmp(ordinary.rebase,zeros,sizeof(zeros))==0 &&
+          std::memcmp(ordinary.scenePosition,zeros,sizeof(zeros))==0 && ordinary.sceneFirst==first && ordinary.drawFirst==first,
+          "default reader call keeps old ranges and clears optional rebase output");
+    scene[4*(first+275)]=2468.f;scene[4*(first+241)]=43210.f;
+    context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,scene.data(),0,0);
+    Reader::Snapshot fresh;
+    check(reader.read(context,0,4,fresh,true) && fresh.rebase[0]==2468.f && fresh.scenePosition[0]==43210.f &&
+          gpu.rebase[0]==1234.5f && gpu.scenePosition[0]==9876.f,
+          "both GPU origin rows are current and earlier snapshots remain unchanged");
+    D3D11_BUFFER_DESC desc{};sceneBuffer->GetDesc(&desc);cb::observeCreateBuffer(sceneBuffer.Get(),&desc,scene.data());
+    drawBuffer->GetDesc(&desc);cb::observeCreateBuffer(drawBuffer.Get(),&desc,draw.data());
+    const auto beforeMirror=reader.gpuReads();Reader::Snapshot mirrored;
+    check(reader.read(context,0,4,mirrored,true) && mirrored.cpuMirror && mirrored.hasRebase &&
+          mirrored.rebase[0]==2468.f && reader.gpuReads()==beforeMirror &&
+          std::memcmp(mirrored.scenePosition,scene.data()+4*(first+241),sizeof(mirrored.scenePosition))==0 &&
+          std::memcmp(mirrored.scene.view,fresh.scene.view,sizeof(fresh.scene.view))==0 &&
+          mirrored.sceneBuffer==sceneBuffer && mirrored.drawBuffer==drawBuffer,
+          "one CPU mirror transaction includes both origins with no GPU read");
+    // An unknown draw CB forces the whole transaction onto the GPU. Mutate all
+    // values so mixing known old CPU camera rows with GPU rebase is detectable.
+    scene[4*(first+233)]=333;scene[4*(first+270)]=444;scene[4*(first+275)]=555;
+    scene[4*(first+241)]=777;draw[4*(first+4)]=666;
+    cb::invalidate(sceneBuffer.Get());cb::invalidate(drawBuffer.Get());
+    context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,scene.data(),0,0);
+    context->UpdateSubresource(drawBuffer.Get(),0,nullptr,draw.data(),0,0);
+    sceneBuffer->GetDesc(&desc);cb::observeCreateBuffer(sceneBuffer.Get(),&desc,scene.data());
+    check(reader.read(context,0,4,fresh,true) && !fresh.cpuMirror && fresh.hasRebase &&
+          reader.gpuReads()==beforeMirror+1 && fresh.scene.view[0]==333 && fresh.scene.clip[0]==444 &&
+          fresh.rebase[0]==555 && fresh.scenePosition[0]==777 && fresh.draw[0]==666,
+          "partial CPU mirror miss falls back to one fresh complete GPU snapshot");
+    // A physical 275-row buffer contains both legacy camera ranges but not
+    // row 275; no old output or GPU-read counter may change on this refusal.
+    auto shortBuffer=create(scene.data(),275*16);
+    if(!shortBuffer)return;
+    ID3D11Buffer* shortRaw=shortBuffer.Get();context->VSSetConstantBuffers(1,1,&shortRaw);
+    Reader::Snapshot refused=fresh;const auto beforeRefusal=reader.gpuReads();
+    check(!reader.read(context,0,4,refused,true) && refused.rebase[0]==555 && refused.scenePosition[0]==777 && refused.scene.view[0]==333 &&
+          refused.draw[0]==666 && refused.hasRebase && refused.sceneBuffer==fresh.sceneBuffer &&
+          reader.gpuReads()==beforeRefusal,
+          "CB1 shorter than 276 rows refuses rebase without changing any output");
+    check(reader.read(context,0,4,ordinary) && !ordinary.hasRebase,
+          "same 275-row CB remains supported by the default legacy read");
+    if(context1) {
+        bind();UINT count=272;ID3D11Buffer* raw=sceneBuffer.Get();context1->VSSetConstantBuffers1(1,1,&raw,&first,&count);
+        refused=fresh;
+        check(!reader.read(context,0,4,refused,true) && refused.rebase[0]==555 && refused.scenePosition[0]==777 && refused.hasRebase,
+              "short declared CB1 window refuses optional rebase without output mutation");
+        bind();
+        ComPtr<ID3D11Buffer> got;UINT gotFirst=0,gotCount=0;context1->VSGetConstantBuffers1(1,1,&got,&gotFirst,&gotCount);
+        check(got==sceneBuffer && gotFirst==first && gotCount==336,"rebase reads preserve original first/count bindings");
+    }
+}
+
 // Real D3D constant bindings and copies; no supplied geometry-provider verdict.
 inline void nativeHudProjectionCases(ID3D11Device* device,ID3D11DeviceContext* context) {
+    nativeHudProjectionRebaseCases(device,context,phaseCheck);
     using namespace edvr;
     using namespace native_hud_projection;
     Scene scene;

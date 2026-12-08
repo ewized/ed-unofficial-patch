@@ -80,6 +80,9 @@ void hookDevice(ID3D11Device* device);
 // Manually armed flat producer probe only. Saves exact creation bytes by hash;
 // false is explicitly missing evidence, never permission to infer a shader.
 bool captureFlatProbeShader(char stage, uint64_t hash);
+// Bounded native HUD diagnosis uses the same retained bytes and exclusive
+// dump writer. The caller selects the original draw; this changes no setting.
+bool captureNativeHudProbeShader(char stage, uint64_t hash);
 // In-memory view of the same creation-byte cache for the generic projection
 // classifier. The map is node-based and entries are never mutated or erased
 // after insert, so the returned pointer stays valid after the lock releases.

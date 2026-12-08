@@ -17,7 +17,7 @@ now join the same source pair; a matching FOV alone cannot qualify a different
 camera. The original depth coefficient rejects image-equivalent clip scaling
 while permitting model scaling.
 
-The full Windows validation run passes 307 named checks in 199.3 seconds. Its
+Build `1361aef34` passed 307 named Windows checks in 199.3 seconds. Its
 source fingerprint is unchanged before and after validation. The integrated HUD
 module passes 1,423,461 checks with zero failures, including 387,205 stencil
 and 216,820 live-callback checks with synthetic original GPU inputs, 177
@@ -34,12 +34,12 @@ while Off was canceled. Any unsupported taken material or spatial path, missing
 placement ticket, or inconsistent source evidence refuses the whole source. No
 all-UI coverage claim follows from the supported shader pairs.
 
-The `5d9c89406` cockpit log identifies a concrete blocker: normal-space dust
-tests stencil bit `0x80` with EQUAL, reference zero, KEEP operations and no
-writes on a D32_FLOAT_S8X24_UINT source. The native HUD route rejected every
-stencil-enabled draw, so no complete source pair reached NVIDIA. Forced 2x and
-GPU capability were valid. The source-pixel stencil implementation passes full
-validation; its next live test must confirm that capture now completes.
+The `1361aef34` cockpit log passes dust's stencil gate but refuses its bound
+camera as different from the world-camera capture. The A888/015E panel route
+also remains unproved. Bounded diagnostics record both copied camera samples,
+and the panel's original constants and shader bytes after gameplay starts.
+They do not change camera admission, admit the panel or change settings.
+Forced 2x is valid, but no source or generated pair reaches the runtime.
 
 The separate world-quality fixture passes 2x but fails 3x: two one-pixel
 texture registration cases and one anchor at 451 pixels outside the unchanged
@@ -61,6 +61,28 @@ limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
+- December 8 live `1361aef34`, graphics log `edvr_gfx_20261208_120232.log`:
+  at 12:05:44 the E904/0950 normal-space dust draw gets reason 16,
+  `geometry=bound_camera_differs`, after passing the original read-only
+  stencil contract. At 20:05:45 UTC the matching runtime reports requested 2x,
+  active 0, source pairs 0, generated pairs 0, menu 0 and scene ready 1. The
+  scalar comparison does not establish which camera is wrong; the diagnostic
+  records both copied row sets and their buffer, range, sequence and draw
+  identities before selecting a correction. The stencil gate is ruled out
+  for this observed refusal.
+- December 8 panel follow-up: the same `5d9c89406` flight refuses
+  `A888D51024D9798E/015EF9349EC097E8` at 11:37:58 and 11:38:00, six indices
+  and one instance, reason 3. The exact-pair admission regression fails three
+  checks before adding the route. A provisional route passes the synthetic
+  phase pixels but incorrectly accepts missing rebase data and independently
+  rotated or translated CB0 cameras: 12 negative assertions fail. That route
+  is not enabled. The original VS subtracts CB1[275] before CB0[4..7] DP4s;
+  neither these instructions nor a matching lens establishes CB0's relation
+  to the CB1[233..235] camera. CB1[241] is an additional historical world-position
+  candidate. The next diagnostic collects all five ranges from one original
+  binding snapshot, up to 12 samples two seconds apart after a current-process
+  LoadGame, plus the original VS/PS bytes through the existing exclusive dump
+  writer. No screenshot or guessed camera transform is used as proof.
 - December 8 exact cockpit state: build `5d9c89406`, normal-space dust
   `E904D334BC8B11EA/095030F27D2C362A`, triangle list, one sample, no GS/HS/DS,
   solid fill, depth clip on, no bias or line flags. Depth is read-only

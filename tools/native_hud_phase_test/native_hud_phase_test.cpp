@@ -42,6 +42,10 @@ unsigned replayIssues=0;
 const edvr::DrawArgs fixtureOffsets{};
 const edvr::UiLayerNativeHudDrawArguments fixtureArguments{'D',6,1,&fixtureOffsets};
 unsigned geometryProviderCalls=0;
+unsigned panelProbeCaptureCalls=0,panelProbeCaptureFaults=0;
+bool panelProbeGameplay=true;
+std::array<char,2> panelProbeCaptureStages{};
+std::array<uint64_t,2> panelProbeCaptureHashes{};
 struct ArgumentObservation {
     char kind=0;
     uint32_t count=0,instances=0;
@@ -350,6 +354,18 @@ void testEmptyPhases(Rig& r){
 
 }
 namespace edvr {
+bool journalGameplay(){return panelProbeGameplay;}
+bool captureNativeHudProbeShader(char stage,uint64_t hash){
+    const unsigned at=panelProbeCaptureCalls++;
+    if(at<panelProbeCaptureStages.size()){
+        panelProbeCaptureStages[at]=stage;panelProbeCaptureHashes[at]=hash;
+    }
+    if(panelProbeCaptureFaults){
+        --panelProbeCaptureFaults;g_flatComputeInternal=true;
+        RaiseException(0xe0421515,0,0,nullptr);
+    }
+    return false; // The probe test never writes a shader file.
+}
 bool flatProbeShaderLookup(char stage,uint64_t hash,const uint8_t** data,size_t* size){
     const auto it=shaderBytes.find({stage,hash});if(it==shaderBytes.end())return false;
     *data=it->second.data();*size=it->second.size();return true;
@@ -361,10 +377,133 @@ bool flatProbeShaderLookup(char stage,uint64_t hash,const uint8_t** data,size_t*
 #include "native_hud_constant_cases.h"
 #include "native_hud_live_cases.h"
 #include "native_hud_stencil_cases.h"
+namespace {
+void nativeHudPanelProbeCases(Rig& rig){
+    using namespace edvr;
+    const auto checksBefore=g_checks,failuresBefore=g_fails;
+    constexpr uint64_t panelPs=0x015EF9349EC097E8ull;
+    std::array<std::array<float,4>,8> draw{};
+    std::array<std::array<float,4>,276> scene{};
+    for(unsigned i=0;i<draw.size();++i)for(unsigned j=0;j<4;++j)draw[i][j]=float(i*4+j)/8;
+    for(unsigned i=0;i<scene.size();++i)for(unsigned j=0;j<4;++j)scene[i][j]=float(i*4+j)/16;
+    const auto buffer=[&](const void* data,UINT bytes){
+        D3D11_BUFFER_DESC desc{};desc.ByteWidth=bytes;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA initial{data,0,0};ComPtr<ID3D11Buffer> out;
+        phaseCheck(SUCCEEDED(rig.dev->CreateBuffer(&desc,&initial,&out)),"panel probe original CB created");
+        if(!out)throw std::runtime_error("panel probe original CB");
+        return out;
+    };
+    native_hud_constants::reset(); // Unobserved originals force the real ordered GPU read.
+    auto drawBuffer=buffer(draw.data(),UINT(sizeof(draw))),sceneBuffer=buffer(scene.data(),UINT(sizeof(scene)));
+    bindGame(rig,0);
+    ID3D11Buffer* originals[]={drawBuffer.Get(),sceneBuffer.Get()};rig.ctx->VSSetConstantBuffers(0,2,originals);
+    const uint32_t savedFailures[]={g_nativeHudPhases[0].failure,g_nativeHudPhases[1].failure};
+    g_nativeHudPhases[0].failure=0;g_nativeHudPhases[1].failure=16;
+    const auto source0=g_nativeHudPhases[0].source,source1=g_nativeHudPhases[1].source;
+    const auto sequence0=g_nativeHudPhases[0].sequence,sequence1=g_nativeHudPhases[1].sequence;
+    const auto before=take(rig.ctx.Get());const auto reads=g_nativeHudProjectionReader.gpuReads();
+    const auto issues=replayIssues,captures=panelProbeCaptureCalls;
+    const bool savedGameplay=panelProbeGameplay;panelProbeGameplay=false;
+    nativeHudPanelProbe(rig.ctx.Get(),0,901,kUiVsPanel,panelPs,10000);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==reads && panelProbeCaptureCalls==captures,
+        "panel probe ignores pre-game draws without consuming its sample window");
+    panelProbeGameplay=true;
+    nativeHudPanelProbe(nullptr,0,901,kUiVsPanel,panelPs,10000);
+    nativeHudPanelProbe(rig.ctx.Get(),0,901,0x123456789ABCDEF0ull,panelPs,10000);
+    nativeHudPanelProbe(rig.ctx.Get(),0,901,kUiVsPanel,0x123456789ABCDEF0ull,10000);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==reads && panelProbeCaptureCalls==captures,
+        "panel probe ignores null context, unrelated VS and unknown PS before consuming its window");
+    nativeHudPanelProbe(rig.ctx.Get(),0,901,kUiVsPanel,panelPs,10000);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==reads+1,"panel probe reads original GPU CBs exactly once");
+    phaseCheck(panelProbeCaptureCalls==captures+2 && panelProbeCaptureStages[0]=='v' && panelProbeCaptureStages[1]=='p' &&
+        panelProbeCaptureHashes[0]==kUiVsPanel && panelProbeCaptureHashes[1]==panelPs,
+        "panel probe requests original VS and PS capture even when capture reports false");
+    for(unsigned i=0;i<8;++i)nativeHudPanelProbe(rig.ctx.Get(),i%2,902+i,kUiVsPanel,panelPs,10001+i);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==reads+1 && panelProbeCaptureCalls==captures+2,
+        "panel probe same-window repeats perform no extra GPU read or capture");
+    phaseCheck(same(before,take(rig.ctx.Get())),"panel probe preserves the original D3D pipeline");
+    phaseCheck(!g_nativeHudPhases[0].failure && g_nativeHudPhases[1].failure==16 &&
+        g_nativeHudPhases[0].sequence==sequence0 && g_nativeHudPhases[1].sequence==sequence1 &&
+        nativeHudPairMatches(source0,g_nativeHudPhases[0].source) &&
+        nativeHudPairMatches(source1,g_nativeHudPhases[1].source),
+        "panel probe neither poisons a valid source nor clears an existing source refusal");
+    phaseCheck(replayIssues==issues,"panel probe never reissues a draw");
+    phaseCheck(!nativeHudRecipePair(kUiVsPanel,panelPs),"diagnostic panel probe does not admit A888 geometry");
+    // Camera diagnostics consume the caller's held values, without rereading
+    // either constant buffer or changing the existing source refusal.
+    native_hud_projection::Reader::Snapshot held;
+    held.sceneBuffer=sceneBuffer;held.drawBuffer=drawBuffer;
+    held.sceneCount=UINT(scene.size());held.drawCount=UINT(draw.size());
+    std::memcpy(held.scene.view,scene.data()+233,sizeof(held.scene.view));
+    std::memcpy(held.scene.clip,scene.data()+270,sizeof(held.scene.clip));
+    std::memcpy(held.draw,draw.data()+4,sizeof(held.draw));
+    native_hud_camera::Pair cameras;
+    cameras.previous.sequence=900;cameras.current.sequence=901;
+    cameras.previous.valid=cameras.current.valid=true;
+    cameras.previous.generation=cameras.current.generation=9;
+    cameras.previous.referenceGeneration=cameras.current.referenceGeneration=7;
+    cameras.current.resource=reinterpret_cast<uintptr_t>(sceneBuffer.Get());
+    cameras.current.constantCount=UINT(scene.size());
+    std::memcpy(cameras.previous.rows,held.scene.view,sizeof(cameras.previous.rows));
+    std::memcpy(cameras.current.rows,held.scene.view,sizeof(cameras.current.rows));
+    cameras.current.rows[3]+=1;
+    const auto cameraReads=g_nativeHudProjectionReader.gpuReads();
+    nativeHudCameraProbe(0,0xE904566E3F50C11Full,panelPs,held,cameras,native_hud_camera::Refusal::BoundCamera,10000);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==cameraReads,
+        "camera probe logs held snapshots without any extra GPU read");
+    phaseCheck(same(before,take(rig.ctx.Get())) && replayIssues==issues && panelProbeCaptureCalls==captures+2,
+        "camera probe preserves D3D state and requests no draw or shader capture");
+    phaseCheck(!g_nativeHudPhases[0].failure && g_nativeHudPhases[1].failure==16 &&
+        g_nativeHudPhases[0].sequence==sequence0 && g_nativeHudPhases[1].sequence==sequence1 &&
+        nativeHudPairMatches(source0,g_nativeHudPhases[0].source) && nativeHudPairMatches(source1,g_nativeHudPhases[1].source),
+        "camera probe preserves both source identities and existing refusal state");
+    // Exercise the actual refusal-branch guard, not a substitute SEH wrapper.
+    // The capture stub models an inner reader scope whose destructor did not run.
+    const auto savedDraw=g_draw;const auto savedPair=pairSource;
+    const auto savedSourceProvider=native_hud_phase::sourceProvider.load();
+    const bool savedEnabled=native_hud_phase::enabled.load(),savedAvailable=sourceAvailable;
+    const bool savedInternal=g_flatComputeInternal;
+    const auto savedRevision=g_nativeHudPhases[0].geometryRevision;
+    auto& vsSlot=detail::g_bindingSlots[static_cast<size_t>(BindSlot::Vs)];
+    auto& psSlot=detail::g_bindingSlots[static_cast<size_t>(BindSlot::Ps)];
+    const auto savedVs=vsSlot,savedPs=psSlot;
+    auto& cfg=Config::get();cfg.set("fix.ui_quality","100");cfg.set("fix.temporal_aa","dlss");cfg.set("fix.hud_antialiasing","off");
+    uiLayerConfigure(cfg);native_hud_phase::enabled.store(true);
+    native_hud_phase::sourceProvider.store(&phaseProvider);sourceAvailable=true;sourcePair(2,980);
+    g_nativeHudPhases[0].sequence=980;g_nativeHudPhases[0].failure=16;
+    g_draw.decided=g_draw.counted=true;g_draw.active=g_draw.saved=false;
+    g_draw.eye=0;g_draw.seq=980;g_draw.family=UiLayerFamily::kPanel;
+    vsSlot.hash=kUiVsPanel;psSlot.hash=kUiPanelPs[0];
+    g_flatComputeInternal=false;panelProbeCaptureFaults=1;
+    const auto faultReads=g_nativeHudProjectionReader.gpuReads();const auto faultCaptures=panelProbeCaptureCalls;
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(!panelProbeCaptureFaults && panelProbeCaptureCalls==faultCaptures+1 &&
+        g_nativeHudProjectionReader.gpuReads()==faultReads+1,
+        "panel probe real refusal branch reaches controlled SEH after reading the original CBs");
+    phaseCheck(!g_flatComputeInternal,"panel probe SEH restores the original false internal-observer flag");
+    phaseCheck(g_nativeHudPhases[0].sequence==980 && g_nativeHudPhases[0].failure==16,
+        "panel probe SEH preserves the source's pre-existing refusal reason 16");
+    phaseCheck(same(before,take(rig.ctx.Get())) && replayIssues==issues,
+        "panel probe SEH preserves D3D state and never reissues a draw");
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==faultReads+1 && g_nativeHudPhases[0].failure==16,
+        "panel probe refused source does not retry GPU reads in the same frame");
+    g_flatComputeInternal=savedInternal;g_draw=savedDraw;vsSlot=savedVs;psSlot=savedPs;
+    pairSource=savedPair;sourceAvailable=savedAvailable;
+    native_hud_phase::enabled.store(savedEnabled);native_hud_phase::sourceProvider.store(savedSourceProvider);
+    g_nativeHudPhases[0].source=source0;g_nativeHudPhases[0].sequence=sequence0;g_nativeHudPhases[0].geometryRevision=savedRevision;
+    g_nativeHudPhases[0].failure=savedFailures[0];g_nativeHudPhases[1].failure=savedFailures[1];
+    panelProbeGameplay=savedGameplay;
+    std::printf("native HUD panel probe: checks=%u failures=%u gpu_reads=%llu capture_requests=%u draw_reissues=%u\n",
+        g_checks-checksBefore,g_fails-failuresBefore,
+        static_cast<unsigned long long>(g_nativeHudProjectionReader.gpuReads()-reads),panelProbeCaptureCalls-captures,replayIssues-issues);
+}
+}
 int runPhaseProof(bool redWriteback){
     expectedRed=redWriteback;
     using namespace edvr;
     Rig rig;if(!setup(rig,false))return 2;
+    if(!redWriteback)nativeHudPanelProbeCases(rig);
     if(!redWriteback)nativeHudProjectionCases(rig.dev.Get(),rig.ctx.Get());
     if(!redWriteback)nativeHudCameraCases(phaseCheck);
     if(!redWriteback)nativeHudInputCases(rig.dev.Get(),rig.ctx.Get(),phaseCheck);
@@ -667,6 +806,12 @@ int runPhaseProof(bool redWriteback){
 }
 
 int main(int argc,char** argv) {
+    if(argc==2 && std::strcmp(argv[1],"--panel-probe")==0){
+        try {
+            Rig rig;if(!setup(rig,false))return 2;
+            nativeHudPanelProbeCases(rig);edvr::uiLayerShutdown();return g_fails?1:0;
+        } catch(const std::exception& e){std::printf("FAIL: panel probe fixture exception: %s\n",e.what());return 2;}
+    }
     if(argc==2 && std::strcmp(argv[1],"--dry-run")==0){
         std::puts("native_hud_phase_test: dry-run (no device, no files)");
         return 0;
@@ -683,7 +828,7 @@ int main(int argc,char** argv) {
     }
     const bool red=argc==2 && std::strcmp(argv[1],"--red-post-writeback")==0;
     if(argc!=2 || (!red && std::strcmp(argv[1],"--self-test")!=0)){
-        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --dry-run");
+        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --dry-run");
         return 2;
     }
     try {return runPhaseProof(red);}

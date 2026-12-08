@@ -2545,27 +2545,41 @@ void seatContextPublish() {
     }
 }
 
-bool captureFlatProbeShader(char stage, uint64_t hash) {
-    if (!g_state || !runtimeFlatProfile() || !hash ||
+static bool captureRetainedProbeShader(char stage, uint64_t hash, const char* owner) {
+    if (!g_state || !hash ||
         (stage != 'v' && stage != 'p' && stage != 'c' && stage!='h' && stage!='d' && stage!='g')) return false;
     auto& s = *g_state;
-    std::lock_guard<std::mutex> lock(s.flatProbeShaderMutex);
-    const auto found = s.flatProbeShaders.find(std::make_pair(stage, hash));
-    if (found == s.flatProbeShaders.end()) {
-        Log::get().note("flat producer shader: missing stage=%cs hash=%016llX retained=%llu bytes=%llu drops=%u",
-            stage, static_cast<unsigned long long>(hash),
-            static_cast<unsigned long long>(s.flatProbeShaders.size()),
-            static_cast<unsigned long long>(s.flatProbeShaderBytes), s.flatProbeShaderDrops);
-        return false;
+    const uint8_t* bytecode=nullptr;size_t byteCount=0;uint32_t drops=0;
+    {
+        std::lock_guard<std::mutex> lock(s.flatProbeShaderMutex);
+        const auto found = s.flatProbeShaders.find(std::make_pair(stage, hash));
+        if (found == s.flatProbeShaders.end()) {
+            Log::get().note("%s shader: missing stage=%cs hash=%016llX retained=%llu bytes=%llu drops=%u",
+                owner, stage, static_cast<unsigned long long>(hash),
+                static_cast<unsigned long long>(s.flatProbeShaders.size()),
+                static_cast<unsigned long long>(s.flatProbeShaderBytes), s.flatProbeShaderDrops);
+            return false;
+        }
+        // The cache's immutable node storage has the same lifetime contract
+        // as flatProbeShaderLookup. Disk I/O must not hold its shared lock.
+        bytecode=found->second.data();byteCount=found->second.size();drops=s.flatProbeShaderDrops;
     }
-    const auto& bytes = found->second;
     const auto result = dumpShaderBlob(stage == 'v' ? L"vs" : stage == 'p' ? L"ps" : stage=='h'?L"hs":stage=='d'?L"ds":stage=='g'?L"gs":L"cs",
-        hash, bytes.data(), bytes.size(), true);
-    Log::get().note("flat producer shader: %s stage=%cs hash=%016llX bytes=%llu saved-bytes=%u existing=%u error=%u cache-drops=%u",
-        result.success ? "succeeded" : "failed", stage, static_cast<unsigned long long>(hash),
-        static_cast<unsigned long long>(bytes.size()), unsigned(result.bytes), unsigned(result.existed),
-        unsigned(result.error), s.flatProbeShaderDrops);
+        hash, bytecode, byteCount, true);
+    Log::get().note("%s shader: %s stage=%cs hash=%016llX bytes=%llu saved-bytes=%u existing=%u error=%u cache-drops=%u",
+        owner, result.success ? "succeeded" : "failed", stage, static_cast<unsigned long long>(hash),
+        static_cast<unsigned long long>(byteCount), unsigned(result.bytes), unsigned(result.existed),
+        unsigned(result.error), drops);
     return result.success;
+}
+
+bool captureFlatProbeShader(char stage, uint64_t hash) {
+    return runtimeFlatProfile() && captureRetainedProbeShader(stage,hash,"flat producer");
+}
+
+bool captureNativeHudProbeShader(char stage, uint64_t hash) {
+    return !runtimeFlatProfile() && (stage=='v' || stage=='p') &&
+        captureRetainedProbeShader(stage,hash,"native HUD panel");
 }
 
 bool flatProbeShaderLookup(char stage, uint64_t hash, const uint8_t** data, size_t* bytes) {

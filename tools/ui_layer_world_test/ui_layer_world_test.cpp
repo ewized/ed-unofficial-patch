@@ -241,6 +241,8 @@ bool journalOnFoot() { return g_stubs.journalOnFoot; }
 // fixture has no registered material bytes; the dedicated phase fixture
 // supplies its own compiled synthetic shaders under this test-only build flag.
 #ifndef EDVR_NATIVE_HUD_PHASE_TEST
+bool journalGameplay() { return false; }
+bool captureNativeHudProbeShader(char, uint64_t) { return false; }
 bool flatProbeShaderLookup(char, uint64_t, const uint8_t** data, size_t* bytes) {
     if (data) *data = nullptr;
     if (bytes) *bytes = 0;
