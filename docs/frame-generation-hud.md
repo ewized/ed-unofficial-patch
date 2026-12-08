@@ -35,8 +35,12 @@ placement ticket, or inconsistent source evidence refuses the whole source. No
 all-UI coverage claim follows from the supported shader pairs.
 
 Owner-lifecycle, camera admission and original-position-W corrections pass
-their focused checks and the full build. This is a validated install candidate;
-headset confirmation of the reported blur remains necessary.
+their focused checks and the full build. The live test of `9b08eaca2` fails:
+forced 2x remains selected, but HUD refusal reasons 3/4 prevent a complete
+source pair from reaching NVIDIA. No generated frames were published. Those
+guards run before geometry qualification; passing fixtures did not establish
+coverage of the game's actual draw state. The diagnostic records the individual
+rejected state without weakening admission.
 
 The separate world-quality fixture passes 2x but fails 3x: two one-pixel
 texture registration cases and one anchor at 451 pixels outside the unchanged
@@ -58,6 +62,21 @@ limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
+- December 8 refusal diagnostics: the unchanged admission path now records the
+  original shader pair, draw family, pipeline state and geometry stage at the
+  existing two-second log limit. Full native validation passes 307 named checks
+  in 220.7 seconds, including the unchanged 1,036,256 HUD checks and expected
+  5,288-failure depth-order control. This diagnoses the live blocker; it does
+  not establish a functional fix.
+- December 8 live failure on `9b08eaca2`: both DLL version records match, the
+  active key is `fix.nvidia_frame_generation = 2x`, and the coordinator reports
+  `requested=2 auto=0`. At 11:20:29, `capture_sources=5439`,
+  `guide_captures=2620`, but `source_pairs=0` and `generated_pairs=0`. UI
+  capture failure 7 follows the native HUD's unsupported-route/state refusals.
+  The GPU capability query reports maximum multiplier 6. Ruled out: stale
+  binaries, an ignored config key, Auto thresholds and missing 2x GPU
+  capability. The grouped refusal message cannot identify the offending shader
+  or individual raster/depth/stencil predicate; these remain open.
 - December 8 full native validation: absolute `build.bat --wait-lock` passes
   307 named checks in 256.0 seconds with matching before/after fingerprint
   `d6b08bb1b619308feeb48ff57675ece4719a1f550d7eac1938cd57c9f6e4d1bc`. The HUD

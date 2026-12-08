@@ -643,6 +643,7 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext*,const native_hud_phase::Source&,
     unsigned,uint64_t,uint64_t,const UiLayerNativeHudDrawArguments&,native_hud_phase::DrawGeometry&) noexcept;
 std::atomic<UiLayerNativeHudGeometryProvider> g_nativeHudGeometryProvider{&nativeHudLiveGeometry};
 std::atomic<uint64_t> g_nativeHudGeometryRevision{1};
+const char* g_nativeHudGeometryDetail="not_called"; // render-thread diagnosis only
 
 // Existing take/tone code has one Eye owner. Temporarily select another Eye
 // on that same render thread, then restore even when a capture refuses.
@@ -3711,7 +3712,28 @@ std::vector<NativeHudProgram> g_nativeHudPrograms;
 Ptr<ID3D11DepthStencilState> g_nativeHudNoDepth;
 uint64_t g_nativeHudRefusalMs=0;
 
-void nativeHudRefuse(unsigned eye, uint64_t sequence, uint32_t code, const char* why) {
+// Original draw facts only; no phase state or later geometry inference enters
+// this snapshot. State is absent for refusals before the existing D3D reads.
+// Stencil tuples are comparison/fail,depth-fail,pass.
+struct NativeHudRefusalDraw {
+    uint64_t vs=0,ps=0;
+    UiLayerFamily family{};
+    UiLayerNativeHudDrawArguments arguments{};
+    bool ripple=false,glassHalf=false,reissue=false,mapOpen=false;
+    bool state=false,gs=false,hs=false,ds=false,rtv=false,dsv=false,rsBound=false,dsBound=false;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    DXGI_FORMAT rtFormat=DXGI_FORMAT_UNKNOWN;
+    UINT samples=0;
+    D3D11_DEPTH_STENCIL_VIEW_DESC depthView{};
+    D3D11_RASTERIZER_DESC raster{};
+    D3D11_DEPTH_STENCIL_DESC depth{};
+    UINT stencilRef=0,scissorCount=0;
+    bool scissorKnown=false;
+    D3D11_RECT scissor{};
+};
+
+void nativeHudRefuse(unsigned eye, uint64_t sequence, uint32_t code, const char* why,
+                     const NativeHudRefusalDraw* draw=nullptr) {
     if(eye>1)return;
     auto& phases=g_nativeHudPhases[eye];
     if(phases.sequence!=sequence){phases.sequence=sequence;phases.source={};phases.failure=0;}
@@ -3719,8 +3741,47 @@ void nativeHudRefuse(unsigned eye, uint64_t sequence, uint32_t code, const char*
     const uint64_t now=GetTickCount64();
     if(!g_nativeHudRefusalMs || now-g_nativeHudRefusalMs>=2000){
         g_nativeHudRefusalMs=now;
-        Log::get().note("native HUD phases: refused sequence=%llu eye=%u reason=%u (%s); complete native presentation retained.",
-            static_cast<unsigned long long>(sequence),eye,code,why?why:"unproved capture");
+        char details[960]{};
+        size_t used=0;
+        const auto append=[&](const char* format,auto... values){
+            const int n=std::snprintf(details+used,sizeof(details)-used,format,values...);
+            if(n>0)used+=std::min(size_t(n),sizeof(details)-used-1);
+        };
+        if(code==16)append(" geometry=%s",g_nativeHudGeometryDetail);
+        if(draw){
+            append(
+                " vs=%016llX ps=%016llX family=%u(%s) kind=%c count=%u instances=%u"
+                " ripple=%u glass_half=%u reissue=%u map=%u state=%u",
+                static_cast<unsigned long long>(draw->vs),static_cast<unsigned long long>(draw->ps),
+                unsigned(draw->family),uiLayerFamilyName(draw->family),draw->arguments.kind,
+                draw->arguments.count,draw->arguments.instances,unsigned(draw->ripple),unsigned(draw->glassHalf),
+                unsigned(draw->reissue),unsigned(draw->mapOpen),unsigned(draw->state));
+            if(draw->state){
+                const auto& r=draw->raster;const auto& d=draw->depth;
+                const auto& f=d.FrontFace;const auto& b=d.BackFace;
+                append(
+                    " gs=%u hs=%u ds=%u topology=%u rtv=%u rt_format=%u samples=%u dsv=%u dsv_format=%u dsv_flags=0x%X"
+                    " rs_bound=%u depth_clip=%u fill=%u cull=%u bias=%d slope=%.9g clamp=%.9g multisample=%u line_aa=%u scissor=%u"
+                    " ds_bound=%u depth_enable=%u depth_write=%u depth_func=%u stencil=%u stencil_read=0x%02X stencil_write=0x%02X"
+                    " front=%u/%u,%u,%u back=%u/%u,%u,%u stencil_ref=%u"
+                    " scissor_known=%u scissors=%u rect=%ld,%ld,%ld,%ld",
+                    unsigned(draw->gs),unsigned(draw->hs),unsigned(draw->ds),unsigned(draw->topology),
+                    unsigned(draw->rtv),unsigned(draw->rtFormat),draw->samples,unsigned(draw->dsv),
+                    unsigned(draw->depthView.Format),draw->depthView.Flags,unsigned(draw->rsBound),
+                    unsigned(r.DepthClipEnable),unsigned(r.FillMode),unsigned(r.CullMode),r.DepthBias,
+                    double(r.SlopeScaledDepthBias),double(r.DepthBiasClamp),unsigned(r.MultisampleEnable),
+                    unsigned(r.AntialiasedLineEnable),unsigned(r.ScissorEnable),unsigned(draw->dsBound),
+                    unsigned(d.DepthEnable),unsigned(d.DepthWriteMask),unsigned(d.DepthFunc),unsigned(d.StencilEnable),
+                    unsigned(d.StencilReadMask),unsigned(d.StencilWriteMask),unsigned(f.StencilFunc),
+                    unsigned(f.StencilFailOp),unsigned(f.StencilDepthFailOp),unsigned(f.StencilPassOp),
+                    unsigned(b.StencilFunc),unsigned(b.StencilFailOp),unsigned(b.StencilDepthFailOp),
+                    unsigned(b.StencilPassOp),draw->stencilRef,
+                    unsigned(draw->scissorKnown),draw->scissorCount,draw->scissor.left,draw->scissor.top,
+                    draw->scissor.right,draw->scissor.bottom);
+            }
+        }
+        Log::get().note("native HUD phases: refused sequence=%llu eye=%u reason=%u (%s); complete native presentation retained.%s",
+            static_cast<unsigned long long>(sequence),eye,code,why?why:"unproved capture",details);
     }
 }
 
@@ -3814,22 +3875,29 @@ Ptr<ID3D11DeviceContext> g_nativeHudInputContext;
 bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Source& pair,
     unsigned eye,uint64_t vs,uint64_t ps,const UiLayerNativeHudDrawArguments& args,
     native_hud_phase::DrawGeometry& out) noexcept {
+    g_nativeHudGeometryDetail="arguments_or_recipe_pair";
     if(!ctx || eye>1 || !args.valid() || !nativeHudRecipePair(vs,ps))return false;
     try {
         NativeHudClipRecipe clip;
+        g_nativeHudGeometryDetail="clip_recipe";
         if(!nativeHudClipRecipe(vs,ps,clip))return false;
         native_hud_projection::Reader::Snapshot captured;
+        g_nativeHudGeometryDetail="bound_constant_ranges";
         if(!g_nativeHudProjectionReader.read(ctx,clip.slot,clip.row,captured))return false;
         native_hud_projection::Measured measured;
+        g_nativeHudGeometryDetail="scene_projection_measure";
         if(!native_hud_projection::measure(captured.scene,measured))return false;
         D3D11_VIEWPORT viewport{};UINT viewports=1;ctx->RSGetViewports(&viewports,&viewport);
+        g_nativeHudGeometryDetail="source_viewport";
         if(viewports!=1 || viewport.TopLeftX!=0 || viewport.TopLeftY!=0 ||
            !(viewport.Width>0 && viewport.Height>0) || viewport.Width>UINT32_MAX || viewport.Height>UINT32_MAX)return false;
         const auto& raw=pair.temporalCurrent.frusta[eye];float dx=0,dy=0;
         temporalJitterToTangents(g_draw.jx,g_draw.jy,raw,UINT(viewport.Width),UINT(viewport.Height),&dx,&dy);
         const openxr::RawFov expected{raw[0]+dx,raw[1]+dx,raw[2]+dy,raw[3]+dy};
+        g_nativeHudGeometryDetail="source_fov";
         if(!native_hud_projection::matches(measured,expected))return false;
         const bool sceneProjection=native_hud_projection::sameSpatialProjection(captured.scene,captured.draw,clip.columns);
+        g_nativeHudGeometryDetail="metric_draw_projection";
         if(vs==0xE508648660A352B2ull){
             // This exact dust VS sets input W=1, uses the scene's metric
             // forward component, then forces clip Z=abs(W). Its unused Z
@@ -3845,28 +3913,37 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         const bool pool=uiVsIsHoloPanel(vs) || vs==0x95D01BA609BF7500ull || vs==0x46546443FD3C3F88ull;
         native_hud_inputs::Evidence inputs;
         if(normalized || pool || originalPositionW){
+            g_nativeHudGeometryDetail="original_input_reader";
             if(!g_nativeHudInputReader || g_nativeHudInputContext.Get()!=ctx){
                 g_nativeHudInputContext=ctx;
                 g_nativeHudInputReader=std::make_unique<native_hud_inputs::Reader>(ctx,GetCurrentThreadId());
             }
+            g_nativeHudGeometryDetail="position_w";
             if(originalPositionW && !g_nativeHudInputReader->unitPositionW(ctx,args))return false;
+            g_nativeHudGeometryDetail="instance_inputs";
             if((normalized || pool) && !g_nativeHudInputReader->readInstances(ctx,vs,args,inputs))return false;
         }
+        g_nativeHudGeometryDetail="normalized_denominator";
         if(normalized && !inputs.vs94DenominatorConstantPerPrimitive)return false;
         if(pool && nativeOnFootActive()){
+            g_nativeHudGeometryDetail="placement_owner_frame";
             const uint32_t copyFrame=native_hud_placement::currentFrame();
             if(!copyFrame)return false;
+            g_nativeHudGeometryDetail="placement_srv";
             Ptr<ID3D11ShaderResourceView> view;ctx->VSGetShaderResources(33,1,&view);
             D3D11_SHADER_RESOURCE_VIEW_DESC desc{};if(!view)return false;view->GetDesc(&desc);
             if(desc.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER || desc.Format!=DXGI_FORMAT_UNKNOWN)return false;
             Ptr<ID3D11Resource> resource;Ptr<ID3D11Buffer> buffer;view->GetResource(&resource);
             if(!resource || FAILED(resource.As(&buffer)))return false;
             D3D11_BUFFER_DESC bd{};buffer->GetDesc(&bd);
+            g_nativeHudGeometryDetail="placement_pool_format";
             if(bd.StructureByteStride!=336 || !(bd.MiscFlags&D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || inputs.recordIndices.empty())return false;
             bool first=true;
             for(uint32_t index:inputs.recordIndices){
+                g_nativeHudGeometryDetail="placement_index";
                 if(index>=desc.Buffer.NumElements || uint64_t(desc.Buffer.FirstElement)+index>=bd.ByteWidth/336)return false;
                 native_hud_placement::NativeHudPlacementToken token{};uint64_t generation=0,mapSequence=0;
+                g_nativeHudGeometryDetail="placement_token";
                 if(!native_hud_placement::lookupNativeHud(buffer.Get(),desc.Buffer.FirstElement+index,
                     copyFrame,token,&generation,&mapSequence) || !generation || !mapSequence ||
                    !token.instance || !token.submitSerial || !token.placementSerial ||
@@ -3875,15 +3952,27 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
                 native_hud_phase::Attachment current=native_hud_phase::Attachment::Unknown;
                 if(token.attachment==native_hud_placement::Attachment::ReferenceSpace)current=native_hud_phase::Attachment::ReferenceSpace;
                 if(token.attachment==native_hud_placement::Attachment::HeadLocked)current=native_hud_phase::Attachment::HeadLocked;
+                g_nativeHudGeometryDetail="placement_attachment";
                 if(current==native_hud_phase::Attachment::Unknown || (!first && current!=attachment))return false;
                 attachment=current;first=false;
             }
         }
         native_hud_camera::Pair cameras;
         XrPosef measuredEye{};
-        if(!native_hud_camera::readPair(eye,pair.previous.sequence,pair.current.sequence,cameras) ||
-           native_hud_camera::qualify(cameras,captured.scene.view,pair,eye,measuredEye)!=native_hud_camera::Refusal::None)return false;
+        g_nativeHudGeometryDetail="world_camera_pair";
+        if(!native_hud_camera::readPair(eye,pair.previous.sequence,pair.current.sequence,cameras))return false;
+        const auto camera=native_hud_camera::qualify(cameras,captured.scene.view,pair,eye,measuredEye);
+        switch(camera){
+        case native_hud_camera::Refusal::Unavailable:g_nativeHudGeometryDetail="camera_unavailable";break;
+        case native_hud_camera::Refusal::SourceIdentity:g_nativeHudGeometryDetail="camera_source_identity";break;
+        case native_hud_camera::Refusal::BoundCamera:g_nativeHudGeometryDetail="bound_camera_differs";break;
+        case native_hud_camera::Refusal::CameraRows:g_nativeHudGeometryDetail="camera_rows";break;
+        case native_hud_camera::Refusal::ReferenceChange:g_nativeHudGeometryDetail="camera_reference_change";break;
+        case native_hud_camera::Refusal::None:break;
+        }
+        if(camera!=native_hud_camera::Refusal::None)return false;
         native_hud_phase::Source stillCurrent;
+        g_nativeHudGeometryDetail="source_changed";
         if(!native_hud_phase::source(pair.current.sequence,stillCurrent) || !nativeHudPairMatches(pair,stillCurrent))return false;
         native_hud_phase::DrawGeometry result;
         result.eye=eye;result.generation=pair.current.generation;result.sequence=pair.current.sequence;
@@ -3891,8 +3980,8 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         result.tangents=measured.tangents;result.attachment=attachment;result.depth=native_hud_phase::Depth::PreserveNdc;
         result.verifiedProjection=true;result.clipWIsMetres=true;result.verifiedGeometry=true;
         result.constantWPerPrimitive=normalized && inputs.vs94DenominatorConstantPerPrimitive;
-        out=result;return true;
-    } catch(...) {return false;}
+        out=result;g_nativeHudGeometryDetail="qualified";return true;
+    } catch(...) {g_nativeHudGeometryDetail="exception";return false;}
 }
 
 // A shader-free CB slot can still carry a D3D11.1 window used by the next
@@ -6286,9 +6375,13 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
         nativeHudRefuse(eye,sequence,17,"exact draw arguments unavailable");return;
     }
     const uint64_t vsHash=bindingShaderHash(BindSlot::Vs),psHash=bindingShaderHash(BindSlot::Ps);
+    NativeHudRefusalDraw refusalDraw;
+    refusalDraw.vs=vsHash;refusalDraw.ps=psHash;refusalDraw.family=g_draw.family;
+    refusalDraw.arguments=arguments;refusalDraw.ripple=g_draw.ripple;
+    refusalDraw.glassHalf=g_draw.glassHalf;refusalDraw.reissue=g_draw.reissue;refusalDraw.mapOpen=mapui::vrOpen();
     if(!nativeHudRecipePair(vsHash,psHash) || g_draw.ripple || g_draw.glassHalf ||
        g_draw.reissue || g_draw.family==UiLayerFamily::kAfterUi || mapui::vrOpen()){
-        nativeHudRefuse(eye,sequence,3,"geometry attachment, units or dependent draw route unproved");return;
+        nativeHudRefuse(eye,sequence,3,"geometry attachment, units or dependent draw route unproved",&refusalDraw);return;
     }
     bool complete=false;
     unsigned selectedPhase=0;
@@ -6310,18 +6403,33 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
         ctx->OMGetDepthStencilState(&depthState,&stencilRef);
         D3D11_DEPTH_STENCIL_DESC dd{};
         if(depthState)depthState->GetDesc(&dd);else{dd.DepthEnable=TRUE;dd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ALL;dd.DepthFunc=D3D11_COMPARISON_LESS;}
+        refusalDraw.state=true;refusalDraw.gs=bool(gs);refusalDraw.hs=bool(hs);refusalDraw.ds=bool(ds);
+        refusalDraw.topology=topology;refusalDraw.rtv=bool(rtv);refusalDraw.dsv=bool(dsv);
+        refusalDraw.rsBound=bool(raster);refusalDraw.dsBound=bool(depthState);
+        refusalDraw.samples=td.SampleDesc.Count;refusalDraw.raster=rd;refusalDraw.depth=dd;refusalDraw.stencilRef=stencilRef;
+        if(rtv){D3D11_RENDER_TARGET_VIEW_DESC view{};rtv->GetDesc(&view);refusalDraw.rtFormat=view.Format;}
+        if(dsv)dsv->GetDesc(&refusalDraw.depthView);
+        if(!depthState){
+            // The API default stencil state is disabled; retain its real
+            // comparison/operation defaults rather than zero enum values.
+            auto& depth=refusalDraw.depth;
+            depth.StencilReadMask=D3D11_DEFAULT_STENCIL_READ_MASK;depth.StencilWriteMask=D3D11_DEFAULT_STENCIL_WRITE_MASK;
+            depth.FrontFace={D3D11_STENCIL_OP_KEEP,D3D11_STENCIL_OP_KEEP,D3D11_STENCIL_OP_KEEP,D3D11_COMPARISON_ALWAYS};
+            depth.BackFace=depth.FrontFace;
+        }
         if(gs || hs || ds || (topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ||
            !texture || td.SampleDesc.Count!=1 || rd.DepthBias || rd.SlopeScaledDepthBias!=0 || rd.DepthBiasClamp!=0 ||
            !rd.DepthClipEnable || rd.FillMode!=D3D11_FILL_SOLID || rd.MultisampleEnable || rd.AntialiasedLineEnable ||
            (dsv && dd.StencilEnable)){
-            nativeHudRefuse(eye,sequence,4,"unsupported stage, raster or original depth/stencil contract");return;
+            nativeHudRefuse(eye,sequence,4,"unsupported stage, raster or original depth/stencil contract",&refusalDraw);return;
         }
         D3D11_VIEWPORT viewport{};UINT count=1;ctx->RSGetViewports(&count,&viewport);
         if(rd.ScissorEnable){
             D3D11_RECT scissor{};UINT n=1;ctx->RSGetScissorRects(&n,&scissor);
+            refusalDraw.scissorKnown=true;refusalDraw.scissorCount=n;refusalDraw.scissor=scissor;
             if(n!=1 || scissor.left>0 || scissor.top>0 || scissor.right<static_cast<LONG>(td.Width) ||
                scissor.bottom<static_cast<LONG>(td.Height)){
-                nativeHudRefuse(eye,sequence,4,"partial source scissor unproved");return;
+                nativeHudRefuse(eye,sequence,4,"partial source scissor unproved",&refusalDraw);return;
             }
         }
         native_hud_phase::DrawRaster sourceRaster;
@@ -6332,10 +6440,11 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
         native_hud_phase::ViewportConstants originalViewport{};
         if(!native_hud_phase::viewportConstants(viewport.TopLeftX,viewport.TopLeftY,viewport.Width,viewport.Height,
             viewport.MinDepth,viewport.MaxDepth,originalViewport)){
-            nativeHudRefuse(eye,sequence,4,"original source viewport unavailable");return;
+            nativeHudRefuse(eye,sequence,4,"original source viewport unavailable",&refusalDraw);return;
         }
         native_hud_phase::DrawGeometry geometry;
         const auto provider=g_nativeHudGeometryProvider.load(std::memory_order_acquire);
+        g_nativeHudGeometryDetail="not_called";
         if(!provider || !provider(ctx,pair,eye,vsHash,psHash,arguments,geometry) ||
            !geometry.verifiedGeometry || !geometry.clipWIsMetres || !geometry.verifiedProjection ||
            geometry.eye!=eye || geometry.generation!=pair.current.generation || geometry.sequence!=sequence ||
@@ -6343,7 +6452,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
            (geometry.attachment!=native_hud_phase::Attachment::ReferenceSpace &&
             geometry.attachment!=native_hud_phase::Attachment::HeadLocked) ||
            geometry.depth!=native_hud_phase::Depth::PreserveNdc){
-            nativeHudRefuse(eye,sequence,16,"current draw projection, metric units or attachment evidence unavailable");return;
+            nativeHudRefuse(eye,sequence,16,"current draw projection, metric units or attachment evidence unavailable",&refusalDraw);return;
         }
         // The adapter uses temporal B as its source eye. Check that the
         // provider's effective draw eye/frustum is that eye, not another CB
@@ -6351,7 +6460,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
         native_hud_phase::Mapping currentMapping;
         if(native_hud_phase::preparePhaseSource(pair,geometry,sourceRaster,0,currentMapping)!=native_hud_phase::Refusal::None ||
            !native_hud_phase::poseValid(geometry.gameEye)){
-            nativeHudRefuse(eye,sequence,16,"draw evidence cannot identify temporal B");return;
+            nativeHudRefuse(eye,sequence,16,"draw evidence cannot identify temporal B",&refusalDraw);return;
         }
         const auto& expected=currentMapping.phaseView.pose;
         const auto& actual=geometry.gameEye;
@@ -6369,7 +6478,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
            !native_hud_phase::usableTangents(geometry.tangents) ||
            std::fabs(double(geometry.tangents.left)-t[0])>1.e-5 || std::fabs(double(geometry.tangents.right)-t[1])>1.e-5 ||
            std::fabs(double(geometry.tangents.top)-t[2])>1.e-5 || std::fabs(double(geometry.tangents.bottom)-t[3])>1.e-5){
-            nativeHudRefuse(eye,sequence,16,"bound draw projection differs from temporal B");return;
+            nativeHudRefuse(eye,sequence,16,"bound draw projection differs from temporal B",&refusalDraw);return;
         }
         std::string why;
         ID3D11ShaderResourceView* sourceDepth=nullptr;
@@ -6387,7 +6496,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
         contract.manualDepth=true;contract.originalStencilDisabled=!dsv || !dd.StencilEnable;
         contract.readOnlySingleSampleDepthNoBias=true;contract.depthSrvFormat=DXGI_FORMAT_R32_FLOAT;
         if(vsHash==kHoloContactE){
-            if(!geometry.constantWPerPrimitive){nativeHudRefuse(eye,sequence,16,"normalized HUD input layout unproved");return;}
+            if(!geometry.constantWPerPrimitive){nativeHudRefuse(eye,sequence,16,"normalized HUD input layout unproved",&refusalDraw);return;}
             contract.knownVs94SavedDenominator=true;
             contract.vs94DenominatorConstantPerPrimitive=true;
             contract.verifiedVsHash=vsHash;
