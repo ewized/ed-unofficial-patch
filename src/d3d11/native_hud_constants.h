@@ -32,7 +32,7 @@ struct Store {
     uint64_t clock=0;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    DWORD copyThread=0; // adopted by the first actual draw-time copy, not CreateBuffer
+    DWORD copyThread=0; // adopted by the first draw-time query, not CreateBuffer
 
     explicit Store(ID3D11Device* d):device(d) {if(d)d->GetImmediateContext(&context);}
     Entry* find(ID3D11Resource* resource) noexcept {
@@ -178,6 +178,29 @@ inline bool copyRanges(ID3D11DeviceContext* ctx,const Range* ranges,uint32_t cou
 }
 inline bool copy(ID3D11DeviceContext* ctx,ID3D11Buffer* buffer,uint32_t offset,uint32_t count,void* out) noexcept {
     const Range range{buffer,offset,count,out};return copyRanges(ctx,&range,1);
+}
+using Revision = FlatProjectionShadowRevision;
+// Demand registration of the original scene CB under the same lock and
+// owner-thread rules as copyRanges. Invalid/mapped bytes still have a revision;
+// only copyRanges can certify bytes. Compare all three fields around a read.
+// Querying an existing entry does not change its revision. A miss preserves out.
+inline bool revision(ID3D11DeviceContext* ctx,ID3D11Buffer* buffer,Revision& out) noexcept {
+    if(!observing())return false;
+    std::lock_guard<std::mutex> lock(detail::mutex);
+    if(!detail::enabledLocked() || !ctx || !buffer)return false;
+    try {
+        if(!detail::store) {
+            if(ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+            ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
+            if(!detail::forDevice(device.Get()))return false;
+        }
+        auto& s=*detail::store;
+        if(!s.owner(ctx))return false;
+        if(!s.copyThread)s.copyThread=GetCurrentThreadId();
+        auto* e=detail::track(s,buffer,nullptr,true);if(!e)return false;
+        e->touch=++s.clock;
+        return s.bank.revision(buffer,e->generation,out,e->slot);
+    } catch(...) {return false;}
 }
 // After the real Map, using the pointer that will be returned to the game
 // (including an existing owner's bounce buffer). Failed Maps preserve bytes;

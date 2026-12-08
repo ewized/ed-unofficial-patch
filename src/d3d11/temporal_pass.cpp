@@ -3019,6 +3019,25 @@ bool     g_camNoted = false;
 RowsChoiceCapture g_rowsChoice;
 RigidDrawRows g_rigidDraw[2];
 native_hud_projection::Reader g_nativeHudCameraReader;
+// Suppress only an identical rejected capture with a known owner revision.
+// Every new write, range, target, viewport or source remains eligible.
+struct NativeHudCameraAttempt {
+    uint32_t frame=0;
+    uint64_t sequence=0;
+    uint64_t sourceGeneration=0,referenceGeneration=0,configGeneration=0,historyGeneration=0;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+    UINT first=0,count=0;
+    uint32_t rtvGeneration=0,dsvGeneration=0;
+    uint64_t vertexShader=0;
+    native_hud_constants::Revision revision{};
+    openxr::RawFov expected{};
+    D3D11_VIEWPORT viewport{};
+    bool attempted=false;
+};
+NativeHudCameraAttempt g_nativeHudCameraAttempts[2];
+bool sameNativeHudRevision(const native_hud_constants::Revision& a,const native_hud_constants::Revision& b) {
+    return a.identityGeneration==b.identityGeneration && a.writeGeneration==b.writeGeneration && a.bankEpoch==b.bankEpoch;
+}
 RigidDrawRows g_prevRigidDraw[2];
 struct CantedWorldStats {
     uint32_t examined = 0, geometry = 0, cameraPairs = 0, parallel = 0, canted = 0, mapped = 0;
@@ -6518,54 +6537,137 @@ bool temporalPassWantsRigidDraw(int eye) {
 
 bool temporalPassWantsNativeHudCameraDraw(int eye) {
     return eye>=0 && eye<=1 && temporalPassNativeHudCameraWanted() && !runtimeFlatProfile() &&
-        (!g_rigidDraw[eye].seen || g_rigidDraw[eye].frame!=g_rowsFrame);
+        native_hud_camera::needsCapture(g_rigidDraw[eye].nativeHud,g_rowsFrame,nativeTemporalFrameSequence());
 }
 
 void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* resource, uint64_t vertexShaderHash) {
     if (!temporalPassWantsRigidDraw(eye) && !temporalPassWantsNativeHudCameraDraw(eye)) return;
-    RigidDrawRows sample{};
-    sample.seen = true;
-    sample.frame = g_rowsFrame;
-    sample.resource = resource;
-    sample.vsHash = vertexShaderHash;
-    sample.writesAtDraw = g_rowsWrites;
-    sample.observedWritesAtDraw = g_rowsObservedWrites;
-    sample.observedEvictionsAtDraw = g_rowsObservedEvictions;
-    sample.tag = currentTargetTag();   // once per eye per frame; the eye's own target is the reference the tags are read against
-    const ObservedRowsWrite* observed = observedRowsCurrent(resource);
-    if (observed) {
-        sample.observed = true;
-        sample.valid = observed->rowsValid;
-        sample.seq = observed->seq;
-        if (sample.valid) {
-            memcpy(sample.rows, observed->rows, sizeof(sample.rows));
-            sample.projection = observed->projection;
+    if(!g_rigidDraw[eye].seen || g_rigidDraw[eye].frame!=g_rowsFrame) {
+        RigidDrawRows sample{};
+        sample.seen = true;
+        sample.frame = g_rowsFrame;
+        sample.resource = resource;
+        sample.vsHash = vertexShaderHash;
+        sample.writesAtDraw = g_rowsWrites;
+        sample.observedWritesAtDraw = g_rowsObservedWrites;
+        sample.observedEvictionsAtDraw = g_rowsObservedEvictions;
+        sample.tag = currentTargetTag();   // legacy provenance remains the first draw
+        const ObservedRowsWrite* observed = observedRowsCurrent(resource);
+        if (observed) {
+            sample.observed = true;
+            sample.valid = observed->rowsValid;
+            sample.seq = observed->seq;
+            if (sample.valid) {
+                memcpy(sample.rows, observed->rows, sizeof(sample.rows));
+                sample.projection = observed->projection;
+            }
         }
+        g_rigidDraw[eye] = sample;
     }
     // Read the current shader-visible range at the world draw, independently
-    // of AA's mapped-write tracker and before the HUD can replace this camera.
-    if(ctx && native_hud_phase::enabled.load(std::memory_order_acquire) && !runtimeFlatProfile()) {
+    // of AA's first-draw record. A rejected lens leaves native capture open.
+    if(ctx && temporalPassWantsNativeHudCameraDraw(eye)) {
         native_hud_camera::PairProvider absent=nullptr;
         native_hud_camera::pairProvider.compare_exchange_strong(absent,&temporalPassNativeHudCameraPair,
             std::memory_order_acq_rel,std::memory_order_acquire);
         const uint64_t sequence=nativeTemporalFrameSequence();
-        native_hud_phase::Source source;
-        native_hud_projection::Reader::Snapshot captured;
-        if(sequence && native_hud_phase::source(sequence,source) &&
-           source.current.sequence==sequence &&
-           g_nativeHudCameraReader.read(ctx,1,270,captured) &&
-           captured.sceneBuffer.Get()==resource && nativeTemporalFrameSequence()==sequence &&
-           native_hud_camera::finiteRows(captured.scene.view)) {
-            auto& camera=sample.nativeHud;
+        auto& attempt=g_nativeHudCameraAttempts[eye];
+        if(attempt.frame!=g_rowsFrame || attempt.sequence!=sequence) {
+            attempt={};attempt.frame=g_rowsFrame;attempt.sequence=sequence;
+        }
+        auto reason=native_hud_camera::CandidateRefusal::Source;
+        bool report=true;
+        const bool wasInternal=g_flatComputeInternal;
+        const bool ran=guarded("temporalPass.nativeHudCamera",[&] {
+            uint64_t geometrySequence=0;
+            float frustum[4]{},shift[2]{};
+            native_hud_phase::Source source;
+            int drawEye=-1;
+            if(!sequence || !native_hud_phase::source(sequence,source) || source.current.sequence!=sequence ||
+               !depthProbeCurrentSceneEyeOf(static_cast<ID3D11DepthStencilView*>(bindingGet(BindSlot::Dsv0)),&drawEye,nullptr) ||
+               drawEye!=eye || !nativeTemporalEyeGeometry(unsigned(eye),&geometrySequence,frustum,shift) ||
+               geometrySequence!=sequence)return;
+            for(unsigned i=0;i<4;++i)
+                if(!native_hud_projection::close(frustum[i],source.temporalCurrent.frusta[eye][i]))return;
+            const auto target=currentTargetTag();
+            D3D11_VIEWPORT viewport{};UINT count=1;ctx->RSGetViewports(&count,&viewport);
+            reason=native_hud_camera::CandidateRefusal::Viewport;
+            // SR renders the scene below the FG output resolution. The exact
+            // DSV above identifies the eye; its bound target supplies the size.
+            if(!target.known() || count!=1 || viewport.TopLeftX!=0 || viewport.TopLeftY!=0 ||
+               double(viewport.Width)!=double(target.w) || double(viewport.Height)!=double(target.h))return;
+            reason=native_hud_camera::CandidateRefusal::BoundConstants;
+            native_hud_projection::Reader::Snapshot captured;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1;
+            const HRESULT qi=ctx->QueryInterface(IID_PPV_ARGS(&context1));
+            if(FAILED(qi) && qi!=E_NOINTERFACE)return;
+            if(context1)context1->VSGetConstantBuffers1(1,1,&captured.sceneBuffer,&captured.sceneFirst,&captured.sceneCount);
+            else ctx->VSGetConstantBuffers(1,1,&captured.sceneBuffer);
+            if(!captured.sceneBuffer || captured.sceneBuffer.Get()!=resource)return;
+            D3D11_BUFFER_DESC desc{};captured.sceneBuffer->GetDesc(&desc);
+            if(!context1)captured.sceneCount=desc.ByteWidth/16;
+            if(!(desc.BindFlags&D3D11_BIND_CONSTANT_BUFFER) || desc.ByteWidth%16 ||
+               captured.sceneCount<274 || uint64_t(captured.sceneFirst)+274>desc.ByteWidth/16)return;
+            native_hud_constants::Revision revision{};
+            const bool revisionKnown=native_hud_constants::revision(ctx,captured.sceneBuffer.Get(),revision);
+            const uint32_t rtvGeneration=bindingGeneration(BindSlot::Rtv0);
+            const uint32_t dsvGeneration=bindingGeneration(BindSlot::Dsv0);
+            const openxr::RawFov expected{frustum[0]+shift[0],frustum[1]+shift[0],frustum[2]+shift[1],frustum[3]+shift[1]};
+            const bool sameInput=revisionKnown && attempt.attempted && attempt.buffer==captured.sceneBuffer &&
+                attempt.first==captured.sceneFirst && attempt.count==captured.sceneCount &&
+                attempt.sourceGeneration==source.current.generation && attempt.referenceGeneration==source.current.referenceGeneration &&
+                attempt.configGeneration==source.current.configGeneration && attempt.historyGeneration==source.historyGeneration &&
+                attempt.rtvGeneration==rtvGeneration && attempt.dsvGeneration==dsvGeneration &&
+                attempt.vertexShader==vertexShaderHash && sameNativeHudRevision(attempt.revision,revision) &&
+                std::memcmp(&attempt.expected,&expected,sizeof(expected))==0 &&
+                std::memcmp(&attempt.viewport,&viewport,sizeof(viewport))==0;
+            if(sameInput){report=false;return;}
+            // Metadata may be prepared now, but only a completed evaluation
+            // can suppress a later draw with the same revision.
+            attempt.attempted=false;
+            attempt.buffer=captured.sceneBuffer;attempt.first=captured.sceneFirst;attempt.count=captured.sceneCount;
+            attempt.sourceGeneration=source.current.generation;attempt.referenceGeneration=source.current.referenceGeneration;
+            attempt.configGeneration=source.current.configGeneration;attempt.historyGeneration=source.historyGeneration;
+            attempt.rtvGeneration=rtvGeneration;attempt.dsvGeneration=dsvGeneration;attempt.vertexShader=vertexShaderHash;
+            attempt.revision=revision;attempt.expected=expected;attempt.viewport=viewport;
+            if(!g_nativeHudCameraReader.read(ctx,1,270,captured) || captured.sceneBuffer!=attempt.buffer ||
+               captured.sceneFirst!=attempt.first || captured.sceneCount!=attempt.count)return;
+            native_hud_constants::Revision after{};
+            if(revisionKnown && (!native_hud_constants::revision(ctx,captured.sceneBuffer.Get(),after) ||
+                               !sameNativeHudRevision(revision,after))) {
+                attempt.attempted=false;return;
+            }
+            if(nativeTemporalFrameSequence()!=sequence)return;
+            reason=native_hud_camera::captureProjection(captured.scene,expected);
+            attempt.attempted=revisionKnown;
+            if(reason!=native_hud_camera::CandidateRefusal::None)return;
+            auto& camera=g_rigidDraw[eye].nativeHud;
             std::memcpy(camera.rows,captured.scene.view,sizeof(camera.rows));
             camera.sequence=sequence;camera.generation=source.current.generation;
             camera.referenceGeneration=source.current.referenceGeneration;
             camera.vertexShader=vertexShaderHash;camera.resource=reinterpret_cast<uintptr_t>(resource);
             camera.firstConstant=captured.sceneFirst;camera.constantCount=captured.sceneCount;
             camera.sceneFrame=g_rowsFrame;camera.drawOrdinal=detail::g_cameraDrawCount;camera.valid=true;
+        });
+        // Hardware SEH need not unwind Reader's internal RAII scope.
+        g_flatComputeInternal=wasInternal;
+        if(!ran) {
+            attempt.attempted=false;
+            g_rigidDraw[eye].nativeHud.valid=false;
+            reason=native_hud_camera::CandidateRefusal::CaptureFault;
+        }
+        if(report && reason!=native_hud_camera::CandidateRefusal::None) {
+            // Once per reason per process; no readback limit closes retries.
+            static unsigned reported=0;
+            const unsigned bit=1u<<unsigned(reason);
+            if(!(reported&bit)) {
+                reported|=bit;
+                Log::get().note("native HUD camera candidate: rejected reason=%s sequence=%llu eye=%d vs=%016llX; native capture incomplete",
+                    native_hud_camera::candidateRefusalName(reason),static_cast<unsigned long long>(sequence),eye,
+                    static_cast<unsigned long long>(vertexShaderHash));
+            }
         }
     }
-    g_rigidDraw[eye] = sample;
 }
 
 void temporalPassNoteRigidDraw(int eye, const void* resource, uint64_t vertexShaderHash) {
@@ -6576,7 +6678,8 @@ bool temporalPassNativeHudCameraPair(unsigned eye, uint64_t previousSequence,
                                     uint64_t currentSequence, native_hud_camera::Pair& out) {
     if(eye>1 || !native_hud_phase::enabled.load(std::memory_order_acquire) || runtimeFlatProfile())return false;
     const auto& current=g_rigidDraw[eye];
-    if(current.frame!=g_rowsFrame || nativeTemporalFrameSequence()!=currentSequence)return false;
+    if(current.frame!=g_rowsFrame || current.nativeHud.sceneFrame!=g_rowsFrame ||
+       nativeTemporalFrameSequence()!=currentSequence)return false;
     return native_hud_camera::select(g_prevRigidDraw[eye].nativeHud,current.nativeHud,
                                      previousSequence,currentSequence,out);
 }
@@ -7354,6 +7457,7 @@ void temporalPassShutdown() {
     auto cameraProvider=&temporalPassNativeHudCameraPair;
     native_hud_camera::pairProvider.compare_exchange_strong(cameraProvider,nullptr,std::memory_order_acq_rel);
     g_nativeHudCameraReader.reset();
+    for(auto& attempt:g_nativeHudCameraAttempts)attempt={};
     for(unsigned eye=0;eye<2;++eye){g_rigidDraw[eye]={};g_prevRigidDraw[eye]={};}
     if(g_airborneCompanion.request.state!=edvr::eye_airborne_capture::State::Idle)
         Log::get().note("eye capture: airborne companion parent=%ls cancelled reason=shutdown state=%s",g_airborneCompanion.parentStamp,airborneCompanionStateName(g_airborneCompanion.request.state));

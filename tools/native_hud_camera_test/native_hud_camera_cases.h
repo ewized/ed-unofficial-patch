@@ -1,6 +1,7 @@
 // Pure camera/reference admission: no renderer, runtime, device or game.
 #pragma once
 #include "../../src/d3d11/native_hud_camera.h"
+#include "../../src/d3d11/native_hud_projection.h"
 #include <array>
 #include <cstdio>
 #include <limits>
@@ -79,6 +80,7 @@ inline Sample worldSample(const EdvrFgSource& endpoint,unsigned eye,const Q& ref
     return s;
 }
 inline bool unchanged(const XrPosef& a,const XrPosef& b){return std::memcmp(&a,&b,sizeof(a))==0;}
+#include "native_hud_candidate_cases.h"
 inline Pair bridgePair;
 inline bool bridge(unsigned,uint64_t a,uint64_t b,Pair& out){return select(bridgePair.previous,bridgePair.current,a,b,out);}
 // Reproduction of the removed proof step, after lens qualification: the
@@ -96,6 +98,7 @@ inline Refusal oldCameraProof(const native_hud_phase::Source& source,unsigned ey
 
 inline unsigned run(void (*result)(bool,const char*)=nullptr,bool oldCameraProofControl=false){
     checks=failures=0;observer=result;
+    candidateOwnerCases();
     const auto originalProvider=pairProvider.load();
     for(unsigned multiplier:{2u,3u})for(unsigned eye=0;eye<2;++eye)for(unsigned basis=0;basis<2;++basis){
         const auto source=makeSource(multiplier);

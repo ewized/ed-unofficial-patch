@@ -34,12 +34,12 @@ while Off was canceled. Any unsupported taken material or spatial path, missing
 placement ticket, or inconsistent source evidence refuses the whole source. No
 all-UI coverage claim follows from the supported shader pairs.
 
-The `1361aef34` cockpit log passes dust's stencil gate but refuses its bound
-camera as different from the world-camera capture. The A888/015E panel route
-also remains unproved. Bounded diagnostics record both copied camera samples,
-and the panel's original constants and shader bytes after gameplay starts.
-They do not change camera admission, admit the panel or change settings.
-Forced 2x is valid, but no source or generated pair reaches the runtime.
+The `dca4111b2` cockpit capture proves that the first-world-draw latch selects
+camera rows different from the HUD's, with identical selected rows for both
+eyes. The candidate checks the advertised eye projection and retries later
+draws without replacing legacy provenance. Its live result is pending. A888
+still needs its own proven camera basis. Forced 2x is valid, but the latest
+installed run has no complete source or generated pair.
 
 The separate world-quality fixture passes 2x but fails 3x: two one-pixel
 texture registration cases and one anchor at 451 pixels outside the unchanged
@@ -61,6 +61,28 @@ limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
+- December 8 `dca4111b2` cockpit capture: all 12 selected world cameras equal
+  the opposite eye's selected camera exactly. Their rotation differs from the
+  directly read HUD camera by 0.05 to 179.23 degrees; several consecutive world
+  samples differ by 90, 120 or 180 degrees. All share the same CB1 object and
+  full binding range, so object identity alone does not establish camera
+  identity. The first-world-draw capture only checked finite camera rows and
+  stopped after the first draw, before checking the projection. The candidate
+  reuses the existing projection decoder and advertised frustum/jitter, and
+  leaves downstream camera equality and source-reference checks in place.
+  The CPU-shadow-versus-GPU interpretation remains separately unproved.
+- The same capture supplied A888/9107, not the earlier A888/015E pair. All
+  12 A888 samples use CB0 spatial terms equal to the transposed CB1 clip terms;
+  CB0 X/Y/W translation is within 8e-9 of zero while CB1[233..235] remains
+  constant and the shader-used projection changes. Its view-row forward axis
+  is 116.69 to 132.28 degrees from the shader-used clip-W direction. Ruled out:
+  treating those view rows as A888's projection camera. The original shader
+  subtracts CB1[275], so zero clip translation places the projection centre at
+  that subtracted origin for these samples; this does not prove its relation
+  to the runtime reference space or another A888 material. The captured
+  A888/9107 pair passes patching, WARP shader creation and 2,425 controlled
+  material comparisons at 2x/3x, with maximum RGBA error 1.83e-7. The absent
+  015E bytecode and native camera join remain unqualified.
 - December 8 live `1361aef34`, graphics log `edvr_gfx_20261208_120232.log`:
   at 12:05:44 the E904/0950 normal-space dust draw gets reason 16,
   `geometry=bound_camera_differs`, after passing the original read-only

@@ -1,6 +1,32 @@
 #pragma once
 #include "../../src/d3d11/native_hud_projection_gpu.h"
 
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+namespace native_hud_projection_test {
+constexpr DWORD kAfterMapFault=0xe0421526;
+struct MapProbe {
+    Microsoft::WRL::ComPtr<ID3D11Buffer> first,last;
+    unsigned calls=0,unmaps=0;
+    bool fault=true,privateScope=true;
+};
+inline MapProbe* mapProbe=nullptr;
+inline void afterMap(ID3D11DeviceContext*,ID3D11Buffer* buffer) {
+    auto& probe=*mapProbe;
+    if(!probe.first)probe.first=buffer;
+    probe.last=buffer;++probe.calls;
+    probe.privateScope=probe.privateScope && edvr::g_flatComputeInternal;
+    if(probe.fault){probe.fault=false;RaiseException(kAfterMapFault,0,0,nullptr);}
+}
+inline void afterUnmap(ID3D11DeviceContext*,ID3D11Buffer*) {++mapProbe->unmaps;}
+// POD-only outer catcher: the Reader must clean its mapping before this runs.
+inline bool faultingRead(edvr::native_hud_projection::Reader* reader,ID3D11DeviceContext* context,
+                         edvr::native_hud_projection::Reader::Snapshot* out) {
+    __try {return reader->read(context,0,4,*out,true);}
+    __except(GetExceptionCode()==kAfterMapFault?EXCEPTION_EXECUTE_HANDLER:EXCEPTION_CONTINUE_SEARCH) {return false;}
+}
+} // namespace native_hud_projection_test
+#endif
+
 // Direct reader regression: the same original CB1 range supplies camera rows
 // and both candidate origins, through either one CPU transaction or one GPU Map.
 template<class Check>
@@ -107,6 +133,43 @@ void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* co
         ComPtr<ID3D11Buffer> got;UINT gotFirst=0,gotCount=0;context1->VSGetConstantBuffers1(1,1,&got,&gotFirst,&gotCount);
         check(got==sceneBuffer && gotFirst==first && gotCount==336,"rebase reads preserve original first/count bindings");
     }
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+    {
+        using namespace native_hud_projection_test;
+        bind();cb::invalidate();
+        const bool savedInternal=edvr::g_flatComputeInternal;
+        for(bool wasInternal:{false,true}) {
+            edvr::g_flatComputeInternal=wasInternal;
+            Reader faultReader;MapProbe probe;mapProbe=&probe;
+            faultReader.afterMapForTest=&afterMap;
+            faultReader.afterUnmapForTest=&afterUnmap;
+            Reader::Snapshot result;result.scene.view[0]=-123.f;result.rebase[0]=-456.f;
+            const auto beforeFault=faultReader.gpuReads();
+            check(!faultingRead(&faultReader,context,&result) && probe.calls==1 && probe.first &&
+                  result.scene.view[0]==-123.f && result.rebase[0]==-456.f && faultReader.gpuReads()==beforeFault,
+                  "real staging Map then SEH leaves output and completed-read count unchanged");
+            check(probe.unmaps==1,"after-Map SEH completes exactly one real Unmap");
+            check(edvr::g_flatComputeInternal==wasInternal,"after-Map SEH restores original private-call scope");
+            // Keep the fixture usable even for the old implementation's red run.
+            edvr::g_flatComputeInternal=wasInternal;
+            scene[4*(first+233)]=888;
+            context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,scene.data(),0,0);
+            check(faultReader.read(context,0,4,result,true) && probe.calls==2 && probe.unmaps==2 && probe.first==probe.last &&
+                  probe.privateScope && result.scene.view[0]==888 && result.rebase[0]==555 &&
+                  result.scenePosition[0]==777 && result.draw[0]==666 && faultReader.gpuReads()==beforeFault+1,
+                  "after-Map SEH unmaps automatically and next read reuses the same staging buffer");
+            if(probe.calls<2 && probe.first)context->Unmap(probe.first.Get(),0);
+            faultReader.afterMapForTest=nullptr;
+            faultReader.afterUnmapForTest=nullptr;
+            faultReader.recover();faultReader.recover();
+            check(faultReader.read(context,0,4,result,true) && faultReader.gpuReads()==beforeFault+2 &&
+                  result.scene.view[0]==888 && edvr::g_flatComputeInternal==wasInternal,
+                  "explicit recovery is repeatable and a new private read succeeds");
+            mapProbe=nullptr;
+        }
+        edvr::g_flatComputeInternal=savedInternal;
+    }
+#endif
 }
 
 // Real D3D constant bindings and copies; no supplied geometry-provider verdict.

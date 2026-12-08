@@ -206,5 +206,108 @@ void nativeHudConstantCases(ID3D11Device* device,ID3D11DeviceContext* context,Ch
     cb::observeUpdate(context,drawBuffer.Get(),0,nullptr,drawData.data());
     check(reader.read(context,0,4,snapshot) && snapshot.cpuMirror && reader.gpuReads()==initialReads+1,
           "next witnessed full writes restore zero-GPU projection reads");
+    // Revisions describe observed mutations even when no CPU bytes can be
+    // published. They must not acquire the validity semantics of lookup().
+    auto sameRevision=[](const cb::Revision& a,const cb::Revision& b) {
+        return a.identityGeneration==b.identityGeneration && a.writeGeneration==b.writeGeneration &&
+            a.bankEpoch==b.bankEpoch;
+    };
+    {
+        edvr::FlatProjectionShadowBank<2,256> bank;
+        int identity=0;cb::Revision before{},after{},sentinel{91,92,93};
+        check(bank.registerBuffer(&identity,1,256) && bank.revision(&identity,1,before),
+              "bank revision exists before any valid byte publication");
+        edvr::FlatProjectionShadowView view{};
+        check(!bank.lookup(&identity,1,view),"invalid bank revision does not publish bytes");
+        check(bank.invalidate(&identity,1) && bank.revision(&identity,1,after) &&
+              after.writeGeneration>before.writeGeneration,"invalid-to-invalid mutation advances bank revision");
+        before=after;
+        check(bank.beginMap(&identity,1) && bank.revision(&identity,1,after) &&
+              after.writeGeneration>before.writeGeneration && !bank.lookup(&identity,1,view),
+              "bank revision remains available while mapping without exposing bytes");
+        before=after;
+        check(!bank.finishMapFull(&identity,1,nullptr,256) && bank.revision(&identity,1,after) &&
+              after.writeGeneration>before.writeGeneration && !bank.lookup(&identity,1,view),
+              "failed map completion advances revision and keeps bytes invalid");
+        check(!bank.revision(&identity,2,sentinel) && sameRevision(sentinel,{91,92,93}),
+              "wrong lifetime refuses bank revision and preserves output");
+        before=after;
+        check(bank.releaseBuffer(&identity,1) && !bank.revision(&identity,1,sentinel) &&
+              bank.registerBuffer(&identity,2,256) && bank.revision(&identity,2,after) &&
+              after.identityGeneration!=before.identityGeneration,"recycled identity has a distinct lifetime revision");
+        before=after;bank.reset();
+        check(bank.registerBuffer(&identity,2,256) && bank.revision(&identity,2,after) &&
+              after.bankEpoch!=before.bankEpoch,"bank reset distinguishes otherwise identical revisions");
+    }
+    {
+        auto revisionBuffer=create(D3D11_USAGE_DYNAMIC,data.data());
+        cb::Revision before{},after{},sentinel{91,92,93};
+        check(cb::revision(context,revisionBuffer.Get(),before),"native revision reads registered initial data");
+        const auto readsBeforeRevision=reader.gpuReads();
+        bool stable=true;
+        for(unsigned i=0;i<4096;++i)
+            stable=cb::revision(context,revisionBuffer.Get(),after) && sameRevision(before,after) && stable;
+        check(stable && reader.gpuReads()==readsBeforeRevision,"4096 revision-only reads stay stable without GPU reads");
+        cb::invalidate(revisionBuffer.Get());
+        check(cb::revision(context,revisionBuffer.Get(),after) && after.identityGeneration==before.identityGeneration &&
+              after.writeGeneration>before.writeGeneration,"same-buffer invalidation advances available native revision");
+        value=0xcccccccc;
+        check(!cb::copy(context,revisionBuffer.Get(),0,4,&value) && value==0xcccccccc,
+              "available invalid revision never certifies bytes");
+        before=after;cb::invalidate(revisionBuffer.Get());
+        check(cb::revision(context,revisionBuffer.Get(),after) && after.writeGeneration>before.writeGeneration,
+              "repeated unknown writes advance revision while already invalid");
+        before=after;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT mappedResult=context->Map(revisionBuffer.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped);
+        cb::observeMap(context,revisionBuffer.Get(),0,D3D11_MAP_WRITE_DISCARD,mappedResult,&mapped);
+        if(hr(mappedResult,"real Map for revision transitions")) {
+            check(cb::revision(context,revisionBuffer.Get(),after) && after.writeGeneration>before.writeGeneration &&
+                  !cb::copy(context,revisionBuffer.Get(),0,4,&value),"mapped native revision advances without publishing bytes");
+            before=after;std::memcpy(mapped.pData,data.data(),sizeof(data));
+            cb::observeUnmap(context,revisionBuffer.Get(),0);context->Unmap(revisionBuffer.Get(),0);
+            check(cb::revision(context,revisionBuffer.Get(),after) && after.writeGeneration>before.writeGeneration &&
+                  cb::copy(context,revisionBuffer.Get(),0,4,&value) && value==data[0],
+                  "Unmap advances native revision and publishes exact completed bytes");
+        }
+        before=after;
+        cb::observeMap(context,revisionBuffer.Get(),0,D3D11_MAP_WRITE_DISCARD,E_FAIL,nullptr);
+        check(cb::revision(context,revisionBuffer.Get(),after) && sameRevision(before,after),
+              "failed Map is not a mutation and keeps revision stable");
+        before=after;
+        cb::observeUpdate(context,revisionBuffer.Get(),0,&partial,data.data());
+        check(cb::revision(context,revisionBuffer.Get(),after) && after.writeGeneration>before.writeGeneration,
+              "unknown partial update advances revision without publishing bytes");
+        before=after;bool foreignRevision=true;
+        std::thread revisionThread([&] {
+            foreignRevision=cb::revision(context,revisionBuffer.Get(),sentinel);
+            cb::invalidate(revisionBuffer.Get());
+        });revisionThread.join();
+        check(!foreignRevision && sameRevision(sentinel,{91,92,93}) &&
+              cb::revision(context,revisionBuffer.Get(),after) && after.writeGeneration>before.writeGeneration,
+              "foreign revision refuses unchanged output while foreign invalidation advances owner revision");
+        check(!cb::revision(deferred.Get(),revisionBuffer.Get(),sentinel) && sameRevision(sentinel,{91,92,93}),
+              "deferred context cannot query immediate revision");
+        if(otherContext)check(!cb::revision(otherContext.Get(),revisionBuffer.Get(),sentinel) &&
+              sameRevision(sentinel,{91,92,93}),"foreign device cannot query immediate revision");
+        auto demanded=create(D3D11_USAGE_DEFAULT,data.data(),false);
+        check(cb::revision(context,demanded.Get(),before) && !cb::copy(context,demanded.Get(),0,4,&value),
+              "revision demands unknown scene CB registration without inventing bytes");
+        cb::observeUpdate(context,demanded.Get(),0,nullptr,data.data());
+        check(cb::revision(context,demanded.Get(),after) && after.writeGeneration>before.writeGeneration &&
+              cb::copy(context,demanded.Get(),0,4,&value),"demanded scene CB observes subsequent full write");
+        before=after;cb::invalidate();
+        check(cb::revision(context,demanded.Get(),after) && after.writeGeneration>before.writeGeneration,
+              "all-buffer invalidation advances registered scene revision");
+        before=after;cb::reset();
+        check(cb::revision(context,demanded.Get(),after) && after.identityGeneration!=before.identityGeneration &&
+              !cb::copy(context,demanded.Get(),0,4,&value),"store reset cannot recycle lifetime revision or valid bytes");
+        check(!cb::revision(context,nullptr,sentinel) && !cb::revision(nullptr,demanded.Get(),sentinel) &&
+              sameRevision(sentinel,{91,92,93}),"null revision arguments preserve output");
+        edvr::native_hud_phase::enabled.store(false);
+        check(!cb::revision(context,demanded.Get(),sentinel) && sameRevision(sentinel,{91,92,93}),
+              "disabled native phase refuses revision and clears retained state");
+        edvr::native_hud_phase::enabled.store(true);
+    }
     cb::reset();context->ClearState();
 }

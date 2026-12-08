@@ -15,6 +15,8 @@ class Reader {
     template<class T>using Ptr=Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11Device> device_;
     Ptr<ID3D11Buffer> staging_;
+    Ptr<ID3D11DeviceContext> mappingContext_;
+    bool mapped_=false;
     uint64_t gpuReads_=0;
     struct Binding {
         Ptr<ID3D11Buffer> buffer;
@@ -52,12 +54,29 @@ public:
         UINT sceneFirst=0,sceneCount=0,drawFirst=0,drawCount=0;
         bool cpuMirror=false;
     };
-    void reset() noexcept {staging_.Reset();device_.Reset();}
+    // Retirement fallback if Unmap itself faults. It never reuses that staging
+    // resource; normal cleanup and recover() first attempt to close the map.
+    void reset() noexcept {mapped_=false;mappingContext_.Reset();staging_.Reset();device_.Reset();}
+    void recover() {
+        const bool wasInternal=g_flatComputeInternal;
+        __try {
+            g_flatComputeInternal=true;
+            unmap(this,mappingContext_.Get(),staging_.Get());
+        } __finally {g_flatComputeInternal=wasInternal;}
+        reset();
+    }
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+    void (*afterMapForTest)(ID3D11DeviceContext*,ID3D11Buffer*)=nullptr;
+    void (*afterUnmapForTest)(ID3D11DeviceContext*,ID3D11Buffer*)=nullptr;
+#endif
     uint64_t gpuReads() const noexcept {return gpuReads_;}
     // includeRebase captures both origin candidates, rows 241 and 275, in the
     // same bound CB1 snapshot. Missing ranges leave every output unchanged.
     bool read(ID3D11DeviceContext* context,UINT drawSlot,UINT drawRow,Snapshot& out,bool includeRebase=false) {
         if(!context || context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE || drawSlot>=14)return false;
+        // A previous Unmap fault retains its original context and mapping.
+        // Retry that cleanup before this draw can reuse any private resource.
+        if(mapped_)recover();
         Ptr<ID3D11DeviceContext1> context1;
         const HRESULT qi=context->QueryInterface(IID_PPV_ARGS(&context1));
         if(FAILED(qi) && qi!=E_NOINTERFACE)return false;
@@ -86,30 +105,60 @@ public:
             desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
             if(FAILED(device_->CreateBuffer(&desc,nullptr,&staging_)))return false;
         }
-        {
-            FlatComputeInternalScope internal;
-            copy(context,staging_.Get(),0,scene,233,3);
-            copy(context,staging_.Get(),sizeof(candidate.scene.view),scene,270,4);
-            copy(context,staging_.Get(),sizeof(Scene),draw,drawRow,4);
-            if(includeRebase)copy(context,staging_.Get(),sizeof(Scene)+sizeof(candidate.draw),scene,275,1);
-            if(includeRebase)copy(context,staging_.Get(),sizeof(Scene)+sizeof(candidate.draw)+sizeof(candidate.rebase),scene,241,1);
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if(FAILED(context->Map(staging_.Get(),0,D3D11_MAP_READ,0,&mapped)))return false;
-            if(!mapped.pData){context->Unmap(staging_.Get(),0);return false;}
-            std::memcpy(&candidate.scene,mapped.pData,sizeof(candidate.scene));
-            std::memcpy(candidate.draw,static_cast<const unsigned char*>(mapped.pData)+sizeof(Scene),sizeof(candidate.draw));
-            if(includeRebase)std::memcpy(candidate.rebase,
-                static_cast<const unsigned char*>(mapped.pData)+sizeof(Scene)+sizeof(candidate.draw),sizeof(candidate.rebase));
-            if(includeRebase)std::memcpy(candidate.scenePosition,
-                static_cast<const unsigned char*>(mapped.pData)+sizeof(Scene)+sizeof(candidate.draw)+sizeof(candidate.rebase),
-                sizeof(candidate.scenePosition));
-            context->Unmap(staging_.Get(),0);
-            ++gpuReads_;
-        }
+        mappingContext_=context;
+        const bool ready=readGpu(this,context,staging_.Get(),&scene,&draw,drawRow,&candidate,includeRebase);
+        mappingContext_.Reset();
+        if(!ready)return false;
+        ++gpuReads_;
         candidate.sceneBuffer=scene.buffer;candidate.drawBuffer=draw.buffer;
         candidate.sceneFirst=scene.first;candidate.sceneCount=scene.count;
         candidate.drawFirst=draw.first;candidate.drawCount=draw.count;
         out=std::move(candidate);return true;
+    }
+private:
+    static void unmap(Reader* reader,ID3D11DeviceContext* context,ID3D11Buffer* staging) {
+        if(!reader->mapped_)return;
+        context->Unmap(staging,0);
+        reader->mapped_=false;
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+        if(reader->afterUnmapForTest)reader->afterUnmapForTest(context,staging);
+#endif
+    }
+    // Only POD locals belong inside this SEH boundary. The outer read owns
+    // C++ objects; a fault here still closes a successful Map and restores the
+    // caller's private-call flag before propagating to its existing guard.
+    static bool readGpu(Reader* reader,ID3D11DeviceContext* context,ID3D11Buffer* staging,
+                        const Binding* scene,const Binding* draw,UINT drawRow,
+                        Snapshot* candidate,bool includeRebase) {
+        const bool wasInternal=g_flatComputeInternal;
+        bool ready=false;
+        __try {
+            g_flatComputeInternal=true;
+            copy(context,staging,0,*scene,233,3);
+            copy(context,staging,sizeof(candidate->scene.view),*scene,270,4);
+            copy(context,staging,sizeof(Scene),*draw,drawRow,4);
+            if(includeRebase)copy(context,staging,sizeof(Scene)+sizeof(candidate->draw),*scene,275,1);
+            if(includeRebase)copy(context,staging,sizeof(Scene)+sizeof(candidate->draw)+sizeof(candidate->rebase),*scene,241,1);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if(FAILED(context->Map(staging,0,D3D11_MAP_READ,0,&mapped)))__leave;
+            reader->mapped_=true;
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+            if(reader->afterMapForTest)reader->afterMapForTest(context,staging);
+#endif
+            if(!mapped.pData)__leave;
+            std::memcpy(&candidate->scene,mapped.pData,sizeof(candidate->scene));
+            std::memcpy(candidate->draw,static_cast<const unsigned char*>(mapped.pData)+sizeof(Scene),sizeof(candidate->draw));
+            if(includeRebase)std::memcpy(candidate->rebase,
+                static_cast<const unsigned char*>(mapped.pData)+sizeof(Scene)+sizeof(candidate->draw),sizeof(candidate->rebase));
+            if(includeRebase)std::memcpy(candidate->scenePosition,
+                static_cast<const unsigned char*>(mapped.pData)+sizeof(Scene)+sizeof(candidate->draw)+sizeof(candidate->rebase),
+                sizeof(candidate->scenePosition));
+            ready=true;
+        } __finally {
+            __try {unmap(reader,context,staging);}
+            __finally {g_flatComputeInternal=wasInternal;}
+        }
+        return ready;
     }
 };
 } // namespace edvr::native_hud_projection

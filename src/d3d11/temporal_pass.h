@@ -97,13 +97,14 @@ void temporalPassNoteFirstEyeDraw(ID3D11DeviceContext* ctx);
 // path do not read this state. `resource` is the VS b1 object used by the draw.
 bool temporalPassWantsRigidDraw(int eye);
 void temporalPassNoteRigidDraw(int eye, const void* resource, uint64_t vertexShaderHash);
-// Same first-world-draw capture, with its live context for native HUD camera
-// evidence. The three-argument diagnostic entry point remains available.
+// Preserve the legacy first-world-draw record. Independently retry native HUD
+// camera capture until this source has a consistent advertised eye projection.
+// The three-argument diagnostic entry point remains available.
 void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* resource, uint64_t vertexShaderHash);
 namespace native_hud_camera { struct Pair; }
 // Copied actual world cameras for exactly these runtime source sequences.
-// Available before SR/treat at the later HUD draw; false until that eye's first
-// recognized world draw occurred in both sources. Owner thread; no mutation.
+// Available before SR/treat at the later HUD draw; false until a recognized
+// world draw qualified in both sources. Owner thread; no mutation.
 bool temporalPassNativeHudCameraPair(unsigned eye, uint64_t previousSequence,
                                     uint64_t currentSequence, native_hud_camera::Pair& out);
 bool temporalPassWantsNativeHudCameraDraw(int eye);

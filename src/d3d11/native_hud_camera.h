@@ -3,6 +3,7 @@
 // Capture belongs to temporal_pass; no camera is selected or inferred here.
 #include "native_hud_phase_bridge.h"
 #include "native_hud_phase_math.h"
+#include "native_hud_projection.h"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -44,6 +45,40 @@ inline bool finiteRows(const float rows[12]) noexcept {
     if(!rows || !temporalRowsAreRotation(rows))return false;
     for(unsigned i=0;i<12;++i)if(!std::isfinite(rows[i]))return false;
     return true;
+}
+
+// Native capture retries independently of the legacy first-draw record. A
+// previous frame's valid sample never closes the current frame's search.
+inline bool needsCapture(const Sample& sample,uint32_t sceneFrame,uint64_t sequence) noexcept {
+    return !sample.valid || sample.sceneFrame!=sceneFrame || sample.sequence!=sequence;
+}
+
+enum class CandidateRefusal { None,Source,Viewport,CameraRows,Projection,FieldOfView,BoundConstants,CaptureFault };
+inline const char* candidateRefusalName(CandidateRefusal reason) noexcept {
+    switch(reason){
+    case CandidateRefusal::None:return "qualified";
+    case CandidateRefusal::Source:return "source_or_eye";
+    case CandidateRefusal::Viewport:return "source_viewport";
+    case CandidateRefusal::CameraRows:return "camera_rows";
+    case CandidateRefusal::Projection:return "scene_projection";
+    case CandidateRefusal::FieldOfView:return "source_fov";
+    case CandidateRefusal::BoundConstants:return "bound_constants";
+    case CandidateRefusal::CaptureFault:return "capture_fault";
+    }
+    return "unknown";
+}
+
+// The owner supplies this sequence's advertised frustum and tangent shift.
+// This proves a consistent eye lens, not camera identity: qualify still joins
+// the HUD camera and tests the independently captured A/B reference transform.
+inline CandidateRefusal captureProjection(const native_hud_projection::Scene& scene,
+                                         const openxr::RawFov& expected) noexcept {
+    if(!finiteRows(scene.view))return CandidateRefusal::CameraRows;
+    native_hud_projection::Measured measured;
+    if(!native_hud_projection::measure(scene,measured))return CandidateRefusal::Projection;
+    if(!native_hud_phase::usableTangents(expected) ||
+       !native_hud_projection::matches(measured,expected))return CandidateRefusal::FieldOfView;
+    return CandidateRefusal::None;
 }
 
 // Origin comparisons are absolute: a large world coordinate must not grant

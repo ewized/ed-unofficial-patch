@@ -12,6 +12,13 @@
 
 namespace edvr {
 
+// Mutation identity only; availability says nothing about readable bytes.
+struct FlatProjectionShadowRevision {
+    uint64_t identityGeneration = 0;
+    uint64_t writeGeneration = 0;
+    uint64_t bankEpoch = 0;
+};
+
 struct FlatProjectionShadowView {
     const void* identity = nullptr;
     uint64_t identityGeneration = 0;
@@ -184,9 +191,9 @@ public:
         Entry& e = entries_[idx];
         if (!e.mapping) return false;
         e.mapping = false;
-        if (!bytes || width != e.width || e.writeGeneration == UINT64_MAX) return false;
+        if (!advance(e) || !bytes || width != e.width) return false;
         std::memcpy(slotBytes(static_cast<size_t>(idx)), bytes, width);
-        ++e.writeGeneration; e.valid = true;
+        e.valid = true;
         return true;
     }
     bool captureFullWrite(const void* identity, uint64_t identityGeneration,
@@ -218,6 +225,18 @@ public:
         if (!e.valid || e.mapping) return false;
         out = {identity, identityGeneration, e.writeGeneration,
                epoch_, slotBytes(static_cast<size_t>(idx)), e.width};
+        return true;
+    }
+    // Invalid and mapped entries still identify observed mutations. Refuse a
+    // saturated counter because later writes could no longer change its token.
+    // Like lookup(), a miss leaves the caller's output unchanged.
+    bool revision(const void* identity, uint64_t identityGeneration,
+                  FlatProjectionShadowRevision& out, int slotHint = -1) const {
+        const int idx = resolveIndex(identity, identityGeneration, slotHint);
+        if (idx < 0) return false;
+        const Entry& e = entries_[idx];
+        if (e.writeGeneration == UINT64_MAX) return false;
+        out = {e.identityGeneration, e.writeGeneration, epoch_};
         return true;
     }
     // Failure-only explanation for a failed lookup. The normal successful
