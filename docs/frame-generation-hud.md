@@ -17,15 +17,15 @@ now join the same source pair; a matching FOV alone cannot qualify a different
 camera. The original depth coefficient rejects image-equivalent clip scaling
 while permitting model scaling.
 
-The full Windows validation run passes 307 named checks in 256.0 seconds. Its
+The full Windows validation run passes 307 named checks in 199.3 seconds. Its
 source fingerprint is unchanged before and after validation. The integrated HUD
-module passes 1,036,256 checks with zero failures, including 216,820
-live-callback checks with synthetic original GPU inputs, 177 draw-provenance
-checks and 141 constant-mirror checks. All 17 tested actual game shader pairs
-patch and pass WARP shader creation after pinning the F8D8 icon and B932 radar
-SINCOS paths. The HeadLocked arithmetic fixture passes 2,036,921 checks with
-maximum error 0.00208 pixels. These results establish tested behavior, not
-complete live game draw coverage.
+module passes 1,423,461 checks with zero failures, including 387,205 stencil
+and 216,820 live-callback checks with synthetic original GPU inputs, 177
+draw-provenance checks and 141 constant-mirror checks. All 17 tested actual
+game shader pairs patch and pass WARP shader creation after pinning the F8D8
+icon and B932 radar SINCOS paths. The HeadLocked arithmetic fixture passes
+2,036,921 checks with maximum error 0.00208 pixels. These results establish
+tested behavior, not complete live game draw coverage.
 
 HUD Panels at 100% and above selects the native route for 2x/3x: interpolate
 the world alone, then compose supported native HUD geometry at the generated
@@ -34,13 +34,12 @@ while Off was canceled. Any unsupported taken material or spatial path, missing
 placement ticket, or inconsistent source evidence refuses the whole source. No
 all-UI coverage claim follows from the supported shader pairs.
 
-Owner-lifecycle, camera admission and original-position-W corrections pass
-their focused checks and the full build. The live test of `9b08eaca2` fails:
-forced 2x remains selected, but HUD refusal reasons 3/4 prevent a complete
-source pair from reaching NVIDIA. No generated frames were published. Those
-guards run before geometry qualification; passing fixtures did not establish
-coverage of the game's actual draw state. The diagnostic records the individual
-rejected state without weakening admission.
+The `5d9c89406` cockpit log identifies a concrete blocker: normal-space dust
+tests stencil bit `0x80` with EQUAL, reference zero, KEEP operations and no
+writes on a D32_FLOAT_S8X24_UINT source. The native HUD route rejected every
+stencil-enabled draw, so no complete source pair reached NVIDIA. Forced 2x and
+GPU capability were valid. The source-pixel stencil implementation passes full
+validation; its next live test must confirm that capture now completes.
 
 The separate world-quality fixture passes 2x but fails 3x: two one-pixel
 texture registration cases and one anchor at 451 pixels outside the unchanged
@@ -62,6 +61,28 @@ limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
+- December 8 exact cockpit state: build `5d9c89406`, normal-space dust
+  `E904D334BC8B11EA/095030F27D2C362A`, triangle list, one sample, no GS/HS/DS,
+  solid fill, depth clip on, no bias or line flags. Depth is read-only
+  GREATER_EQUAL; both stencil faces use EQUAL/KEEP with read mask `0x80`,
+  reference `0`, and write mask `0`. This identifies stencil rejection as the
+  failing predicate, not merely the presence of a stencil-capable texture. The
+  candidate snapshots both planes before native writeback, preserves the masked
+  comparison at the original source pixel and retains refusals for unsupported
+  stencil writes or comparisons. All 17 original game shader pairs patch and
+  create on WARP with the stencil variant. The integrated stencil fixture
+  passes 387,205 checks in the narrowed D32/D32S8 scope, including alternating
+  stencil-on/off cache variants and explicit D24 refusals. The old rejection
+  fails the positive cases. Full native validation passes 307 named checks in
+  199.3 seconds with unchanged before/after fingerprint
+  `ccded0f9f5867661bbc5067cf1500c00c8981cad7f31bb41163a9f5e2800705d`.
+- The stencil fix admits only the existing D32 path and D32/S8. D24 remains
+  refused: its incoming depth must be rounded to buffer precision before
+  comparison, while the current shader compares floating-point values. Passing
+  separated-depth fixtures did not cover that boundary. This follows [Direct3D
+  depth
+  comparison](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm),
+  and avoids claiming support beyond the observed cockpit format.
 - December 8 refusal diagnostics: the unchanged admission path now records the
   original shader pair, draw family, pipeline state and geometry stage at the
   existing two-second log limit. Full native validation passes 307 named checks

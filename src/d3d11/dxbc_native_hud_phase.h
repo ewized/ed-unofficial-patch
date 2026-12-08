@@ -33,8 +33,11 @@ struct ViewportConstants {
     // Row 2: float(D3D11_COMPARISON_FUNC), enable 0/1, depth SRV width, height.
     // Used only by manualDepth variants. Raw-matrix/no-depth variants need 2 rows.
     float depthTest[4]{};
+    // Row 3: exact uint comparison, reference, read mask, enable. Dimensions
+    // come from depthTest.zw even when the manual depth comparison is disabled.
+    uint32_t stencilTest[4]{};
 };
-static_assert(sizeof(MatrixConstants) == 64 && sizeof(ViewportConstants) == 48, "float4 CB layout");
+static_assert(sizeof(MatrixConstants) == 64 && sizeof(ViewportConstants) == 64, "float4 CB layout");
 
 // Facts bytecode cannot establish. The first four fields are required. The source depth contract
 // excludes depth bias/clamp and requires a source fragment inside clip planes;
@@ -51,7 +54,13 @@ struct DrawContract {
     bool manualDepth = false;
     bool originalStencilDisabled = false;
     bool readOnlySingleSampleDepthNoBias = false;
-    uint32_t depthSrvFormat = 0; // DXGI_FORMAT_R32_FLOAT (41) only in this proof
+    // D24 is unsupported: hardware quantizes incoming depth before comparison.
+    uint32_t depthSrvFormat = 0; // R32_FLOAT (41) or R32_FLOAT_X8X24 (21)
+    // Explicit attestation: source front AND back use EQUAL, every stencil
+    // operation is KEEP, and StencilWriteMask is zero. Other states refuse in
+    // the caller before setting this flag. No source stencil is ever written.
+    bool manualStencil = false;
+    uint32_t stencilSrvFormat = 0; // X32_G8X24_UINT (22)
     // Explicit opt-in for exact VS94: retain the denominator computed by its
     // bound cb0[7]. No units/metric validity are inferred from the shader name.
     bool knownVs94SavedDenominator = false;
@@ -66,6 +75,7 @@ struct Pair {
     std::vector<BYTE> vs, ps;
     uint32_t vsCb = ~0u, psCb = ~0u, varying = ~0u;
     uint32_t psDepthSrv = ~0u, psCbRows = 0;
+    uint32_t psStencilSrv = ~0u;
     uint64_t metricRecipeHash = 0; // 94D5... only when the pinned recipe is applied
 };
 
@@ -502,8 +512,8 @@ inline uint32_t freeCb(const Shader& s) {
     for (uint32_t i = 0; i < 14; ++i) if (!s.cb[i]) return i;
     throw std::runtime_error("no free constant-buffer slot");
 }
-inline uint32_t freeSrv(const Shader& s) {
-    for (uint32_t i = 0; i < 128; ++i) if (!s.srv[i]) return i;
+inline uint32_t freeSrv(const Shader& s, uint32_t reserved = ~0u) {
+    for (uint32_t i = 0; i < 128; ++i) if (!s.srv[i] && i != reserved) return i;
     throw std::runtime_error("no free PS depth SRV slot");
 }
 inline void append(std::vector<uint32_t>& t, std::initializer_list<uint32_t> values) {
@@ -535,11 +545,10 @@ inline void sourceClipGuard(std::vector<uint32_t>& t, uint32_t varying, uint32_t
     instruction(t, 13, {src(0, 0), scratch});
 }
 
-// At EACH original PS return, test source raster Z at its original B pixel.
-// There are no UAV/stencil/depth writes. Exact D3D comparison, no epsilon.
-inline void depthEpilogue(std::vector<uint32_t>& t, uint32_t position, uint32_t cb, uint32_t srv) {
+// Bound and truncate the reconstructed original-B pixel. Each enabled test
+// calls this independently, including stencil when the depth test is disabled.
+inline void sourcePixelCoordinates(std::vector<uint32_t>& t, uint32_t position, uint32_t cb) {
     const uint32_t coord = position + 1, test = position + 2;
-    instruction(t, 31 | (1u << 18), {cbSrc(0x55), cb, 2}); // if_nz enable
     instruction(t, 29, {dst(0, 3), test, src(0), position, 0x00004001u, 0});
     instruction(t, 1, {dst(0, 1), test, src(0, 0), test, src(0, 0x55), test});
     instruction(t, 13, {src(0, 0), test});
@@ -548,6 +557,14 @@ inline void depthEpilogue(std::vector<uint32_t>& t, uint32_t position, uint32_t 
     instruction(t, 13, {src(0, 0), test});
     instruction(t, 27, {dst(0, 3), coord, src(0), position}); // ftoi, nonnegative bounded XY
     instruction(t, 54, {dst(0, 12), coord, 0x00004001u, 0}); // mip = 0
+}
+
+// At EACH original PS return, test source raster Z at its original B pixel.
+// There are no UAV/stencil/depth writes. Exact D3D comparison, no epsilon.
+inline void depthEpilogue(std::vector<uint32_t>& t, uint32_t position, uint32_t cb, uint32_t srv) {
+    const uint32_t coord = position + 1, test = position + 2;
+    instruction(t, 31 | (1u << 18), {cbSrc(0x55), cb, 2}); // if_nz enable
+    sourcePixelCoordinates(t, position, cb);
     instruction(t, 45, {dst(0, 4), coord, src(0), coord, src(7, 0), srv});
     instruction(t, 24, {dst(0, 8), test, cbSrc(0), cb, 2, 0x00004001u, floatBits(8)});
     for (uint32_t function = 2; function <= 7; ++function) {
@@ -563,19 +580,37 @@ inline void depthEpilogue(std::vector<uint32_t>& t, uint32_t position, uint32_t 
     instruction(t, 21, {});
 }
 
+// Read-only EQUAL/KEEP stencil uses the integer G component of the exact
+// source-B texel. The reference and sample are BOTH masked, as in D3D11.
+inline void stencilEpilogue(std::vector<uint32_t>& t, uint32_t position, uint32_t cb, uint32_t srv) {
+    const uint32_t coord = position + 1, test = position + 2;
+    instruction(t, 31 | (1u << 18), {cbSrc(0xff), cb, 3}); // if_nz enable
+    instruction(t, 32, {dst(0, 1), test, cbSrc(0), cb, 3, 0x00004001u, 3}); // ieq EQUAL
+    instruction(t, 13, {src(0, 0), test});
+    sourcePixelCoordinates(t, position, cb);
+    instruction(t, 45, {dst(0, 4), coord, src(0), coord, src(7, 0x55), srv}); // uint2.Load.y
+    instruction(t, 1, {dst(0, 1), test, src(0, 0xaa), coord, cbSrc(0xaa), cb, 3});
+    instruction(t, 1, {dst(0, 2), test, cbSrc(0x55), cb, 3, cbSrc(0xaa), cb, 3});
+    instruction(t, 32, {dst(0, 1), test, src(0, 0), test, src(0, 0x55), test});
+    instruction(t, 13, {src(0, 0), test});
+    instruction(t, 21, {});
+}
+
 inline std::vector<BYTE> patchProgram(const Shader& s, uint32_t cb, uint32_t varying,
-                                     const DrawContract& contract, uint32_t depthSrv) {
+                                     const DrawContract& contract, uint32_t depthSrv, uint32_t stencilSrv = ~0u) {
     std::vector<uint32_t> result{s.t[0], 0};
     const uint32_t extraTemps = s.vertex ? (contract.knownVs94SavedDenominator ? 3u : contract.affineRasterNoDepth ? 2u : 1u) :
                                (contract.manualDepth ? 3u : contract.discardInvalidSourceClip ? 2u : 1u);
     need(s.temps + extraTemps <= 4096, "insufficient temporaries for phase mode");
     const size_t captureEnd = s.vertex && contract.knownVs94SavedDenominator ? vs94CaptureEnd(s) : 0;
     const uint32_t savedW = s.temps + 2;
-    const uint32_t cbRows = s.vertex ? 4u : contract.manualDepth ? 3u : 2u;
+    const uint32_t cbRows = s.vertex ? 4u : contract.manualStencil ? 4u : contract.manualDepth ? 3u : 2u;
     const auto declarations = [&]() {
         append(result, {0x04000059u, 0x00208000u, cb, cbRows});
         if (!s.vertex && contract.manualDepth)
             append(result, {0x04001858u, 0x00107000u, depthSrv, 0x5555u}); // Texture2D<float>
+        if (!s.vertex && contract.manualStencil)
+            append(result, {0x04001858u, 0x00107000u, stencilSrv, 0x4444u}); // Texture2D<uint2>, G is stencil
     };
     if (s.cbInsert == 2) declarations();
     bool clipInputInserted = false;
@@ -652,6 +687,8 @@ inline std::vector<BYTE> patchProgram(const Shader& s, uint32_t cb, uint32_t var
         }
         if (!s.vertex && contract.manualDepth && in.opcode == 62)
             depthEpilogue(result, s.temps, cb, depthSrv);
+        if (!s.vertex && contract.manualStencil && in.opcode == 62)
+            stencilEpilogue(result, s.temps, cb, stencilSrv);
         std::vector<uint32_t> copy(s.t.begin() + in.at, s.t.begin() + in.at + in.length);
         const auto roles = shape(in.opcode);
         for (size_t k = 0; k < in.operand.size(); ++k) {
@@ -671,9 +708,9 @@ inline std::vector<BYTE> patchProgram(const Shader& s, uint32_t cb, uint32_t var
 }
 
 inline std::vector<BYTE> rebuild(Shader s, uint32_t cb, uint32_t varying,
-                                 const DrawContract& contract, uint32_t depthSrv) {
+                                 const DrawContract& contract, uint32_t depthSrv, uint32_t stencilSrv = ~0u) {
     for (auto& c : s.chunks) {
-        if (programTag(c.tag)) c.bytes = patchProgram(s, cb, varying, contract, depthSrv);
+        if (programTag(c.tag)) c.bytes = patchProgram(s, cb, varying, contract, depthSrv, stencilSrv);
         if (c.tag == (s.vertex ? kOsgn : kIsgn)) {
             auto elements = s.vertex ? s.out : s.in;
             dc::SignatureElement clip;
@@ -702,11 +739,20 @@ inline bool patchPair(const void* vs, size_t vsSize, const void* ps, size_t psSi
                      "RAW game shader / original viewport contract not established");
         detail::need(contract.originalDepthStencilTestsDisabled || contract.manualDepth,
                      "original depth/stencil test requires manual source-pixel mode");
+        detail::need(!contract.manualStencil || contract.manualDepth,
+                     "manual stencil requires manual source-pixel depth mode");
         if (contract.manualDepth) {
-            detail::need(contract.affineRasterNoDepth && contract.originalStencilDisabled &&
+            detail::need(contract.affineRasterNoDepth && (contract.originalStencilDisabled || contract.manualStencil) &&
                          contract.readOnlySingleSampleDepthNoBias,
-                         "manual depth requires phase-no-depth, original stencil disabled, single sample and no bias");
-            detail::need(contract.depthSrvFormat == 41, "unsupported depth SRV format; R32_FLOAT proof only");
+                         "manual depth requires phase-no-depth, original stencil disabled or manual stencil, single sample and no bias");
+            detail::need(contract.depthSrvFormat == 41 || contract.depthSrvFormat == 21,
+                         "unsupported depth SRV format");
+        }
+        if (contract.manualStencil) {
+            detail::need(!contract.originalStencilDisabled,
+                         "manual stencil requires an active read-only EQUAL/KEEP source stencil");
+            detail::need(contract.depthSrvFormat == 21 && contract.stencilSrvFormat == 22,
+                         "unsupported depth/stencil SRV format pair");
         }
         if (contract.knownVs94SavedDenominator) {
             detail::need(contract.affineRasterNoDepth, "VS94 recipe requires affine/no-depth mode");
@@ -738,11 +784,12 @@ inline bool patchPair(const void* vs, size_t vsSize, const void* ps, size_t psSi
         detail::need(varying < 32, "no trailing free VS/PS varying register");
         Pair candidate;
         candidate.vsCb = detail::freeCb(v); candidate.psCb = detail::freeCb(p); candidate.varying = varying;
-        candidate.psCbRows = contract.manualDepth ? 3u : 2u;
+        candidate.psCbRows = contract.manualStencil ? 4u : contract.manualDepth ? 3u : 2u;
         candidate.metricRecipeHash = contract.knownVs94SavedDenominator ? detail::kVs94RecipeHash : 0;
         if (contract.manualDepth) candidate.psDepthSrv = detail::freeSrv(p);
-        candidate.vs = detail::rebuild(v, candidate.vsCb, varying, contract, candidate.psDepthSrv);
-        candidate.ps = detail::rebuild(p, candidate.psCb, varying, contract, candidate.psDepthSrv);
+        if (contract.manualStencil) candidate.psStencilSrv = detail::freeSrv(p, candidate.psDepthSrv);
+        candidate.vs = detail::rebuild(v, candidate.vsCb, varying, contract, candidate.psDepthSrv, candidate.psStencilSrv);
+        candidate.ps = detail::rebuild(p, candidate.psCb, varying, contract, candidate.psDepthSrv, candidate.psStencilSrv);
         output = std::move(candidate);
         return true;
     } catch (const std::exception& e) { reason = e.what(); return false; }
@@ -762,7 +809,7 @@ inline bool viewportConstants(float x, float y, float width, float height,
     out = candidate; return true;
 }
 // Pack exact D3D11 comparison enumeration (1..8) as float values. Width/height
-// describe the bound original-B R32_FLOAT Texture2D SRV, not the phase RT.
+// describe the bound original-B depth Texture2D SRV, not the phase RT.
 // Callers replaying an active original depth test must pass enabled=true.
 inline bool manualDepthConstants(uint32_t comparison, bool enabled, uint32_t width,
                                  uint32_t height, ViewportConstants& constants) {
@@ -772,6 +819,19 @@ inline bool manualDepthConstants(uint32_t comparison, bool enabled, uint32_t wid
     constants.depthTest[1] = enabled ? 1.0f : 0.0f;
     constants.depthTest[2] = static_cast<float>(width);
     constants.depthTest[3] = static_cast<float>(height);
+    return true;
+}
+// Pack the only supported source stencil comparison. Main attests both faces
+// are EQUAL with all KEEP operations and zero write mask. Invalid input clears
+// only this row, preventing reuse of a previous enabled stencil comparison.
+inline bool manualStencilConstants(uint32_t comparison, uint32_t reference, uint32_t mask,
+                                   ViewportConstants& constants) {
+    for (uint32_t& value : constants.stencilTest) value = 0;
+    if (comparison != 3 || reference > 255 || mask > 255) return false;
+    constants.stencilTest[0] = comparison;
+    constants.stencilTest[1] = reference;
+    constants.stencilTest[2] = mask;
+    constants.stencilTest[3] = 1;
     return true;
 }
 } // namespace native_hud_phase

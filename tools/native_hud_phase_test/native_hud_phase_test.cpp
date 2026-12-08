@@ -360,6 +360,7 @@ bool flatProbeShaderLookup(char stage,uint64_t hash,const uint8_t** data,size_t*
 #include "native_hud_input_cases.h"
 #include "native_hud_constant_cases.h"
 #include "native_hud_live_cases.h"
+#include "native_hud_stencil_cases.h"
 int runPhaseProof(bool redWriteback){
     expectedRed=redWriteback;
     using namespace edvr;
@@ -659,7 +660,7 @@ int runPhaseProof(bool redWriteback){
     std::printf("native HUD draw-argument provenance: checks=%u prior_checks=%u prior_replay_issues=%u\n",g_checks-baselineChecks,baselineChecks,baselineIssues);
     testPairSemanticIdentity();
     testEmptyPhases(rig);
-    if(!redWriteback)nativeHudLiveCases(rig);
+    if(!redWriteback){nativeHudLiveCases(rig);nativeHudStencilCases(rig);}
     native_hud_phase::enabled.store(false);native_hud_phase::sourceProvider.store(nullptr);uiLayerSetNativeHudGeometryProvider(nullptr);uiLayerShutdown();
     std::printf("native_hud_phase_test WARP: checks=%u failures=%u replay_issues=%u hardware=0\n",g_checks,g_fails,replayIssues);
     return g_fails?1:0;
@@ -669,6 +670,16 @@ int main(int argc,char** argv) {
     if(argc==2 && std::strcmp(argv[1],"--dry-run")==0){
         std::puts("native_hud_phase_test: dry-run (no device, no files)");
         return 0;
+    }
+    if(argc==2 && std::strcmp(argv[1],"--stencil")==0){
+        try {
+            Rig rig;if(!setup(rig,false))return 2;
+            auto& cfg=edvr::Config::get();cfg.set("fix.ui_quality","100");cfg.set("fix.temporal_aa","dlss");cfg.set("fix.hud_antialiasing","off");
+            edvr::uiLayerConfigure(cfg);g_screenHeld=0;g_stubs.journalOnFoot=false;
+            g_stubs.ownerValid=true;g_stubs.ownerDevice=rig.dev.Get();g_stubs.ownerContext=rig.ctx.Get();
+            nativeHudStencilCases(rig);
+            edvr::native_hud_phase::enabled.store(false);edvr::uiLayerShutdown();return g_fails?1:0;
+        } catch(const std::exception& e){std::printf("FAIL: stencil fixture exception: %s\n",e.what());return 2;}
     }
     const bool red=argc==2 && std::strcmp(argv[1],"--red-post-writeback")==0;
     if(argc!=2 || (!red && std::strcmp(argv[1],"--self-test")!=0)){

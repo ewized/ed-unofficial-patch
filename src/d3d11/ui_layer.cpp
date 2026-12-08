@@ -3699,12 +3699,14 @@ struct NativeHudProgram {
     Ptr<ID3D11PixelShader> originalPs, ps;
     Ptr<ID3D11Buffer> matrix, viewport;
     uint64_t vsHash=0, psHash=0;
-    uint32_t vsSlot=0, psSlot=0, depthSlot=~0u;
+    uint32_t vsSlot=0, psSlot=0, depthSlot=~0u, stencilSlot=~0u;
+    bool manualStencil=false;
 };
 struct NativeHudDepth {
     Ptr<ID3D11Texture2D> texture;
-    Ptr<ID3D11ShaderResourceView> view;
+    Ptr<ID3D11ShaderResourceView> view,stencil;
     uint32_t width=0,height=0;
+    DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;
 };
 NativeHudDepth g_nativeHudDepth[2];
 Ptr<ID3D11Device> g_nativeHudDevice;
@@ -4022,13 +4024,13 @@ struct NativeHudBinding {
     Ptr<ID3D11PixelShader> ps;
     NativeHudConstantBuffer vsCb,psCb;
     Ptr<ID3D11DepthStencilState> ds;
-    Ptr<ID3D11ShaderResourceView> depthView;
+    Ptr<ID3D11ShaderResourceView> depthView,stencilView;
     std::array<Ptr<ID3D11ClassInstance>,D3D11_SHADER_MAX_INTERFACES> vsClasses,psClasses;
     UINT vsCount=0,psCount=0,dsRef=0;
-    uint32_t vsSlot=0,psSlot=0,depthSlot=~0u;
+    uint32_t vsSlot=0,psSlot=0,depthSlot=~0u,stencilSlot=~0u;
     bool saved=false;
-    bool save(ID3D11DeviceContext* ctx,uint32_t vertexSlot,uint32_t pixelSlot,uint32_t sourceDepthSlot){
-        vsSlot=vertexSlot;psSlot=pixelSlot;depthSlot=sourceDepthSlot;
+    bool save(ID3D11DeviceContext* ctx,uint32_t vertexSlot,uint32_t pixelSlot,uint32_t sourceDepthSlot,uint32_t sourceStencilSlot=~0u){
+        vsSlot=vertexSlot;psSlot=pixelSlot;depthSlot=sourceDepthSlot;stencilSlot=sourceStencilSlot;
         ID3D11ClassInstance* v[D3D11_SHADER_MAX_INTERFACES]{},*p[D3D11_SHADER_MAX_INTERFACES]{};
         vsCount=psCount=D3D11_SHADER_MAX_INTERFACES;
         ctx->VSGetShader(&vs,v,&vsCount);ctx->PSGetShader(&ps,p,&psCount);
@@ -4037,6 +4039,7 @@ struct NativeHudBinding {
         if(!vsCb.save(ctx,vsSlot,false) || !psCb.save(ctx,psSlot,true))return false;
         ctx->OMGetDepthStencilState(&ds,&dsRef);
         if(depthSlot<128)ctx->PSGetShaderResources(depthSlot,1,&depthView);
+        if(stencilSlot<128)ctx->PSGetShaderResources(stencilSlot,1,&stencilView);
         saved=true;return !vsCount && !psCount;
     }
     bool restore(ID3D11DeviceContext* ctx) noexcept {
@@ -4056,6 +4059,8 @@ struct NativeHudBinding {
         put([&]{vScreenOMSetDepthStencilStateRaw(ctx,ds.Get(),dsRef);});
         if(depthSlot<128){ID3D11ShaderResourceView* view=depthView.Get();
             put([&]{vScreenPSSetShaderResourcesRaw(ctx,depthSlot,1,&view);});}
+        if(stencilSlot<128){ID3D11ShaderResourceView* view=stencilView.Get();
+            put([&]{vScreenPSSetShaderResourcesRaw(ctx,stencilSlot,1,&view);});}
         if(ok)saved=false;
         return ok;
     }
@@ -4153,7 +4158,7 @@ NativeHudProgram* nativeHudProgram(ID3D11DeviceContext* ctx,uint64_t vsHash,uint
         why="original shader object or class linkage changed";return nullptr;
     }
     for(auto& entry:g_nativeHudPrograms)if(entry.originalVs==vs && entry.originalPs==ps &&
-        entry.vsHash==vsHash && entry.psHash==psHash)return &entry;
+        entry.vsHash==vsHash && entry.psHash==psHash && entry.manualStencil==contract.manualStencil)return &entry;
     if(g_nativeHudPrograms.size()>=384){why="bounded shader pair cache full";return nullptr;}
     const uint8_t* vb=nullptr;const uint8_t* pb=nullptr;size_t vn=0,pn=0;
     if(!flatProbeShaderLookup('v',vsHash,&vb,&vn) || !flatProbeShaderLookup('p',psHash,&pb,&pn) ||
@@ -4164,7 +4169,11 @@ NativeHudProgram* nativeHudProgram(ID3D11DeviceContext* ctx,uint64_t vsHash,uint
     if(!native_hud_phase::patchPair(vb,vn,pb,pn,contract,patched,why))return nullptr;
     NativeHudProgram entry;entry.originalVs=vs;entry.originalPs=ps;entry.vsHash=vsHash;entry.psHash=psHash;
     entry.vsSlot=patched.vsCb;entry.psSlot=patched.psCb;entry.depthSlot=patched.psDepthSrv;
-    if(entry.depthSlot>=128 || patched.psCbRows!=3){why="manual source-pixel guard unavailable";return nullptr;}
+    entry.stencilSlot=patched.psStencilSrv;entry.manualStencil=contract.manualStencil;
+    if(entry.depthSlot>=128 || patched.psCbRows!=(contract.manualStencil?4u:3u) ||
+       (contract.manualStencil && (entry.stencilSlot>=128 || entry.stencilSlot==entry.depthSlot))){
+        why="manual source-pixel guard unavailable";return nullptr;
+    }
     if(FAILED(device->CreateVertexShader(patched.vs.data(),patched.vs.size(),nullptr,&entry.vs)) ||
        FAILED(device->CreatePixelShader(patched.ps.data(),patched.ps.size(),nullptr,&entry.ps))){why="patched shader creation failed";return nullptr;}
     D3D11_BUFFER_DESC b{};b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.Usage=D3D11_USAGE_DYNAMIC;b.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
@@ -4181,48 +4190,65 @@ NativeHudProgram* nativeHudProgram(ID3D11DeviceContext* ctx,uint64_t vsHash,uint
 }
 
 // Snapshot original-B depth BEFORE the native writeback, while bindings are
-// live. D32/R32 without stencil is the only proved source family. The phase
-// suffix reads this snapshot and never writes source depth. Original writers
-// remain ordered by the native writeback after this bracket. A neutral R32
-// plane with ALWAYS supplies the same source
-// viewport bounds for depthless draws without inventing a scene depth test.
+// live. Copy both planes in the source's typeless family; the phase suffix
+// reads their separate views and never writes either source plane. Original
+// writers remain ordered by the native writeback after this bracket. A neutral
+// R32 plane with ALWAYS supplies bounds for draws without a depth/stencil test.
 bool nativeHudDepthSource(ID3D11DeviceContext* ctx,unsigned eye,ID3D11DepthStencilView* source,
-    const D3D11_DEPTH_STENCIL_DESC& state,uint32_t width,uint32_t height,ID3D11ShaderResourceView** out,std::string& why){
+    const D3D11_DEPTH_STENCIL_DESC& state,uint32_t width,uint32_t height,ID3D11ShaderResourceView** out,
+    ID3D11ShaderResourceView** stencilOut,DXGI_FORMAT* depthFormatOut,std::string& why){
+    if(!ctx || eye>1 || !out || !stencilOut || !depthFormatOut)return false;
+    *out=nullptr;*stencilOut=nullptr;*depthFormatOut=DXGI_FORMAT_UNKNOWN;
     auto device=nativeHudDeviceFor(ctx);
     if(!device){why="source depth device unavailable";return false;}
     Ptr<ID3D11Texture2D> input;
-    if(source && state.DepthEnable){
+    DXGI_FORMAT viewFormat=DXGI_FORMAT_D32_FLOAT,resourceFormat=DXGI_FORMAT_R32_TYPELESS;
+    DXGI_FORMAT depthFormat=DXGI_FORMAT_R32_FLOAT,stencilFormat=DXGI_FORMAT_UNKNOWN;
+    if(source && (state.DepthEnable || state.StencilEnable)){
         D3D11_DEPTH_STENCIL_VIEW_DESC vd{};source->GetDesc(&vd);
-        if(state.StencilEnable ||
-           vd.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice!=0 || vd.Format!=DXGI_FORMAT_D32_FLOAT){
-            why="only source D32 depth without stencil is proved";return false;
+        if(vd.Format==DXGI_FORMAT_D24_UNORM_S8_UINT){
+            why="D24 source depth precision is not qualified for native HUD replay";return false;
         }
+        if(vd.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice!=0 ||
+           !dsFormats(vd.Format,&resourceFormat,&depthFormat,&stencilFormat)){
+            why="source depth/stencil view format unsupported";return false;
+        }
+        viewFormat=vd.Format;
         Ptr<ID3D11Resource> resource;source->GetResource(&resource);
         if(!resource || FAILED(resource.As(&input))){why="source depth resource unavailable";return false;}
         D3D11_TEXTURE2D_DESC td{};input->GetDesc(&td);
         if(td.Width!=width || td.Height!=height || td.SampleDesc.Count!=1 || td.ArraySize!=1 || td.MipLevels!=1 ||
-           (td.Format!=DXGI_FORMAT_R32_TYPELESS && td.Format!=DXGI_FORMAT_D32_FLOAT)){
+           (td.Format!=resourceFormat && td.Format!=viewFormat)){
             why="source depth format or extent unsupported";return false;
         }
     }
     auto& retained=g_nativeHudDepth[eye];
-    if(!retained.texture || retained.width!=width || retained.height!=height){
+    if(!retained.texture || retained.width!=width || retained.height!=height || retained.format!=resourceFormat){
         D3D11_TEXTURE2D_DESC td{};td.Width=width;td.Height=height;td.MipLevels=td.ArraySize=1;
-        td.Format=DXGI_FORMAT_R32_TYPELESS;td.SampleDesc.Count=1;
-        td.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        td.Format=resourceFormat;td.SampleDesc.Count=1;
+        td.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_DEPTH_STENCIL;
         NativeHudDepth candidate;
-        D3D11_SHADER_RESOURCE_VIEW_DESC view{};view.Format=DXGI_FORMAT_R32_FLOAT;
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};view.Format=depthFormat;
         view.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;view.Texture2D.MipLevels=1;
-        Ptr<ID3D11RenderTargetView> clear;
-        D3D11_RENDER_TARGET_VIEW_DESC rtv{};rtv.Format=DXGI_FORMAT_R32_FLOAT;rtv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+        Ptr<ID3D11DepthStencilView> clear;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};dsv.Format=viewFormat;dsv.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2D;
         if(!device || FAILED(device->CreateTexture2D(&td,nullptr,&candidate.texture)) ||
            FAILED(device->CreateShaderResourceView(candidate.texture.Get(),&view,&candidate.view)) ||
-           FAILED(device->CreateRenderTargetView(candidate.texture.Get(),&rtv,&clear))){why="source depth snapshot allocation failed";return false;}
-        const float zero[4]{};vScreenClearRenderTargetViewRaw(ctx,clear.Get(),zero);
-        candidate.width=width;candidate.height=height;retained=std::move(candidate);
+           FAILED(device->CreateDepthStencilView(candidate.texture.Get(),&dsv,&clear))){why="source depth snapshot allocation failed";return false;}
+        if(stencilFormat!=DXGI_FORMAT_UNKNOWN){
+            view.Format=stencilFormat;
+            if(FAILED(device->CreateShaderResourceView(candidate.texture.Get(),&view,&candidate.stencil))){
+                why="source stencil snapshot view unavailable";return false;
+            }
+        }
+        {
+            FlatComputeInternalScope internal;
+            ctx->ClearDepthStencilView(clear.Get(),D3D11_CLEAR_DEPTH|(candidate.stencil?D3D11_CLEAR_STENCIL:0),0.f,0);
+        }
+        candidate.width=width;candidate.height=height;candidate.format=resourceFormat;retained=std::move(candidate);
     }
     if(input)vScreenCopyResourceRaw(ctx,retained.texture.Get(),input.Get());
-    *out=retained.view.Get();return true;
+    *out=retained.view.Get();*stencilOut=retained.stencil.Get();*depthFormatOut=depthFormat;return true;
 }
 
 // Scope contains CPU bookkeeping only. D3D restoration is explicit because the
@@ -6417,10 +6443,18 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
             depth.FrontFace={D3D11_STENCIL_OP_KEEP,D3D11_STENCIL_OP_KEEP,D3D11_STENCIL_OP_KEEP,D3D11_COMPARISON_ALWAYS};
             depth.BackFace=depth.FrontFace;
         }
+        const bool useStencil=dsv && dd.StencilEnable &&
+            (refusalDraw.depthView.Format==DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+             refusalDraw.depthView.Format==DXGI_FORMAT_D24_UNORM_S8_UINT);
+        const auto readOnlyEqual=[](const D3D11_DEPTH_STENCILOP_DESC& face){
+            return face.StencilFunc==D3D11_COMPARISON_EQUAL && face.StencilFailOp==D3D11_STENCIL_OP_KEEP &&
+                face.StencilDepthFailOp==D3D11_STENCIL_OP_KEEP && face.StencilPassOp==D3D11_STENCIL_OP_KEEP;
+        };
+        const bool stencilSupported=!useStencil || (!dd.StencilWriteMask && readOnlyEqual(dd.FrontFace) && readOnlyEqual(dd.BackFace));
         if(gs || hs || ds || (topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ||
            !texture || td.SampleDesc.Count!=1 || rd.DepthBias || rd.SlopeScaledDepthBias!=0 || rd.DepthBiasClamp!=0 ||
            !rd.DepthClipEnable || rd.FillMode!=D3D11_FILL_SOLID || rd.MultisampleEnable || rd.AntialiasedLineEnable ||
-           (dsv && dd.StencilEnable)){
+           !stencilSupported){
             nativeHudRefuse(eye,sequence,4,"unsupported stage, raster or original depth/stencil contract",&refusalDraw);return;
         }
         D3D11_VIEWPORT viewport{};UINT count=1;ctx->RSGetViewports(&count,&viewport);
@@ -6481,20 +6515,25 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
             nativeHudRefuse(eye,sequence,16,"bound draw projection differs from temporal B",&refusalDraw);return;
         }
         std::string why;
-        ID3D11ShaderResourceView* sourceDepth=nullptr;
-        if(!nativeHudDepthSource(ctx,eye,dsv.Get(),dd,td.Width,td.Height,&sourceDepth,why) ||
+        ID3D11ShaderResourceView* sourceDepth=nullptr;ID3D11ShaderResourceView* sourceStencil=nullptr;
+        DXGI_FORMAT sourceDepthFormat=DXGI_FORMAT_UNKNOWN;
+        if(!nativeHudDepthSource(ctx,eye,dsv.Get(),dd,td.Width,td.Height,&sourceDepth,&sourceStencil,&sourceDepthFormat,why) ||
            !native_hud_phase::manualDepthConstants(dsv && dd.DepthEnable?dd.DepthFunc:D3D11_COMPARISON_ALWAYS,
-                true,td.Width,td.Height,originalViewport)){
-            nativeHudRefuse(eye,sequence,15,why.empty()?"source depth constants unavailable":why.c_str());return;
+                true,td.Width,td.Height,originalViewport) ||
+           (useStencil && (!sourceStencil || !native_hud_phase::manualStencilConstants(
+               dd.FrontFace.StencilFunc,stencilRef&0xffu,dd.StencilReadMask,originalViewport)))){
+            nativeHudRefuse(eye,sequence,15,why.empty()?"source depth/stencil constants unavailable":why.c_str(),&refusalDraw);return;
         }
         native_hud_phase::DrawContract contract;
         contract.verifiedVsHash=vsHash;
         contract.directVsPsSingleSampleTriangles=true;
         contract.clipWConventionConfirmed=true;contract.rawGameShadersAndOriginalViewport=true;
-        contract.originalDepthStencilTestsDisabled=!dsv || (!dd.DepthEnable && !dd.StencilEnable);
+        contract.originalDepthStencilTestsDisabled=!dsv || (!dd.DepthEnable && !useStencil);
         contract.affineRasterNoDepth=true;contract.discardInvalidSourceClip=true;
-        contract.manualDepth=true;contract.originalStencilDisabled=!dsv || !dd.StencilEnable;
-        contract.readOnlySingleSampleDepthNoBias=true;contract.depthSrvFormat=DXGI_FORMAT_R32_FLOAT;
+        contract.manualDepth=true;contract.originalStencilDisabled=!useStencil;
+        contract.readOnlySingleSampleDepthNoBias=true;contract.depthSrvFormat=sourceDepthFormat;
+        contract.manualStencil=useStencil;
+        if(useStencil){D3D11_SHADER_RESOURCE_VIEW_DESC view{};sourceStencil->GetDesc(&view);contract.stencilSrvFormat=view.Format;}
         if(vsHash==kHoloContactE){
             if(!geometry.constantWPerPrimitive){nativeHudRefuse(eye,sequence,16,"normalized HUD input layout unproved",&refusalDraw);return;}
             contract.knownVs94SavedDenominator=true;
@@ -6547,7 +6586,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
                 // and CB epoch describing the original draw throughout.
                 FlatComputeInternalScope internal;
                 landed=guarded("uiLayer.nativeHudIssue",[&]{
-                    if(!g_nativeHudBinding.save(ctx,program->vsSlot,program->psSlot,program->depthSlot))return;
+                    if(!g_nativeHudBinding.save(ctx,program->vsSlot,program->psSlot,program->depthSlot,program->stencilSlot))return;
                     vScreenVSSetShaderRaw(ctx,program->vs.Get(),nullptr,0);
                     vScreenPSSetShaderRaw(ctx,program->ps.Get(),nullptr,0);
                     ID3D11Buffer* vb=program->matrix.Get();ID3D11Buffer* pb=program->viewport.Get();
@@ -6555,6 +6594,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
                     vScreenPSSetConstantBuffersRaw(ctx,program->psSlot,1,&pb);
                     vScreenOMSetDepthStencilStateRaw(ctx,g_nativeHudNoDepth.Get(),0);
                     vScreenPSSetShaderResourcesRaw(ctx,program->depthSlot,1,&sourceDepth);
+                    if(program->stencilSlot<128)vScreenPSSetShaderResourcesRaw(ctx,program->stencilSlot,1,&sourceStencil);
                     draw(cookie);issued=true;
                 });
                 }

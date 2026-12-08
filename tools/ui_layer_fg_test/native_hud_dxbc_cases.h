@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <cstdio>
 #include <limits>
 
 namespace native_hud_dxbc_cases {
@@ -67,6 +68,12 @@ inline hud::DrawContract depthFacts() {
     contract.depthSrvFormat = DXGI_FORMAT_R32_FLOAT;
     return contract;
 }
+inline hud::DrawContract stencilFacts(uint32_t depthFormat=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                                      uint32_t stencilFormat=DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) {
+    auto contract=depthFacts();contract.originalStencilDisabled=false;contract.manualStencil=true;
+    contract.depthSrvFormat=depthFormat;contract.stencilSrvFormat=stencilFormat;
+    return contract;
+}
 inline hud::Pair patch(Checks& check, const std::vector<BYTE>& vs, const std::vector<BYTE>& ps,
                        const hud::DrawContract& contract) {
     hud::Pair result; std::string reason;
@@ -77,12 +84,14 @@ inline hud::Pair patch(Checks& check, const std::vector<BYTE>& vs, const std::ve
 inline void refuses(Checks& check, const std::vector<BYTE>& vs, const std::vector<BYTE>& ps,
                     const hud::DrawContract& contract, const char* fragment) {
     hud::Pair result; result.vs = {1}; result.ps = {2}; result.vsCb = 7; result.psDepthSrv = 8;
-    result.psCbRows = 3; result.metricRecipeHash = 1; std::string reason;
+    result.psCbRows = 3; result.metricRecipeHash = 1; result.psStencilSrv = 9; std::string reason;
     check(!hud::patchPair(vs.data(),vs.size(),ps.data(),ps.size(),contract,result,reason),"native HUD cases: unsafe pair refused");
     check(result.vs.empty() && result.ps.empty() && result.vsCb == ~0u && result.psCb == ~0u &&
-          result.varying == ~0u && result.psDepthSrv == ~0u && result.psCbRows == 0 && result.metricRecipeHash == 0,
+          result.varying == ~0u && result.psDepthSrv == ~0u && result.psStencilSrv == ~0u && result.psCbRows == 0 && result.metricRecipeHash == 0,
           "native HUD cases: refusal clears all bytecode and metadata");
-    check(reason.find(fragment) != std::string::npos,"native HUD cases: specific refusal reason");
+    if(reason.find(fragment)==std::string::npos)
+        throw std::runtime_error(std::string("native HUD cases: expected refusal ")+fragment+"; got "+reason);
+    check(true,"native HUD cases: specific refusal reason");
 }
 inline Words program(const std::vector<BYTE>& bytes, bool vertex) {
     const auto chunks = dc::parseContainer(bytes.data(),bytes.size(),vertex ? 0x10050u : 0x50u);
@@ -141,6 +150,19 @@ inline unsigned runCpu() {
         "Texture2D t:register(t0);SamplerState s:register(s0);cbuffer C:register(b0){float4 gain;}"
         "float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{"
         "float4 c=t.SampleLevel(s,uv,0);clip(c.a-.2);return c*gain+float4(p.xy*.001,p.z,p.w);}","ps_5_0");
+    // Regression first: the live D32F+S8 read-only source was rejected wholesale.
+    const auto stencilPair=patch(check,vs,ps,stencilFacts());
+    check(stencilPair.psDepthSrv==1 && stencilPair.psStencilSrv==2 && stencilPair.psCbRows==4,
+          "native HUD cases: stencil uses separate shader-free SRV and fourth constant row");
+    // D24 hardware quantizes incoming depth; comparing unquantized float Z
+    // with its normalized stored value does not reproduce that comparison.
+    refuses(check,vs,ps,stencilFacts(DXGI_FORMAT_R24_UNORM_X8_TYPELESS,DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+            "unsupported depth SRV format");
+    auto d24Depth=depthFacts();d24Depth.depthSrvFormat=DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    refuses(check,vs,ps,d24Depth,"unsupported depth SRV format");
+    auto packedDepth=depthFacts();packedDepth.depthSrvFormat=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    check(patch(check,vs,ps,packedDepth).psStencilSrv==~0u,
+          "native HUD cases: packed D32F depth needs no stencil SRV when disabled");
     const auto pair = patch(check,vs,ps,depthFacts());
     check(pair.vsCb == 1 && pair.psCb == 1 && pair.psDepthSrv == 1 && pair.psCbRows == 3,
           "native HUD cases: occupied CB/SRV slots are skipped");
@@ -167,6 +189,27 @@ inline unsigned runCpu() {
         cursor+=in.length;
     }
     check(cursor==changed.size(),"native HUD cases: original body ends at expected RET");
+    const auto stenciled=program(stencilPair.ps,false);
+    Words stencilSuffix;hud::detail::depthEpilogue(stencilSuffix,original.temps,stencilPair.psCb,stencilPair.psDepthSrv);
+    hud::detail::stencilEpilogue(stencilSuffix,original.temps,stencilPair.psCb,stencilPair.psStencilSrv);
+    cursor=stenciled.size()-(original.t.size()-original.firstExec+returns*stencilSuffix.size());
+    for(const auto& in:original.body) {
+        if(in.opcode==62) {
+            check(std::equal(stencilSuffix.begin(),stencilSuffix.end(),stenciled.begin()+cursor),
+                  "native HUD cases: both source tests precede every original PS return");
+            cursor+=stencilSuffix.size();
+        }
+        Words expected(original.t.begin()+in.at,original.t.begin()+in.at+in.length);
+        for(size_t at:in.operand)if(operands::typeOf(original.t[at])==1 &&
+            original.t[operands::indexWordAt(original.t,at)]==original.position) {
+            expected[at-in.at]&=~(255u<<12);
+            expected[operands::indexWordAt(original.t,at)-in.at]=original.temps;
+        }
+        check(std::equal(expected.begin(),expected.end(),stenciled.begin()+cursor),
+              "native HUD cases: stencil preserves original sample discard material and color words");
+        cursor+=in.length;
+    }
+    check(cursor==stenciled.size(),"native HUD cases: stencil original body ends at expected RET");
     // Unit-test the normalized-mode PS emitter with a synthetic program. This
     // does not bypass public identity admission or embed the game shader.
     auto normalized=depthFacts();normalized.knownVs94SavedDenominator=true;
@@ -200,8 +243,18 @@ inline unsigned runCpu() {
     refuses(check,vs,ps,contract,"stencil disabled");
     contract = depthFacts(); contract.readOnlySingleSampleDepthNoBias = false;
     refuses(check,vs,ps,contract,"single sample");
-    contract = depthFacts(); contract.depthSrvFormat = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    contract = depthFacts(); contract.depthSrvFormat = DXGI_FORMAT_D32_FLOAT;
     refuses(check,vs,ps,contract,"unsupported depth SRV format");
+    contract=stencilFacts();contract.manualDepth=false;
+    refuses(check,vs,ps,contract,"manual source-pixel");
+    contract=stencilFacts();contract.originalStencilDisabled=true;
+    refuses(check,vs,ps,contract,"active read-only EQUAL/KEEP");
+    contract=stencilFacts();contract.stencilSrvFormat=DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    refuses(check,vs,ps,contract,"format pair");
+    contract=stencilFacts();contract.depthSrvFormat=DXGI_FORMAT_R32_FLOAT;
+    refuses(check,vs,ps,contract,"format pair");
+    contract=stencilFacts();contract.readOnlySingleSampleDepthNoBias=false;
+    refuses(check,vs,ps,contract,"single sample");
     contract = facts(); contract.originalDepthStencilTestsDisabled = false;
     refuses(check,vs,ps,contract,"manual source-pixel");
     contract = facts(); contract.rawGameShadersAndOriginalViewport = false;
@@ -380,6 +433,17 @@ inline unsigned runCpu() {
           "native HUD cases: original viewport equations");
     check(!hud::manualDepthConstants(0,true,32,24,constants) && constants.depthTest[1] == 0,
           "native HUD cases: invalid depth comparison clears row");
+    check(sizeof(constants)==64 && hud::manualStencilConstants(3,0x41,0x80,constants) &&
+          constants.stencilTest[0]==3 && constants.stencilTest[1]==0x41 &&
+          constants.stencilTest[2]==0x80 && constants.stencilTest[3]==1,
+          "native HUD cases: exact uint stencil reference and read mask packed");
+    for(uint32_t function:{0u,1u,2u,4u,5u,6u,7u,8u,9u}) {
+        check(!hud::manualStencilConstants(function,0,0x80,constants) && constants.stencilTest[3]==0,
+              "native HUD cases: non-EQUAL stencil comparison refuses and disables stale row");
+    }
+    check(!hud::manualStencilConstants(3,256,0x80,constants) &&
+          !hud::manualStencilConstants(3,0,256,constants),"native HUD cases: stencil reference and mask are eight-bit");
+    check(hud::manualStencilConstants(3,255,0,constants),"native HUD cases: zero read mask is valid EQUAL");
     check(!hud::viewportConstants(0,0,0,1,0,1,constants) && constants.scale[0] == 0,
           "native HUD cases: invalid viewport clears constants");
     return check.count;
@@ -391,6 +455,189 @@ inline bool comparison(unsigned function, float a, float b) {
     case 5:return a>b; case 6:return a!=b; case 7:return a>=b; case 8:return true;
     default:throw std::runtime_error("native HUD cases: invalid comparison oracle");
     }
+}
+
+
+// Native D32F/S8 depth/stencil, with an independent original-pixel bitmask
+// oracle. The phase matrix only translates X; the oracle projects each vertex
+// and derives barycentric source positions without production mapping helpers.
+inline unsigned runStencilGpu(ID3D11Device* device, ID3D11DeviceContext* context) {
+    Checks check;context->ClearState();
+    constexpr unsigned width=32,height=24;
+    const auto originalVs=compile(check,
+        "struct O{float4 p:SV_Position;float2 uv:TEXCOORD0;};"
+        "O main(float4 p:POSITION,float2 uv:TEXCOORD0){O o;o.p=p;o.uv=uv;return o;}","vs_5_0");
+    const auto originalPs=compile(check,
+        "Texture2D<float4> a:register(t0);Texture2D<float4> b:register(t2);"
+        "struct O{float4 p:SV_Target0;float4 m:SV_Target1;};"
+        "O main(float4 p:SV_Position,float2 uv:TEXCOORD0){clip(uv.x-.08);O o;o.p=p;"
+        "o.m=float4(uv,p.z,1)+a.Load(int3(0,0,0))+b.Load(int3(0,0,0));"
+        "[branch]if(uv.x>.55){o.m.z+=.25;return o;}return o;}","ps_5_0");
+    const D3D11_INPUT_ELEMENT_DESC elements[]={
+        {"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
+        {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,16,D3D11_INPUT_PER_VERTEX_DATA,0}};
+    ComPtr<ID3D11InputLayout> layout;
+    check.hr(device->CreateInputLayout(elements,2,originalVs.data(),originalVs.size(),&layout),"stencil: layout");
+    auto makeBuffer=[&](UINT size,UINT flags){
+        D3D11_BUFFER_DESC desc{};desc.ByteWidth=size;desc.BindFlags=flags;
+        ComPtr<ID3D11Buffer> value;check.hr(device->CreateBuffer(&desc,nullptr,&value),"stencil: buffer");return value;
+    };
+    struct Vertex {float clip[4],uv[2];};
+    const Vertex vertices[]={{{-.875f,-.875f,.5f,1},{0,0}},
+                             {{-1.75f,1.75f,1,2},{0,1}},
+                             {{1.3125f,-1.3125f,.75f,1.5f},{1,0}}};
+    auto vb=makeBuffer(sizeof(vertices),D3D11_BIND_VERTEX_BUFFER);
+    auto matrixCb=makeBuffer(sizeof(hud::MatrixConstants),D3D11_BIND_CONSTANT_BUFFER);
+    auto viewportCb=makeBuffer(sizeof(hud::ViewportConstants),D3D11_BIND_CONSTANT_BUFFER);
+    context->UpdateSubresource(vb.Get(),0,nullptr,vertices,0,0);
+    D3D11_TEXTURE2D_DESC desc{};desc.Width=width;desc.Height=height;
+    desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+    desc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> output[2],staging[2];ComPtr<ID3D11RenderTargetView> targets[2];
+    for(unsigned i=0;i<2;++i){
+        check.hr(device->CreateTexture2D(&desc,nullptr,&output[i]),"stencil: output");
+        check.hr(device->CreateRenderTargetView(output[i].Get(),nullptr,&targets[i]),"stencil: RTV");
+        auto stage=desc;stage.BindFlags=0;stage.Usage=D3D11_USAGE_STAGING;stage.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        check.hr(device->CreateTexture2D(&stage,nullptr,&staging[i]),"stencil: output staging");
+    }
+    const Pixel materialPixels[2]={{.0625f,.125f,.25f,.5f},{.125f,.0625f,.5f,.25f}};
+    ComPtr<ID3D11Texture2D> materials[2];ComPtr<ID3D11ShaderResourceView> materialViews[2];
+    for(unsigned i=0;i<2;++i){
+        auto texture=desc;texture.Width=texture.Height=1;texture.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{&materialPixels[i],sizeof(Pixel),0};
+        check.hr(device->CreateTexture2D(&texture,&data,&materials[i]),"stencil: material texture");
+        check.hr(device->CreateShaderResourceView(materials[i].Get(),nullptr,&materialViews[i]),"stencil: material SRV");
+    }
+    D3D11_RASTERIZER_DESC rasterDesc{};rasterDesc.FillMode=D3D11_FILL_SOLID;
+    rasterDesc.CullMode=D3D11_CULL_NONE;rasterDesc.DepthClipEnable=TRUE;
+    ComPtr<ID3D11RasterizerState> raster;
+    check.hr(device->CreateRasterizerState(&rasterDesc,&raster),"stencil: raster");
+    D3D11_DEPTH_STENCIL_DESC disabledDesc{};ComPtr<ID3D11DepthStencilState> disabled;
+    check.hr(device->CreateDepthStencilState(&disabledDesc,&disabled),"stencil: phase depth/stencil disabled");
+    unsigned visible=0,hidden=0,depthOff=0,sourcePixelDifferences=0;
+    {
+        const DXGI_FORMAT resourceFormat=DXGI_FORMAT_R32G8X24_TYPELESS;
+        const DXGI_FORMAT depthFormat=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        const DXGI_FORMAT stencilFormat=DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+        struct Depth32 {float depth;uint32_t stencil;};
+        std::array<Depth32,width*height> data32{};
+        std::array<uint32_t,width*height> sourceStencil{};std::array<float,width*height> sourceDepth{};
+        for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+            const unsigned i=y*width+x;
+            const uint32_t bit=((x/5+y/7)&1)?0x80u:0u;
+            sourceStencil[i]=bit|((x+3*y)&0x7fu);
+            const float depth=(x%3==0)?.75f:.25f;
+            sourceDepth[i]=depth;
+            data32[i]={depth,sourceStencil[i]};
+        }
+        auto sourceDesc=desc;sourceDesc.Format=resourceFormat;
+        sourceDesc.BindFlags=D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial{data32.data(),width*sizeof(Depth32),0};
+        ComPtr<ID3D11Texture2D> source,sourceStaging;
+        check.hr(device->CreateTexture2D(&sourceDesc,&initial,&source),"stencil: exact source DS family");
+        auto readDesc=sourceDesc;readDesc.BindFlags=0;readDesc.Usage=D3D11_USAGE_STAGING;readDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        check.hr(device->CreateTexture2D(&readDesc,nullptr,&sourceStaging),"stencil: source staging");
+        D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};viewDesc.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+        viewDesc.Texture2D.MipLevels=1;viewDesc.Format=depthFormat;
+        ComPtr<ID3D11ShaderResourceView> depthView,stencilView;
+        check.hr(device->CreateShaderResourceView(source.Get(),&viewDesc,&depthView),"stencil: float R depth view");
+        viewDesc.Format=stencilFormat;
+        check.hr(device->CreateShaderResourceView(source.Get(),&viewDesc,&stencilView),"stencil: uint G stencil view");
+        const auto pair=patch(check,originalVs,originalPs,stencilFacts(depthFormat,stencilFormat));
+        check(pair.psDepthSrv==1 && pair.psStencilSrv==3 && pair.psCbRows==4,
+              "stencil: occupied material SRVs skipped and depth/stencil distinct");
+        ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> ps;
+        check.hr(device->CreateVertexShader(pair.vs.data(),pair.vs.size(),nullptr,&vs),"stencil: patched VS");
+        check.hr(device->CreatePixelShader(pair.ps.data(),pair.ps.size(),nullptr,&ps),"stencil: patched PS");
+        context->IASetInputLayout(layout.Get());UINT stride=sizeof(Vertex),offset=0;ID3D11Buffer* vertex=vb.Get();
+        context->IASetVertexBuffers(0,1,&vertex,&stride,&offset);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->RSSetState(raster.Get());context->OMSetDepthStencilState(disabled.Get(),0);
+        const D3D11_VIEWPORT viewport{0,0,float(width),float(height),0,1};context->RSSetViewports(1,&viewport);
+        context->VSSetShader(vs.Get(),nullptr,0);context->PSSetShader(ps.Get(),nullptr,0);
+        ID3D11ShaderResourceView* materialSrvs[]={materialViews[0].Get(),nullptr,materialViews[1].Get()};
+        context->PSSetShaderResources(0,3,materialSrvs);
+        ID3D11ShaderResourceView* srv=depthView.Get();context->PSSetShaderResources(pair.psDepthSrv,1,&srv);
+        srv=stencilView.Get();context->PSSetShaderResources(pair.psStencilSrv,1,&srv);
+        ID3D11Buffer* cb=matrixCb.Get();context->VSSetConstantBuffers(pair.vsCb,1,&cb);
+        cb=viewportCb.Get();context->PSSetConstantBuffers(pair.psCb,1,&cb);
+        ID3D11RenderTargetView* rt[]={targets[0].Get(),targets[1].Get()};context->OMSetRenderTargets(2,rt,nullptr);
+        for(unsigned multiplier:{2u,3u})for(unsigned phase=0;phase<multiplier;++phase)
+        for(bool depthEnabled:{false,true})for(uint32_t mask:{0u,0x80u,0xffu})for(uint32_t reference:{0u,0x41u,0x80u}) {
+            const float fraction=phase?float(phase)/multiplier:1.f;
+            const float shift=.625f*(1-fraction);
+            const hud::MatrixConstants matrix{{{1,0,shift,0},{0,1,0,0},{0,0,0,0},{0,0,0,1}}};
+            hud::ViewportConstants constants;
+            check(hud::viewportConstants(0,0,float(width),float(height),0,1,constants) &&
+                  hud::manualDepthConstants(7,depthEnabled,width,height,constants) &&
+                  hud::manualStencilConstants(3,reference,mask,constants),"stencil: EQUAL/GREATER_EQUAL constants");
+            context->UpdateSubresource(matrixCb.Get(),0,nullptr,&matrix,0,0);
+            context->UpdateSubresource(viewportCb.Get(),0,nullptr,&constants,0,0);
+            const float clear[4]={-99,-99,-99,-99};for(auto& target:targets)context->ClearRenderTargetView(target.Get(),clear);
+            context->Draw(3,0);
+            std::array<std::vector<Pixel>,2> image;
+            for(unsigned c=0;c<2;++c){
+                context->CopyResource(staging[c].Get(),output[c].Get());D3D11_MAPPED_SUBRESOURCE read{};
+                check.hr(context->Map(staging[c].Get(),0,D3D11_MAP_READ,0,&read),"stencil: phase output readback");
+                image[c].resize(width*height);
+                for(unsigned y=0;y<height;++y)std::memcpy(image[c].data()+y*width,static_cast<const BYTE*>(read.pData)+y*read.RowPitch,width*sizeof(Pixel));
+                context->Unmap(staging[c].Get(),0);
+            }
+            double x[3]{},y[3]{};
+            for(unsigned i=0;i<3;++i){
+                x[i]=std::round(((vertices[i].clip[0]+shift)/vertices[i].clip[3]*.5+.5)*width*256)/256;
+                y[i]=std::round((.5-vertices[i].clip[1]/vertices[i].clip[3]*.5)*height*256)/256;
+            }
+            const double det=(y[1]-y[2])*(x[0]-x[2])+(x[2]-x[1])*(y[0]-y[2]);
+            for(unsigned py=0;py<height;++py)for(unsigned px=0;px<width;++px){
+                const double cx=px+.5,cy=py+.5;
+                double weights[3]={((y[1]-y[2])*(cx-x[2])+(x[2]-x[1])*(cy-y[2]))/det,
+                    ((y[2]-y[0])*(cx-x[2])+(x[0]-x[2])*(cy-y[2]))/det,0};
+                weights[2]=1-weights[0]-weights[1];
+                if(weights[0]<.025 || weights[1]<.025 || weights[2]<.025)continue;
+                double total=0;for(unsigned i=0;i<3;++i){weights[i]/=vertices[i].clip[3];total+=weights[i];}
+                double original[4]{},uv[2]{};
+                for(unsigned i=0;i<3;++i){for(unsigned c=0;c<4;++c)original[c]+=weights[i]/total*vertices[i].clip[c];
+                    for(unsigned c=0;c<2;++c)uv[c]+=weights[i]/total*vertices[i].uv[c];}
+                const double sourceX=(original[0]/original[3]*.5+.5)*width;
+                const double sourceY=(.5-original[1]/original[3]*.5)*height;
+                if(sourceX<0 || sourceY<0 || sourceX>=width || sourceY>=height ||
+                   std::fabs(sourceX-std::round(sourceX))<.003 || std::fabs(sourceY-std::round(sourceY))<.003 ||
+                   std::fabs(uv[0]-.08)<.002 || std::fabs(uv[0]-.55)<.002)continue;
+                const unsigned sourceIndex=unsigned(sourceY)*width+unsigned(sourceX);
+                const bool stencilPass=(sourceStencil[sourceIndex]&mask)==(reference&mask);
+                const bool pass=stencilPass && (!depthEnabled || .5f>=sourceDepth[sourceIndex]) && uv[0]>=.08;
+                const bool actual=image[0][py*width+px][0]!=-99;
+                check(actual==pass,"stencil: independent original-B mask/depth coverage");
+                if(!depthEnabled)++depthOff;
+                if(mask==0x80 && phase && ((sourceStencil[py*width+px]&mask)==(reference&mask))!=stencilPass)++sourcePixelDifferences;
+                if(!pass){++hidden;check(image[1][py*width+px][0]==-99,"stencil: reject kills every MRT");continue;}
+                ++visible;
+                const double expected[4]={sourceX,sourceY,.5,original[3]};
+                for(unsigned c=0;c<4;++c)check(std::fabs(image[0][py*width+px][c]-expected[c])<.002,
+                    "stencil: original source clip and depth preserved");
+                const double material[4]={uv[0]+.1875,uv[1]+.1875,.5+.75+(uv[0]>.55?.25:0),1.75};
+                for(unsigned c=0;c<4;++c)check(std::fabs(image[1][py*width+px][c]-material[c])<.002,
+                    "stencil: original material sampling and interpolation preserved");
+            }
+        }
+        // Reading source after all phases proves the source depth AND stencil
+        // remained unchanged, including low bits ignored by the read mask.
+        ID3D11ShaderResourceView* none[4]{};context->PSSetShaderResources(0,4,none);
+        context->CopyResource(sourceStaging.Get(),source.Get());D3D11_MAPPED_SUBRESOURCE read{};
+        check.hr(context->Map(sourceStaging.Get(),0,D3D11_MAP_READ,0,&read),"stencil: source immutability readback");
+        for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+            const auto* row=static_cast<const BYTE*>(read.pData)+y*read.RowPitch;
+            Depth32 value{};std::memcpy(&value,row+x*sizeof(value),sizeof(value));
+            check(value.depth==data32[y*width+x].depth && (value.stencil&255)==sourceStencil[y*width+x],
+                  "stencil: D32F/S8 source unchanged");
+        }
+        context->Unmap(sourceStaging.Get(),0);
+    }
+    check(visible>100 && hidden>100 && depthOff>100 && sourcePixelDifferences>100,
+          "stencil: visible hidden depth-disabled and moved-source cases executed");
+    std::printf("native HUD stencil: checks=%u visible=%u hidden=%u depth_off=%u source_pixel_counterexamples=%u\n",
+                check.count,visible,hidden,depthOff,sourcePixelDifferences);
+    context->ClearState();return check.count;
 }
 
 // The fixture owner supplies its WARP device/context. This function never creates
@@ -600,6 +847,6 @@ inline unsigned runGpu(ID3D11Device* device, ID3D11DeviceContext* context) {
         check(result==constantExpected,"native HUD cases: zero-input shader preserves exact constant pixel");
     }
     check(rawConventionControls>16,"native HUD cases: unequal-W native controls distinguish W from reciprocal");
-    context->ClearState();return check.count;
+    context->ClearState();check.count+=runStencilGpu(device,context);return check.count;
 }
 } // namespace native_hud_dxbc_cases
