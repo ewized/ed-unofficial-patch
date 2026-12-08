@@ -36,10 +36,12 @@ all-UI coverage claim follows from the supported shader pairs.
 
 The `dca4111b2` cockpit capture proves that the first-world-draw latch selects
 camera rows different from the HUD's, with identical selected rows for both
-eyes. The candidate checks the advertised eye projection and retries later
-draws without replacing legacy provenance. Its live result is pending. A888
-still needs its own proven camera basis. Forced 2x is valid, but the latest
-installed run has no complete source or generated pair.
+eyes. Build `ecd984351` checks the advertised eye projection and retries later
+draws without replacing legacy provenance, but still generates no frames.
+Read-only inspection of its exact loaded code and camera state found both
+eyes' current and previous native samples invalid, with completed capture
+attempts. Bounded rejection diagnostics now record the already-read matrices
+and expected frustum. A888 still needs its own proven camera basis.
 
 The separate world-quality fixture passes 2x but fails 3x: two one-pixel
 texture registration cases and one anchor at 451 pixels outside the unchanged
@@ -50,8 +52,6 @@ the residual to the existing world-generation path without establishing a
 vendor root cause or qualifying the failed 3x fixture. No oracle or tolerance
 is relaxed.
 
-There is no passing full 3x world-quality claim.
-
 The canonical key is now `fix.nvidia_frame_generation`, with no old-key alias.
 Development configs using the old key need the same rename, preserving its
 value and all other settings. The earlier history, head-motion and
@@ -61,6 +61,22 @@ limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
+- December 8 `ecd984351` cockpit test: requested 2x, active 0, and no source
+  or generated pairs. The HUD refusal is `world_camera_pair`. Read-only
+  process inspection matched the loaded function bytes to the exact DLL and
+  derived state addresses from that build's COFF relocations. Current and
+  previous samples are invalid for both eyes; stable completed attempts at
+  frame 26449, sequence 24365 have `attempted=true`. Ruled out: a delay joining
+  two accepted samples. The current CPU shadow is invalid, so its remaining
+  storage bytes were not used as camera evidence. The once-per-reason
+  `scene_projection` line cannot identify every later rejection.
+- The original EB5234 world VS reads CB1[270..273] for projection and
+  subtracts CB1[275] from its world position. It never reads CB1[233..235].
+  The E904 dust VS instead projects its expanded position with CB0[4..7].
+  Ruled out: treating row 233 as universally authoritative merely because
+  the world shader binds the same constant-buffer object. Actual rejected
+  matrices and each shader's coordinate convention must establish a camera
+  before changing the current qualification checks.
 - December 8 `dca4111b2` cockpit capture: all 12 selected world cameras equal
   the opposite eye's selected camera exactly. Their rotation differs from the
   directly read HUD camera by 0.05 to 179.23 degrees; several consecutive world

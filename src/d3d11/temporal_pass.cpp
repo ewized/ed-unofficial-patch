@@ -5,6 +5,7 @@
 #include "scene_projection_capture.h"
 #include "native_hud_camera.h"
 #include "native_hud_projection_gpu.h"
+#include "glitch_frame.h"
 #include "vr_camera_census.h"
 #include "temporal_history.h"
 #include "flat_stationary_camera_capture.h"   // mapCameraChanges, mapCameraAnyOpen: the map camera's pose is the map frames' stillness signal
@@ -6530,6 +6531,77 @@ void temporalPassNoteFirstEyeDraw(ID3D11DeviceContext* ctx) {
     }
 }
 
+namespace {
+// Diagnostic only: the caller already completed the original-buffer read and
+// revision/source checks. Never reread GPU data or change capture eligibility.
+void nativeHudWorldCandidateProbe(unsigned eye,uint64_t vertexShader,
+    const native_hud_phase::Source& source,const native_hud_projection::Reader::Snapshot& captured,
+    const openxr::RawFov& expected,const native_hud_constants::Revision& before,
+    const native_hud_constants::Revision& after,bool revisionKnown,const D3D11_VIEWPORT& viewport,
+    const camtag::Target& target,uint32_t rtvGeneration,uint32_t dsvGeneration,
+    native_hud_camera::CandidateRefusal reason) {
+    struct Quota { uint64_t shader=0,lastMs=0;unsigned samples=0; };
+    static Quota quotas[2][5]{};
+    static unsigned samples=0;
+    if(samples>=20 || eye>1 || !journalGameplay() || !glitchFrameIsSceneDraw(vertexShader))return;
+    Quota* quota=nullptr;
+    for(auto& slot:quotas[eye])if(slot.shader==vertexShader){quota=&slot;break;}
+    if(!quota)for(auto& slot:quotas[eye])if(!slot.shader){quota=&slot;break;}
+    if(!quota || quota->samples>=2)return;
+    const uint64_t now=GetTickCount64();
+    if(quota->samples && now-quota->lastMs<2000)return;
+    quota->shader=vertexShader;quota->lastMs=now;++quota->samples;
+    const unsigned sample=++samples;
+    const auto& current=g_rigidDraw[eye].nativeHud;
+    const auto& previous=g_prevRigidDraw[eye].nativeHud;
+    Log::get().note("native HUD world candidate: sample=%u reason=%s eye=%u vs=%016llX sequence=%llu previous_sequence=%llu native_sequence=%llu owner_frame=%u draw=%u",
+        sample,native_hud_camera::candidateRefusalName(reason),eye,static_cast<unsigned long long>(vertexShader),
+        static_cast<unsigned long long>(source.current.sequence),static_cast<unsigned long long>(source.previous.sequence),
+        static_cast<unsigned long long>(nativeTemporalFrameSequence()),g_rowsFrame,detail::g_cameraDrawCount);
+    Log::get().note("native HUD world source: sample=%u generation=%llu reference=%llu config=%llu history=%llu previous_generation=%llu previous_reference=%llu previous_config=%llu temporal_sequence=%llu temporal_generation=%llu temporal_reference=%llu",
+        sample,static_cast<unsigned long long>(source.current.generation),static_cast<unsigned long long>(source.current.referenceGeneration),
+        static_cast<unsigned long long>(source.current.configGeneration),static_cast<unsigned long long>(source.historyGeneration),
+        static_cast<unsigned long long>(source.previous.generation),static_cast<unsigned long long>(source.previous.referenceGeneration),
+        static_cast<unsigned long long>(source.previous.configGeneration),static_cast<unsigned long long>(source.temporalCurrent.sequence),
+        static_cast<unsigned long long>(source.temporalCurrent.generation),static_cast<unsigned long long>(source.temporalCurrent.referenceGeneration));
+    Log::get().note("native HUD world binding: sample=%u scene_buffer=%p scene_first=%u scene_count=%u draw_buffer=%p draw_first=%u draw_count=%u cpu_mirror=%u has_rebase=%u rtv=%p dsv=%p rtv_generation=%u dsv_generation=%u target=%ux%u target_format=%u target_src=%u colours=%u viewport=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g)",
+        sample,static_cast<const void*>(captured.sceneBuffer.Get()),captured.sceneFirst,captured.sceneCount,
+        static_cast<const void*>(captured.drawBuffer.Get()),captured.drawFirst,captured.drawCount,unsigned(captured.cpuMirror),unsigned(captured.hasRebase),
+        bindingGet(BindSlot::Rtv0),bindingGet(BindSlot::Dsv0),rtvGeneration,dsvGeneration,
+        unsigned(target.w),unsigned(target.h),unsigned(target.fmt),unsigned(target.src),unsigned(target.colours),
+        double(viewport.TopLeftX),double(viewport.TopLeftY),double(viewport.Width),double(viewport.Height),
+        double(viewport.MinDepth),double(viewport.MaxDepth));
+    Log::get().note("native HUD world revision: sample=%u known=%u before_identity=%llu before_write=%llu before_epoch=%llu after_identity=%llu after_write=%llu after_epoch=%llu",
+        sample,unsigned(revisionKnown),static_cast<unsigned long long>(before.identityGeneration),
+        static_cast<unsigned long long>(before.writeGeneration),static_cast<unsigned long long>(before.bankEpoch),
+        static_cast<unsigned long long>(after.identityGeneration),static_cast<unsigned long long>(after.writeGeneration),
+        static_cast<unsigned long long>(after.bankEpoch));
+    Log::get().note("native HUD world pair: sample=%u current_valid=%u current_frame=%u current_sequence=%llu current_generation=%llu current_reference=%llu current_vs=%016llX previous_valid=%u previous_frame=%u previous_sequence=%llu previous_generation=%llu previous_reference=%llu previous_vs=%016llX legacy_frame=%u legacy_seen=%u",
+        sample,unsigned(current.valid),current.sceneFrame,static_cast<unsigned long long>(current.sequence),
+        static_cast<unsigned long long>(current.generation),static_cast<unsigned long long>(current.referenceGeneration),
+        static_cast<unsigned long long>(current.vertexShader),unsigned(previous.valid),previous.sceneFrame,
+        static_cast<unsigned long long>(previous.sequence),static_cast<unsigned long long>(previous.generation),
+        static_cast<unsigned long long>(previous.referenceGeneration),static_cast<unsigned long long>(previous.vertexShader),
+        g_rigidDraw[eye].frame,unsigned(g_rigidDraw[eye].seen));
+    const auto rows=[&](const char* field,const float* values,unsigned count) {
+        char text[640]{};size_t used=0;
+        for(unsigned i=0;i<count;++i){
+            const int n=std::snprintf(text+used,sizeof(text)-used,"%s%.9g",i?",":"",double(values[i]));
+            if(n>0)used+=std::min(size_t(n),sizeof(text)-used-1);
+        }
+        Log::get().note("native HUD world values: sample=%u field=%s values=(%s)",sample,field,text);
+    };
+    const float tangents[]={expected.left,expected.right,expected.top,expected.bottom};
+    rows("captured_view",captured.scene.view,12);
+    rows("captured_clip",captured.scene.clip,16);
+    rows("expected_fov",tangents,4);
+    if(captured.hasRebase) {
+        rows("cb1_241_position",captured.scenePosition,4);
+        rows("cb1_275_rebase",captured.rebase,4);
+    }
+}
+} // namespace
+
 bool temporalPassWantsRigidDraw(int eye) {
     if (!temporalPassRigidDrawMayWant(eye)) return false;
     return !g_rigidDraw[eye].seen || g_rigidDraw[eye].frame != g_rowsFrame;
@@ -6630,7 +6702,8 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
             attempt.configGeneration=source.current.configGeneration;attempt.historyGeneration=source.historyGeneration;
             attempt.rtvGeneration=rtvGeneration;attempt.dsvGeneration=dsvGeneration;attempt.vertexShader=vertexShaderHash;
             attempt.revision=revision;attempt.expected=expected;attempt.viewport=viewport;
-            if(!g_nativeHudCameraReader.read(ctx,1,270,captured) || captured.sceneBuffer!=attempt.buffer ||
+            const bool includeRebase=captured.sceneCount>=276 && uint64_t(captured.sceneFirst)+276<=desc.ByteWidth/16;
+            if(!g_nativeHudCameraReader.read(ctx,1,270,captured,includeRebase) || captured.sceneBuffer!=attempt.buffer ||
                captured.sceneFirst!=attempt.first || captured.sceneCount!=attempt.count)return;
             native_hud_constants::Revision after{};
             if(revisionKnown && (!native_hud_constants::revision(ctx,captured.sceneBuffer.Get(),after) ||
@@ -6640,7 +6713,11 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
             if(nativeTemporalFrameSequence()!=sequence)return;
             reason=native_hud_camera::captureProjection(captured.scene,expected);
             attempt.attempted=revisionKnown;
-            if(reason!=native_hud_camera::CandidateRefusal::None)return;
+            if(reason!=native_hud_camera::CandidateRefusal::None) {
+                nativeHudWorldCandidateProbe(unsigned(eye),vertexShaderHash,source,captured,expected,revision,after,
+                    revisionKnown,viewport,target,rtvGeneration,dsvGeneration,reason);
+                return;
+            }
             auto& camera=g_rigidDraw[eye].nativeHud;
             std::memcpy(camera.rows,captured.scene.view,sizeof(camera.rows));
             camera.sequence=sequence;camera.generation=source.current.generation;
