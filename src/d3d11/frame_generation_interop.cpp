@@ -258,7 +258,7 @@ bool FrameGenerationInterop::capture(ID3D11DeviceContext* context, std::uint64_t
         return impl_->reject(FrameGenerationInteropFailure::InvalidSequence);
     D3D11_TEXTURE2D_DESC desc{}; source->GetDesc(&desc);
     const bool guide = role == FrameGenerationPlane::Depth || role == FrameGenerationPlane::Motion;
-    const bool hud = role == FrameGenerationPlane::UiColorTransmittance || role == FrameGenerationPlane::UiMultiply;
+    const bool hud = unsigned(role) >= unsigned(FrameGenerationPlane::UiColorTransmittance);
     const auto& config = impl_->config;
     const bool valid = hud
         ? uiLayerFgSupportedSize(config.colorWidth, config.colorHeight, desc.Width, desc.Height) &&

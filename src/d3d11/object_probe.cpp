@@ -803,7 +803,8 @@ void ledgerNoteDraw(ID3D11DeviceContext* ctx, char kind, uint32_t count, uint32_
     if(dsv)depthProbeSceneEyeOf(dsv,&candidateEye,nullptr);
     int menuEye=candidateEye;
     uint32_t menuEyeSource=menuEye>=0?1u:0u;
-    if(menuEye<0 && rtv && g_lateMenuSnapshot.wants(frame,d.vs)) {
+    const bool watchedHud=EyeDrawSnapshot::watchedHud(d.vs);
+    if(menuEye<0 && rtv && (g_lateMenuSnapshot.wants(frame,d.vs) || watchedHud)) {
         Microsoft::WRL::ComPtr<ID3D11Resource> menuTarget;rtv->GetResource(&menuTarget);
         menuEye=uiDepthEyeOfTargetReadOnly(menuTarget.Get());
         if(menuEye>=0)menuEyeSource=2; // this frame's already registered target; observer never registers
@@ -824,10 +825,6 @@ void ledgerNoteDraw(ID3D11DeviceContext* ctx, char kind, uint32_t count, uint32_
         g_tonemapSnapshot.captureRequested(ctx,g_ledgerFrame0,g_ledgerLastFrame,frame,
                                  static_cast<uint32_t>(g_ledgerDraws[frame-g_ledgerFrame0].size()),
                                  d.vs,bindingShaderHash(BindSlot::Ps),kind,count,static_cast<uint32_t>(base),instances,startInstance);
-    if (EyeDrawSnapshot::watches(d.vs)) {
-        g_drawSnapshot.capture(ctx, frame, static_cast<uint32_t>(g_ledgerDraws[frame - g_ledgerFrame0].size()),
-                               d.vs, bindingShaderHash(BindSlot::Ps), kind, count, instances, startInstance,start,base);
-    }
     const uint32_t nativeFrame=nativeOnFootRenderFrame();
     const uint64_t eyeMeshPs=bindingShaderHash(BindSlot::Ps);
     uint32_t eyeMeshStencilRef=0;
@@ -851,7 +848,7 @@ void ledgerNoteDraw(ID3D11DeviceContext* ctx, char kind, uint32_t count, uint32_
         if(otherIndex>=0)otherPaletteCandidate=g_palette[otherIndex];
     }
     EyeMeshJoinStamp eyeJoin{};
-    if(g_eyeMeshSnapshot.wantsEyeMeshCapture(frame,d.vs,eyeMeshPs,eyeMeshStencilRef,count) || g_lateMenuSnapshot.wants(frame,d.vs)) {
+    if(watchedHud || g_eyeMeshSnapshot.wantsEyeMeshCapture(frame,d.vs,eyeMeshPs,eyeMeshStencilRef,count) || g_lateMenuSnapshot.wants(frame,d.vs)) {
         TemporalDrawStamp temporalStamp{};
         if(temporalPassDrawStamp(&temporalStamp)) {
             eyeJoin.sceneFrame=temporalStamp.sceneFrame;eyeJoin.epoch=temporalStamp.epoch;
@@ -873,6 +870,10 @@ void ledgerNoteDraw(ID3D11DeviceContext* ctx, char kind, uint32_t count, uint32_
         if(QueryPerformanceCounter(&drawQpc)){eyeJoin.drawQpc=static_cast<uint64_t>(drawQpc.QuadPart);eyeJoin.validFlags|=1u<<5;}
         if(nativeFrame)eyeJoin.validFlags|=1u<<7;
     }
+    if(EyeDrawSnapshot::watches(d.vs))
+        g_drawSnapshot.captureWatched(ctx,frame,nativeFrame,watchedHud?menuEye:candidateEye,eyeJoin,
+            static_cast<uint32_t>(g_ledgerDraws[frame-g_ledgerFrame0].size()),
+            d.vs,eyeMeshPs,kind,count,instances,startInstance,start,base);
     // FinalCrisp assigns its capture sequence at submit; no draw-time sequence exists.
     g_eyeMeshSnapshot.captureEyeMesh(ctx,frame,nativeFrame,candidateEye,eyeJoin,
                                    static_cast<uint32_t>(g_ledgerDraws[frame-g_ledgerFrame0].size()),

@@ -1,73 +1,206 @@
-# NVIDIA UI Recomposition for native frame generation
+# Native HUD composition for NVIDIA frame generation
 
 ## Status
 
-Baseline `982bbf473` retains the earlier history correction and changes only
-Auto thresholds. The user still reports UI blur and head-shake dropouts. New
-code proofs identify two candidate defects: absolute camera continuity can
-select stale rows during a matching fast head turn, and independent filtering
-of layer transmittance and multiply shading darkens their shared edges. The
-camera candidate also compares selected-camera and runtime-head deltas in the
-same treated-eye basis. The 3-degree disagreement limit is unchanged. The
-production chooser changes from 41/45 failed assertions to 45/45 passing; 563
-temporal assertions pass. The corrected final UI resampler passes 765,849 WARP
-checks including 594 native/debug/export cases; the real D3D12 output path
-passes 3,264,652 checks with synthetic NGX admission. All 302 full native
-Windows checks pass in 302.6 seconds; the corrections are ready for a local
-headset test. No game setting is changed.
+Before this change, baseline `294c8525c` resolved the reported head-shake
+dropout, according to the user, but game HUD blur remains. The earlier separate
+HUD projection also failed the headset test because elements moved relative to
+the scene. Neither approach is established as a complete fix.
 
-The shared HUD Panels path includes ship and on-foot families at 100%, 125% and
-150%. Its old export used one minus layer transmittance as UI alpha; additive
-light retained nonzero RGB with zero alpha. That violates NVIDIA's
-nonzero-alpha requirement for UI pixels. Numeric production-shader regression
-fails on the old source. NVIDIA-recomposed generated pixels are copied once,
-without separate HUD textures or another projection.
+The current local implementation registers the production geometry callback by
+default. It verifies original bound constant-buffer ranges, current projection,
+original draw arguments and input-layout evidence. On-foot pool draws
+additionally require current HRC placement tickets for the actual instance
+records. Coherent CPU mirrors avoid GPU reads when current bytes are known;
+unknown bytes use the ordered GPU fallback. Actual world-draw camera captures
+now join the same source pair; a matching FOV alone cannot qualify a different
+camera. The original depth coefficient rejects image-equivalent clip scaling
+while permitting model scaling.
 
-The installed export encodes a whole RGBA8 alpha step for additive light and
-rounds attenuation upward, compensating UI RGB against clamped native color.
-This preserves the full/UI/HUDless identity and neutral RGBA0; it does not
-establish a headset improvement or correct a wrongly filtered native target.
+The full Windows validation run passes 307 named checks in 256.0 seconds. Its
+source fingerprint is unchanged before and after validation. The integrated HUD
+module passes 1,036,256 checks with zero failures, including 216,820
+live-callback checks with synthetic original GPU inputs, 177 draw-provenance
+checks and 141 constant-mirror checks. All 17 tested actual game shader pairs
+patch and pass WARP shader creation after pinning the F8D8 icon and B932 radar
+SINCOS paths. The HeadLocked arithmetic fixture passes 2,036,921 checks with
+maximum error 0.00208 pixels. These results establish tested behavior, not
+complete live game draw coverage.
 
-The corrected source-proven gap is temporal history: a recognized HUD fallback
-can pollute SR history, while old admission forgets it on the next sequence.
-The regression fails on pre-fix `2bf062c49`. The correction requires a
-successful, exact-source NVIDIA SR reset before HUDless admission recovers;
-clean extraction alone cannot acknowledge it. Activation of HUD extraction also
-invalidates earlier scene history. No saved setting changes.
+HUD Panels at 100% and above selects the native route for 2x/3x: interpolate
+the world alone, then compose supported native HUD geometry at the generated
+phase's pose. HUD Panels Off retains the existing behavior; forced extraction
+while Off was canceled. Any unsupported taken material or spatial path, missing
+placement ticket, or inconsistent source evidence refuses the whole source. No
+all-UI coverage claim follows from the supported shader pairs.
 
-The history correction passes all 302 named full native Windows checks in 220.9
-seconds, including the real UI-module bridge and production-shader residual
-witness. Clean-version promotion passes in 57.4 seconds. This build is not
-proof of an artifact-free headset result. Keeping NVIDIA UI/HUDless inputs
-while disabling its recomposition mode reduces, but does not eliminate, the
-separate synthetic stroke errors; that private variant is not adopted. Fresh
-3560x3560 clean-input checks also retain quality failures at 2x/3x.
+Owner-lifecycle, camera admission and original-position-W corrections pass
+their focused checks and the full build. This is a validated install candidate;
+headset confirmation of the reported blur remains necessary.
 
-The measured compact readout layout correction is retained. Automatic eye-run
-requests are removed; optional input 19 remains available through the normal
-manual capture. No diagnostic key or menu setting changes. GPU-determined
-hardware multiplier limits and Reflex integration are retained. Menu choices
-are temporarily capped at the verified 2x/3x modes; Auto stays within that
-range. These modes qualify every generated phase in both eyes, then reset and
-seed native history before publication. Higher multipliers explicitly entered
-in the config are honored within the driver's limits, with UI Recomposition but
-without the optional image-quality qualification. Their status is logged
-internally, without an extra UI warning. This exception is explicitly requested
-by the user. No saved setting is clamped or rewritten.
+The separate world-quality fixture passes 2x but fails 3x: two one-pixel
+texture registration cases and one anchor at 451 pixels outside the unchanged
+expected 454.666667 +/-3.166667 interval. The same inputs and raw NGX outputs
+reproduce on the merged baseline before HUD composition. Across 537,062,549
+uncovered published pixels, publication changes no RGBA byte. This localizes
+the residual to the existing world-generation path without establishing a
+vendor root cause or qualifying the failed 3x fixture. No oracle or tolerance
+is relaxed.
 
-NVIDIA UI Recomposition is explicitly authorized by the user. Its synthetic
-qualification does not establish that the game's HUD was excluded from the
-world input or that the affected element reached the UI input.
+There is no passing full 3x world-quality claim.
+
+The canonical key is now `fix.nvidia_frame_generation`, with no old-key alias.
+Development configs using the old key need the same rename, preserving its
+value and all other settings. The earlier history, head-motion and
+color-filtering corrections remain. GPU-dependent limits, Auto thresholds and
+explicit higher config multipliers are retained; the new native HUD route is
+limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
-- Full native validation of both corrections passes all 302 named checks in
-  302.6 seconds, including the gated HUD WARP regression and temporal
-  arithmetic. Optional FSR3/FSR4 SDK cases, archived game builds 332841/334473,
-  D3D debug-layer linkage and the symlink-privilege fixture are skipped for the
-  same unavailable dependencies/host capabilities as the baseline. The settings
-  audit and full check/skip names are retained with the local install record.
-  No screenshots or new vendor-interpolation quality claim are used as proof.
+- December 8 full native validation: absolute `build.bat --wait-lock` passes
+  307 named checks in 256.0 seconds with matching before/after fingerprint
+  `d6b08bb1b619308feeb48ff57675ece4719a1f550d7eac1938cd57c9f6e4d1bc`. The HUD
+  module passes 1,036,256 checks and its intentional wrong-order control fails
+  5,288 checks. The unit-position-W fixture passes 126 checks, including
+  882-vertex draws; its weakened control fails five. Optional FSR3/FSR4 SDKs,
+  archived builds 332841/334473, debug-layer linkage and the symlink-privilege
+  fixture are skipped for unavailable dependencies or host capabilities. The
+  separate baseline 3x world-quality failure remains.
+- December 8 admission review: the old callback accepted a 100x homogeneous
+  clip scale at both 2x and 3x. Requiring the original matrix depth coefficient
+  rejects it while preserving uniform model scaling. The connected module
+  passes 1,036,227 checks, including the rotated-camera negative and 146 camera
+  checks. The old camera proof fails its dedicated negative control. Camera
+  capture reuses the temporal owner's first recognized world draw and does not
+  enable anti-aliasing. An unknown change in body/reference motion refuses the
+  source rather than inventing a camera transform.
+- December 8 production callback: `ui_layer.cpp` now registers
+  `nativeHudLiveGeometry` as the default geometry provider. It checks the exact
+  original CB ranges, measured scene/draw projection, current source pair,
+  instance inputs and current HRC placement ticket where required.
+  `native_hud_constants.h` uses one locked multi-range copy of known original
+  bytes, with ordered GPU capture on a miss; it does not activate flat
+  rendering. The `hud-live-52a47a38e7/focused.log` run passes 1,036,073 checks
+  with zero failures, including 216,820 live-callback checks on synthetic
+  original GPU inputs, 177 draw-provenance checks and 141 constant-mirror
+  checks. Moving replay after depth writeback still fails 5,288 checks. This
+  exercises the production callback and replay path, not every live game
+  material or spatial route. Subsequent owner-lifecycle corrections and the
+  complete candidate pass the full build recorded above.
+- December 8 raw shader admission: `hud-all-raw-72d7cba9/green-all.log` records
+  successful patching and WARP VS/PS creation for all 17 actual game pairs,
+  with `RAW_PAIR_FAILURES=0`. The F8D8 icon and B932 radar SINCOS paths are
+  pinned to their known recipes. VR VS/PS creation now uses the existing
+  original-bytecode cache even with FG initially Off, within its unchanged
+  2,048-blob and 16 MiB limits; this enables later lookup without shader dumps.
+  This establishes raw-bytecode admission and shader creation; it does not
+  prove complete in-game pixel coverage or clear the independent 3x
+  world-quality failure.
+- The HeadLocked arithmetic fixture passes 2,036,921 checks with maximum error
+  0.00208 pixels. Head attachment now has its own generated-phase transform
+  that preserves its temporal policy relative to the head. These arithmetic
+  checks do not substitute for a current per-draw HRC ticket or complete live
+  coverage.
+- Earlier backend-only validation: the real D3D12 publisher passes 3,643,445
+  checks with synthetic backend input, and interop passes 4,714. A separate
+  real NVIDIA run passes native HUD composition at 2x/3x over 1,307,443,200
+  channel comparisons, with maximum RGB error one byte. Those inputs use
+  analytically generated phase HUD planes; they do not establish complete
+  actual game shader, depth or draw coverage.
+- December 7 native composition: the new projection arithmetic uses the same
+  per-eye SLERP, position interpolation and FOV-angle interpolation as the
+  publisher. Game head/eye transforms are kept distinct from physical XR poses.
+  A constant seated/natural reference transform is permitted; absolute pose
+  equality was wrong. The historical comparison fails 1,922 assertions in the
+  gated geometry fixture; the correction passes 793,194. An independent review
+  also passes 19,728 cases using the runtime's geometry and seated-space
+  helpers.
+- The earlier source-pair bridge passes 906 CPU assertions, with negative
+  controls for translated views and stale temporal generations. Together with
+  the 793,194-assertion geometry fixture and its maximum projection error of
+  0.001201 pixels at 3560 pixels, this establishes metadata and projection
+  arithmetic, not live game draw coverage.
+- The UI-module fixture issues the actual production replay bracket on WARP
+  with overlapping premultiplied, additive and colored-multiply draws, HDR
+  tone, source-B screen reads and read/write D32 depth. Source depth must be
+  sampled before native depth writeback; the opposite order fails 5,288 pixel
+  checks. Synthetic geometry evidence and shader programs delimit this result;
+  it is not a claim about complete live shader coverage.
+- Existing structured draw snapshots contain 1,203 flight-HUD draws and 1,710
+  cockpit-panel draws. Their eye identifiers are unknown and their render-frame
+  and pose/source stamps are zero. They cannot establish the current draw's
+  projection or attachment. Near-unit projection rows alone also cannot supply
+  that proof. Raw game shaders establish denominator paths, not the identity or
+  content of a currently bound constant-buffer range.
+- The on-foot placement owner conditionally composes a head transform, with
+  smoothing and optional shifts. Current HRC instance, applied transform,
+  source sequence and submitted pool record must be joined to the exact draw,
+  including its start-instance argument. A shader-family label or the saved
+  head-follow setting is insufficient. The current production callback checks
+  that placement ticket for the bound pool and actual record index; unknown
+  attachment refuses the whole source. Owner-lifecycle validation remains
+  pending.
+- The existing UI layer also takes orbit lines, dust and weapons effects.
+  Omitting those from phase planes would omit visible scene content because the
+  captured world does not contain it. Those effects require their own proven
+  phase geometry or an explicitly complete separation into the world input. The
+  route refuses the whole source when a taken draw lacks that proof or
+  separation. The supported pairs do not establish coverage of every effect.
+- The earlier ordinary HUD parser regression established balanced VS/PS
+  material loops and restricted relative constant-buffer reads. All 11
+  then-tested raw game shader combinations patched and passed WARP shader
+  creation. The shared operand parser retains its strict default; the HUD path
+  explicitly opts into a direct TEMP component as the second CB index. Unsafe
+  nested indices and dynamic ports still refuse. The skin-clone regression
+  passes 256 checks; the integrated UI FG rig passes 384 CPU and 783,582 WARP
+  checks. These results establish shader admission and synthetic material
+  execution, not live geometry ownership.
+- Native replay passes the original draw arguments to its geometry provider.
+  Matching shaders and buffers cannot identify an instanced object without its
+  start-instance offset. The gated module checks that provenance and rejects
+  invalid arguments before calling the provider. Source-pair comparison also
+  ignores structure tail padding while comparing every declared temporal field;
+  the old padding comparison fails its positive control.
+- Manual ordinary-HUD capture now runs after owner stamps are collected. The
+  existing format records available frame/eye/join fields for ship and on-foot
+  HUD families and preserves unknown values. Because ordinary records do not
+  serialize CB binding ranges, nonzero or insufficient ranges refuse before
+  copying. The earlier short-range case fails on the old code. The complete
+  snapshot fixture and ten Windows Python checks pass with the prepared pinned
+  dependencies. No new trigger, automatic capture or setting is introduced.
+- December 7 native pipeline validation runs the absolute `build.bat` entry
+  with `--wait-lock` and passes in 170.2 seconds. The full-pass receipt and
+  both source snapshots share fingerprint
+  `f521955135734bb24437f3f85c332fa60ddbb2aa4f014f222fa918cf149ba4d7`. FSR3/FSR4
+  SDK cases, archived game builds 332841/334473, debug-layer linkage and the
+  symlink-privilege case remain skipped for unavailable dependencies or host
+  capabilities. This validates the pipeline, not live HUD admission.
+- Static executable inspection establishes the HRC instance's synchronous
+  append, payload-preserving full-node merges, partial-node relocation, masked
+  span trimming and the source-to-slot mapping at the existing pool copier.
+  `object_record_writer_probe.cpp`, `kinematic_eval_hook.cpp` and
+  `engine_velocity_primary_copy.h` own those boundaries. The queued span's
+  scheduler lifetime and its complete draw ticket were not proved by that
+  inspection alone; an address observed after a copy cannot establish the
+  earlier queued identity. The current callback additionally requires the
+  propagated placement ticket, with owner-lifecycle correction still pending.
+- Projection equality cannot distinguish a body-fixed panel from a panel that
+  follows the head when both occupy the same position at source B. Replaying
+  realized B geometry as fixed points is a different temporal policy from
+  preserving head attachment at generated phases. The latter still requires
+  actual placement evidence; no saved setting or family hash substitutes for
+  it. The production provider is now registered and checks placement evidence
+  in addition to projection; missing or inconsistent evidence refuses the
+  source.
+- Earlier full native validation of the head-motion and color-filtering
+  corrections passed all 302 named checks in 302.6 seconds, including the gated
+  HUD WARP regression and temporal arithmetic. Optional FSR3/FSR4 SDK cases,
+  archived game builds 332841/334473, D3D debug-layer linkage and the
+  symlink-privilege fixture are skipped for the same unavailable
+  dependencies/host capabilities as the baseline. The settings audit and full
+  check/skip names are retained with the local install record. No screenshots
+  or new vendor-interpolation quality claim are used as proof.
 - The 3-degree limit is ED-UP's camera-selection/ownership heuristic,
   documented in `temporal_math.h` with its stale/parked-camera history. It is
   not a numeric requirement found in NVIDIA's pinned [DLSS-G integration

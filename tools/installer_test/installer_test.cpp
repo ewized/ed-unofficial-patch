@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../../src/common/iniedit.h"
+#include "../../src/common/native_fg_multiplier.h"
 #include "../../src/installer/app.h"
 #include "../../src/installer/apply.h"
 #include "../../src/installer/edhm_d3dx.h"
@@ -5736,8 +5737,56 @@ static void testFlatSettingsFiles(const std::wstring& scratch) {
     }
 }
 
+static void testNvidiaFrameGenerationConfig(const std::wstring& scratch) {
+    const std::wstring dir = joinPath(scratch, L"settings-nvidia-fg-key");
+    makeTree(dir);
+    const std::wstring path = joinPath(dir, L"edup.ini");
+    auto rowFor = [](const SettingsModel& model, const char* key) {
+        for (size_t i = 0; i < model.rows().size(); ++i) {
+            const SettingDef* def = model.rows()[i].def;
+            if (std::string(def->section) + "." + def->key == key) return i;
+        }
+        return SIZE_MAX;
+    };
+    // The new feature has no compatibility alias. An obsolete key must not
+    // enable generation or impose its required Reflex mode.
+    const std::string obsolete = "[fix]\r\nnvidia_reflex = off\r\nframe_generation = auto\r\n";
+    check(writeAll(path, obsolete), "write the obsolete FG key fixture");
+    SettingsModel model;
+    check(model.load(dir, "vr"), "load the obsolete FG key fixture");
+    const size_t fg = rowFor(model, "fix.nvidia_frame_generation");
+    const size_t reflex = rowFor(model, "fix.nvidia_reflex");
+    check(rowFor(model, "fix.frame_generation") == SIZE_MAX, "the old FG key has no settings row");
+    check(fg != SIZE_MAX && model.rows()[fg].value == "off", "the old FG key is not read as the new selection");
+    check(reflex != SIZE_MAX && model.rows()[reflex].value == "off", "the old FG key does not require Reflex");
+    expectEq(readAll(path), obsolete, "loading the obsolete FG key does not migrate the file");
+    if (fg == SIZE_MAX || reflex == SIZE_MAX) return;
+
+    std::vector<std::string> modes = {"off", "auto"};
+    for (unsigned multiplier = 2; multiplier <= kNativeFgMaxMultiplier; ++multiplier)
+        modes.push_back(std::to_string(multiplier) + "x");
+    modes.push_back("AuTo");
+    modes.push_back("32X");
+    for (const std::string& mode : modes) {
+        // A conflicting obsolete value cannot override the canonical key.
+        const std::string text = "[fix]\r\nnvidia_reflex = off\r\nframe_generation = auto\r\n"
+            "nvidia_frame_generation = " + mode + "\r\n[visual]\r\nstar_glow = vivid\r\n";
+        check(writeAll(path, text) && model.load(dir, "vr"), "load a canonical FG mode");
+        expectEq(model.rows()[fg].value, mode, "the new FG key preserves the saved mode");
+        const auto parsed = nativeFgSelection(model.rows()[fg].value);
+        const bool automatic = mode == "auto" || mode == "AuTo";
+        const unsigned multiplier = mode == "off" || automatic ? 0u : static_cast<unsigned>(std::stoul(mode));
+        check(parsed.automatic == automatic && parsed.multiplier == multiplier,
+              "the new FG key parses without changing Auto or the fixed multiplier");
+        expectEq(model.rows()[reflex].value, mode == "off" ? "off" : "on",
+                 "only the canonical FG mode determines required Reflex");
+        expectEq(readAll(path), text, "reading the new FG key preserves all settings byte for byte");
+    }
+}
+
 // The settings window: it reads and writes the file its edition's runtime reads.
 static void testFlatSettingsWindow(const std::wstring& root, const std::wstring& scratch) {
+    testNvidiaFrameGenerationConfig(scratch);
     printf("\nthe settings window and the flat edition's file\n");
     const std::string shipped = readAll(joinPath(root, L"edup.ini"));
     if (shipped.empty()) {
@@ -5881,11 +5930,11 @@ static void testFlatSettingsWindow(const std::wstring& root, const std::wstring&
         const std::wstring dir = joinPath(scratch, L"settings-fg-reflex");
         makeTree(dir);
         const std::wstring path = joinPath(dir, L"edup.ini");
-        writeAll(path, "[fix]\r\nnvidia_reflex = off\r\nframe_generation = off\r\n");
+        writeAll(path, "[fix]\r\nnvidia_reflex = off\r\nnvidia_frame_generation = off\r\n");
         SettingsModel model;
         model.load(dir, "vr");
         const size_t reflex = rowFor(model, "fix.nvidia_reflex");
-        const size_t fg = rowFor(model, "fix.frame_generation");
+        const size_t fg = rowFor(model, "fix.nvidia_frame_generation");
         check(reflex != SIZE_MAX && fg != SIZE_MAX, "Reflex and frame generation are available in VR settings");
         if (reflex != SIZE_MAX && fg != SIZE_MAX) {
             check(model.set(fg, "auto"), "select native frame generation");
@@ -5904,7 +5953,7 @@ static void testFlatSettingsWindow(const std::wstring& root, const std::wstring&
             check(model.set(fg, "off") && model.rows()[reflex].value == "boost", "an explicit Boost edit persists after FG");
             check(!model.editsInDraft() && model.writesLive() && model.rows()[fg].value == "off",
                   "the live model caches FG Off before an external enable");
-            const std::string external = "[fix]\r\nnvidia_reflex = off\r\nframe_generation = auto\r\n";
+            const std::string external = "[fix]\r\nnvidia_reflex = off\r\nnvidia_frame_generation = auto\r\n";
             check(writeAll(path, external), "enable FG outside the cached live model");
             check(!model.set(reflex, "off"), "reject Reflex Off after an external FG enable");
             expectEq(model.rows()[fg].value, "auto", "the rejected live edit refreshes the FG row");
@@ -5917,7 +5966,7 @@ static void testFlatSettingsWindow(const std::wstring& root, const std::wstring&
 
             check(model.load(dir, "vr", {}, {}, true) && model.set(fg, "2x"),
                   "stage a different FG selection in an explicit draft");
-            const std::string outsideDraft = "[fix]\r\nnvidia_reflex = boost\r\nframe_generation = off\r\n";
+            const std::string outsideDraft = "[fix]\r\nnvidia_reflex = boost\r\nnvidia_frame_generation = off\r\n";
             check(writeAll(path, outsideDraft), "change live settings while the FG draft is open");
             check(!model.set(reflex, "off"), "the draft FG selection still requires Reflex");
             check(model.editsInDraft() && model.hasUnsavedChanges() && model.rows()[fg].value == "2x" &&

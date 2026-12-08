@@ -15,6 +15,7 @@ int main(int argc, char** argv) {
     };
     if (graphicsLoaded()) return 3;
     unsigned failures = edvr::frameGenerationOutputTestProtocol();
+    if (edvr::FrameGenerationOutputSource{}.nativeHudComposite) ++failures;
     {
         edvr::FrameGenerationOutput output;
         auto* invalidDevice = reinterpret_cast<ID3D12Device*>(uintptr_t(1));

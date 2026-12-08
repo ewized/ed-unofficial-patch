@@ -8,9 +8,11 @@
 #include "frame_generation_output.h"
 #include "frame_generation_qualification_runner.h"
 #include "native_reflex.h"
+#include "native_hud_phase_bridge.h"
 #include "ui_layer.h"
 #include "../common/log.h"
 #include "../common/native_fg_coverage.h"
+#include "../common/native_fg_ui_policy.h"
 #include "../common/mirror_location.h"
 #include "../common/temporal_math.h"
 #include <wrl/client.h>
@@ -44,6 +46,7 @@ enum Failure : uint32_t {None, SourceMismatch, TemporalMismatch, Unsupported, Mi
 std::atomic<uint32_t> requested{0};
 std::atomic<uint64_t> configuration{1};
 std::atomic<bool> automatic{false};
+std::atomic<bool> nativeHudWanted{false};
 #ifdef EDVR_FRAME_GENERATION_COORDINATOR_TEST
 constexpr wchar_t kUiRecompositionOverride[] = L"EDUP_TEST_FG_UI_RECOMPOSITION";
 #endif
@@ -429,8 +432,12 @@ bool currentPublication(const Coordinator& c, const Publication& publication) no
             c.qualification.seededHistory == publication.history));
 }
 
+bool nativeHudSelected(const Coordinator& c, unsigned multiplier) noexcept {
+    return c.recomposeUi && nativeHudWanted.load(std::memory_order_acquire) &&
+        nativeFgVerifiedUiMultiplier(multiplier);
+}
 bool wantsQualification(const Coordinator& c, unsigned multiplier) noexcept {
-    return c.recomposeUi && nativeFgVerifiedUiMultiplier(multiplier);
+    return c.recomposeUi && !nativeHudSelected(c, multiplier) && nativeFgVerifiedUiMultiplier(multiplier);
 }
 bool configuredRecomposition(const Coordinator& c,unsigned multiplier) noexcept {
     // A value outside the offered menu range is an explicit configuration
@@ -708,7 +715,7 @@ FrameGenerationNgxTicket evaluateSource(Backend& backend,FrameGenerationNgxInput
         route=EvaluationRoute::Interpolate;
         const bool recompositionInputs = recomposedTranslation && input.eyes[0].hudless && input.eyes[0].ui &&
             input.eyes[1].hudless && input.eyes[1].ui;
-        if (!source.independentUiProjection && !recompositionInputs && (!ui[0].empty || !ui[1].empty) &&
+        if (!source.nativeHudComposite && !source.independentUiProjection && !recompositionInputs && (!ui[0].empty || !ui[1].empty) &&
             !fg_coverage::anyFits(source.previous.views,source.current.views,source.multiplier)) {
             route=EvaluationRoute::NativeCoverage;
             return {}; // No NGX commands or reads were submitted for this pair.
@@ -973,7 +980,7 @@ void worker(Coordinator* c) noexcept {
             const unsigned hudEyes = (work.ui[0].empty ? 0u : 1u) | (work.ui[1].empty ? 0u : 2u);
             const bool haveHistory = evaluatedHistory == input.historyGeneration;
             const auto priorHudEyes = haveHistory ? previousHudEyes : 0u;
-            const bool translated = configuredUi || (activation && activation->canPublish(activationAttempt,key,input.historyGeneration) &&
+            const bool translated = work.source.nativeHudComposite || configuredUi || (activation && activation->canPublish(activationAttempt,key,input.historyGeneration) &&
                 hudEyes == qualificationProof.coveredEyes && priorHudEyes == hudEyes);
             auto ticket=evaluateSource(*ngx,input,work.source,work.ui,haveHistory,evaluation,translated);
             input.inputLease.reset();
@@ -1232,6 +1239,8 @@ HRESULT WINAPI close(void* pointer) {
         {
             std::lock_guard<std::mutex> queue(c->queueMutex);
             c->closed.store(true);
+            if (current.load(std::memory_order_acquire) == c)
+                native_hud_phase::enabled.store(false, std::memory_order_release);
             c->closeStarted = GetTickCount64();
             clearWorkLocked(*c, EDVR_FG_CLOSING);
         }
@@ -1268,6 +1277,8 @@ namespace {
 void setEffectiveMultiplier(uint32_t multiplier, bool userConfiguration, bool manualOff = false) noexcept {
     if (!nativeFgFixedMultiplier(multiplier)) multiplier = 0;
     const bool changed = requested.exchange(multiplier, std::memory_order_acq_rel) != multiplier;
+    native_hud_phase::enabled.store(nativeHudWanted.load(std::memory_order_acquire) &&
+        nativeFgVerifiedUiMultiplier(multiplier), std::memory_order_release);
     if (userConfiguration) ++configuration;
     if (auto* c = current.load(std::memory_order_acquire)) {
         if ((changed||userConfiguration) && !c->closed.load()) {
@@ -1283,6 +1294,13 @@ void nativeFgSetRequestedMultiplier(uint32_t multiplier) noexcept {
     const unsigned effective=nativeFgFixedMultiplier(multiplier)?multiplier:0;
     setEffectiveMultiplier(effective, wasAutomatic || requested.load()!=effective, effective == 0);
     automatic.store(false,std::memory_order_release);
+}
+// A route/extent change invalidates queued images and the NGX create-time UI
+// contract. Preserve the user's multiplier and Auto selection verbatim.
+void nativeHudQualityChanged(float factor) noexcept {
+    std::lock_guard<std::mutex> lock(autoMutex);
+    nativeHudWanted.store(nativeFgUiRoute(factor) == NativeFgUiRoute::NativeHud, std::memory_order_release);
+    setEffectiveMultiplier(requested.load(std::memory_order_acquire), true, nativeFgManualOff());
 }
 void nativeFgSetAutoMode() noexcept {
     if(automatic.load(std::memory_order_acquire))return;
@@ -1350,6 +1368,36 @@ bool nativeFgStatusSnapshot(EdvrFgStatus* out) noexcept {
     auto* c=current.load(std::memory_order_acquire);
     return c&&!c->closed.load(std::memory_order_acquire)&&status(c,out)==S_OK;
 }
+// Draw-time metadata is borrowed only after both native endpoint announcements
+// and their exact temporal frames agree. A later reset cannot validate an old
+// phase capture: the UI owner retains this generation with its planes.
+bool nativeHudPhaseSource(uint64_t sequence, native_hud_phase::Source& result) noexcept {
+    auto* c = current.load(std::memory_order_acquire);
+    const auto multiplier = requested.load(std::memory_order_acquire);
+    if (!c || !sequence || !selected(c) || !nativeHudSelected(*c, multiplier)) return false;
+    try {
+        std::unique_lock<std::mutex> lock(c->metadataMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        const auto proof = c->reflexProof.load(std::memory_order_acquire);
+        const auto history = c->history.load(std::memory_order_acquire);
+        if (!proof || proof != liveReflexProof(*c) || c->sourceProof != proof || c->temporalProof != proof ||
+            !c->haveSource || !c->havePrevious || c->source.sequence != sequence || c->temporal.sequence != sequence ||
+            c->source.generation != c->generation || c->temporal.generation != c->source.generation ||
+            c->source.configGeneration != configuration.load(std::memory_order_acquire) ||
+            c->temporalConfig != c->source.configGeneration ||
+            c->previousTemporal.sequence != c->previousSource.sequence ||
+            c->previousTemporal.generation != c->previousSource.generation ||
+            c->previousTemporal.referenceGeneration != c->previousSource.referenceGeneration ||
+            c->temporal.referenceGeneration != c->source.referenceGeneration ||
+            c->temporal.zoomed || c->previousTemporal.zoomed ||
+            c->temporalSupport.load(std::memory_order_acquire) != TemporalSupport::Supported) return false;
+        result.previous = c->previousSource; result.current = c->source;
+        result.temporalPrevious = c->previousTemporal; result.temporalCurrent = c->temporal;
+        result.historyGeneration = history; result.multiplier = multiplier;
+        return history == c->history.load(std::memory_order_acquire) && selected(c) &&
+            nativeHudSelected(*c, multiplier) && multiplier == requested.load(std::memory_order_acquire);
+    } catch (...) { return false; }
+}
 HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexcept {
     if (!request || !table || request->size != sizeof(*request) ||
         (request->version != EDVR_NATIVE_FRAME_GENERATION_VERSION_1 &&
@@ -1364,14 +1412,17 @@ HRESULT nativeFgAcquire(const EdvrFgRequest* request, EdvrFgTable* table) noexce
             if (old->quarantined) return E_NOINTERFACE;
         }
         if (contextCount == contexts.size()) return E_OUTOFMEMORY;
-        // The single-projection client uses qualified NVIDIA UI Recomposition.
-        // Older experimental projection contracts keep their negotiated mode.
-        // A retired process override cannot change this selection.
+        // A single-projection client accepts complete provider-composed images.
+        // HUD Panels selects native phase composition at 100% and above;
+        // older experimental projection contracts keep their negotiated mode.
         auto* c = new Coordinator(request->gameDevice, request->generation,
             request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_4,
             request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_2 || request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_3,
             request->version == EDVR_NATIVE_FRAME_GENERATION_VERSION_3);
         contexts[contextCount++].store(c, std::memory_order_release); current.store(c, std::memory_order_release);
+        native_hud_phase::sourceProvider.store(&nativeHudPhaseSource, std::memory_order_release);
+        native_hud_phase::qualityObserver.store(&nativeHudQualityChanged, std::memory_order_release);
+        nativeHudQualityChanged(native_hud_phase::qualityFactor.load(std::memory_order_acquire));
         *table = {}; table->size = sizeof(*table); table->version = 1; table->context = c;
         table->getStatus = status; table->beginSource = beginSource; table->poll = poll;
         table->retain = frameGenerationOutputRetain; table->release = frameGenerationOutputRelease;
@@ -1423,7 +1474,7 @@ bool captureMayInterpolate(Coordinator& c, const EdvrFgSource& previous, const E
     // Only a consumer that negotiated a separate HUD projection can retain
     // the HUD's original endpoint pose while the world uses its phase pose.
     // Single-projection consumers still require the exact mapping below.
-    if (c.independentUiProjection || configuredRecomposition(c,multiplier)) return true;
+    if (nativeHudSelected(c, multiplier) || c.independentUiProjection || configuredRecomposition(c,multiplier)) return true;
     if (wantsQualification(c, multiplier)) {
         std::lock_guard<std::mutex> lock(c.queueMutex);
         const auto& state = c.qualification;
@@ -1564,6 +1615,7 @@ void nativeFgBeforeTemporalEye(uint64_t sequence, unsigned eye, ID3D11Texture2D*
                 c->capture.source.historyGeneration = c->captureHistory; c->capture.source.multiplier = requested.load();
                 c->capture.source.independentUiProjection = c->independentUiProjection;
                 c->capture.source.transparentUiProjection = c->transparentUiProjection;
+                c->capture.source.nativeHudComposite = nativeHudSelected(*c, c->capture.source.multiplier);
                 c->observedAdjacent = haveExactPrevious && c->metadataHistory == c->captureHistory &&
                     c->metadataSequence == c->previousSource.sequence;
                 c->metadataSequence = sequence; c->metadataHistory = c->captureHistory;
@@ -1689,7 +1741,7 @@ void nativeFgCaptureDoor(uint64_t sequence, unsigned eye, ID3D11Texture2D* sourc
             uiLayerFgObserveCoverage(sequence,eye,source,region,layerUv,hasUi);
         observeDoor(*c,eye,admitted,hasUi);
         if (!c->captureAllowed || !c->transaction || !currentWork(*c,c->capture)) return;
-        struct Submission { Coordinator& coordinator; Failure refusal = Ui; } submission{*c};
+        struct Submission { Coordinator& coordinator; Failure refusal = Ui; unsigned phase = 0; } submission{*c};
         const auto submit = +[](void* cookie, const UiLayerFgPlanes& planes) noexcept {
             auto& output = *static_cast<Submission*>(cookie);
             auto& coordinator = output.coordinator;
@@ -1705,17 +1757,24 @@ void nativeFgCaptureDoor(uint64_t sequence, unsigned eye, ID3D11Texture2D* sourc
                 const auto identity = (info.sequence << 3) | (uint64_t(targetEye) << 2) | 1;
                 // Capture retains each source before recording its copy. Only
                 // the sealed interop destinations are queued for the worker.
-                if (!layer || !multiply || !producer.interop.capture(context, info.sequence, coordinator.captureHistory, targetEye,
-                        FrameGenerationPlane::UiColorTransmittance, layer, identity) ||
+                const FrameGenerationPlane colorRoles[] = {FrameGenerationPlane::UiColorTransmittance,
+                    FrameGenerationPlane::UiPhase1ColorTransmittance, FrameGenerationPlane::UiPhase2ColorTransmittance};
+                const FrameGenerationPlane multiplyRoles[] = {FrameGenerationPlane::UiMultiply,
+                    FrameGenerationPlane::UiPhase1Multiply, FrameGenerationPlane::UiPhase2Multiply};
+                if (output.phase > 2 || !layer || !multiply || !producer.interop.capture(context, info.sequence, coordinator.captureHistory, targetEye,
+                        colorRoles[output.phase], layer, identity) ||
                     !producer.interop.capture(context, info.sequence, coordinator.captureHistory, targetEye,
-                        FrameGenerationPlane::UiMultiply, multiply, identity + 1)) {
+                        multiplyRoles[output.phase], multiply, identity + 1)) {
                     output.refusal = Interop;
                     return false;
                 }
                 auto& ui = coordinator.capture.ui[targetEye];
-                ui.empty = info.empty;
-                ui.useMult = planes.useMult;
-                std::memcpy(ui.uv, planes.layerUv, sizeof(ui.uv));
+                if (!output.phase) {
+                    ui.empty = info.empty;
+                    ui.useMult = planes.useMult;
+                    std::memcpy(ui.uv, planes.layerUv, sizeof(ui.uv));
+                } else if (ui.empty != info.empty || ui.useMult != planes.useMult ||
+                    std::memcmp(ui.uv, planes.layerUv, sizeof(ui.uv))) return false;
                 return true;
             } catch (...) {return false;}
         };
@@ -1724,6 +1783,19 @@ void nativeFgCaptureDoor(uint64_t sequence, unsigned eye, ID3D11Texture2D* sourc
             return;
         }
         if (c->capture.ui[eye].empty == hasUi) {abortCapture(*c,Ui); return;}
+        if (c->capture.source.nativeHudComposite) {
+            native_hud_phase::Source pair;
+            pair.previous = c->capture.source.previous; pair.current = c->capture.source.current;
+            pair.temporalPrevious = c->capture.temporalPrevious; pair.temporalCurrent = c->capture.temporalCurrent;
+            pair.historyGeneration = c->captureHistory; pair.multiplier = c->capture.source.multiplier;
+            for (unsigned phase = 1; phase < pair.multiplier; ++phase) {
+                submission.phase = phase;
+                if (!uiLayerFgCapturePhaseTo(c->producer->context.Get(), sequence, eye, source,
+                    region, layerUv, phase, pair, submit, &submission)) {
+                    abortCapture(*c, submission.refusal); return;
+                }
+            }
+        }
         c->uiMask |= 1u << eye;
     } catch (...) {abortCapture(*c, Ui);}
 }
@@ -1756,7 +1828,9 @@ void nativeFgCaptureWorld(uint64_t sequence, unsigned eye, ID3D11Texture2D* sour
         }
         c->worldMask |= 1u << eye;
         if (c->worldMask != 3 || c->uiMask != 3 || c->guideMask != 3 || c->temporalMask != 3) return;
-        c->capture.input = c->producer->interop.publish(context, sequence, c->captureHistory, fg_interop::allPlanes);
+        const unsigned planes = c->capture.source.nativeHudComposite
+            ? frameGenerationNativeHudPlanes(c->capture.source.multiplier) : frameGenerationBaseUiPlanes;
+        c->capture.input = c->producer->interop.publish(context, sequence, c->captureHistory, planes);
         c->transaction = false;
         if (!c->capture.input) {abortCapture(*c, Interop); return;}
         {
@@ -2104,6 +2178,16 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         check(route==EvaluationRoute::NativeCoverage&&recorder.count==4);
         evaluateSource(recorder,input,pair,ui,true,route,true);
         check(route==EvaluationRoute::Interpolate&&recorder.count==5);
+        // Native phase HUD is composed after NGX and permits translated eyes
+        // without submitting any UI texture to the interpolation backend.
+        for (unsigned multiplier : {2u, 3u}) {
+            pair.multiplier = multiplier; pair.nativeHudComposite = true;
+            for (auto& eye : input.eyes) eye.hudless = eye.ui = nullptr;
+            const auto before = recorder.count;
+            evaluateSource(recorder, input, pair, ui, true, route, true);
+            check(route == EvaluationRoute::Interpolate && recorder.count == before + 1 && !recorder.lastHadUi);
+        }
+        pair.multiplier = 4; pair.nativeHudComposite = false;
         Coordinator legacyCapture(nullptr, 1), recomposedCapture(nullptr, 1, true);
         check(!captureMayInterpolate(legacyCapture,pair.previous,pair.current,pair.multiplier,3,3));
         check(captureMayInterpolate(recomposedCapture,pair.previous,pair.current,pair.multiplier,3,3));
@@ -2542,6 +2626,65 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
     request.version=EDVR_NATIVE_FRAME_GENERATION_VERSION_4+1;
     independent={sizeof(independent),EDVR_NATIVE_FRAME_GENERATION_VERSION_1};
     check(nativeFgAcquire(&request,&independent)==E_INVALIDARG && !independent.context);
+    {
+        // Exercise the actual draw-time bridge and live route changes without
+        // a worker, graphics device or vendor call. Old phase metadata must
+        // never survive a quality/route change or source-identity mismatch.
+        Coordinator route(request.gameDevice, 7, true);
+        auto* saved = current.exchange(&route);
+        const auto oldQuality = native_hud_phase::qualityFactor.load();
+        const auto savedRouteProof = liveReflexProof(route);
+        nativeFgTestSetReflexProof(77);
+        nativeFgSetRequestedMultiplier(2);
+        native_hud_phase::configure(1.f);
+        const auto populate = [&] {
+            route.source = {}; route.previousSource = {};
+            auto& s = route.source;
+            s.size = sizeof(s); s.version = 1; s.generation = 7;
+            s.referenceGeneration = 3; s.configGeneration = configuration.load();
+            s.sequence = 101; s.poseDisplayTime = 2000000000; s.width = s.height = 64;
+            for (auto& v : s.views) { v.orientation[3] = 1; v.fov[0] = v.fov[3] = -.8f; v.fov[1] = v.fov[2] = .8f; }
+            route.previousSource = s; route.previousSource.sequence = 100; route.previousSource.poseDisplayTime -= 20000000;
+            route.temporal = {}; route.previousTemporal = {};
+            route.temporal.size = sizeof(route.temporal); route.temporal.version = 1;
+            route.temporal.generation = 7; route.temporal.referenceGeneration = 3; route.temporal.sequence = 101;
+            route.temporal.head[0] = route.temporal.head[5] = route.temporal.head[10] = 1;
+            for (auto& eye : route.temporal.eyeToHead) eye[0] = eye[5] = eye[10] = 1;
+            route.previousTemporal = route.temporal; route.previousTemporal.sequence = 100;
+            route.temporalConfig = s.configGeneration;
+            route.sourceProof = route.temporalProof = 77; route.reflexProof = 77;
+            route.haveSource = route.havePrevious = true; route.temporalSupport = TemporalSupport::Supported;
+        };
+        populate();
+        native_hud_phase::Source observed;
+        check(nativeHudSelected(route, 2) && !wantsQualification(route, 2) && native_hud_phase::enabled.load());
+        check(native_hud_phase::source(101, observed) && observed.current.sequence == 101 &&
+            observed.previous.sequence == 100 && observed.historyGeneration == route.history.load() && observed.multiplier == 2);
+        check(!native_hud_phase::source(100, observed) && !observed.current.sequence);
+        route.havePrevious = false; check(!native_hud_phase::source(101, observed)); route.havePrevious = true;
+        ++route.previousTemporal.sequence; check(!native_hud_phase::source(101, observed)); --route.previousTemporal.sequence;
+        ++route.temporal.generation; check(!native_hud_phase::source(101, observed)); --route.temporal.generation;
+        ++route.temporal.referenceGeneration; check(!native_hud_phase::source(101, observed)); --route.temporal.referenceGeneration;
+        route.temporal.zoomed = 1; check(!native_hud_phase::source(101, observed)); route.temporal.zoomed = 0;
+        ++route.temporalConfig; check(!native_hud_phase::source(101, observed)); --route.temporalConfig;
+        const auto beforeRoute = configuration.load(), beforeHistory = route.history.load();
+        route.queued.emplace_back(); route.ready.emplace_back();
+        native_hud_phase::configure(0.f);
+        check(requested.load() == 2 && !automatic.load() && configuration.load() == beforeRoute + 1 &&
+            route.history.load() > beforeHistory && route.queued.empty() && route.ready.empty() &&
+            !native_hud_phase::enabled.load() && !native_hud_phase::source(101, observed) && wantsQualification(route, 2));
+        native_hud_phase::configure(1.25f); nativeFgSetRequestedMultiplier(3); populate();
+        check(native_hud_phase::source(101, observed) && observed.multiplier == 3 && nativeHudSelected(route, 3));
+        const auto beforeExtent = configuration.load(); native_hud_phase::configure(1.5f);
+        check(configuration.load() == beforeExtent + 1 && !native_hud_phase::source(101, observed));
+        nativeFgSetRequestedMultiplier(4);
+        check(!nativeHudSelected(route, 4) && configuredRecomposition(route, 4) && !native_hud_phase::enabled.load());
+        nativeFgSetAutoMode(); const auto beforeAuto = configuration.load();
+        native_hud_phase::configure(1.f);
+        check(automatic.load() && !requested.load() && configuration.load() == beforeAuto + 1);
+        nativeFgSetRequestedMultiplier(0); native_hud_phase::configure(oldQuality);
+        nativeFgTestSetReflexProof(savedRouteProof); current.store(saved);
+    }
     if (checksOut) *checksOut = checks;
     return failures;
 }

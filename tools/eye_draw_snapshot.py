@@ -1168,6 +1168,24 @@ def export_surfaces(capture, directory, dry_run=False):
     return paths
 
 
+def verify_hud_fixture(hud):
+    """Check the native writer's ordinary HUD stamps and zero-origin CB payloads."""
+    assert hud['version']==15 and len(hud['draws'])==5 and hud['failures']==6 and hud['dropped']==1
+    for i,d in enumerate(hud['draws'][:4]):
+        assert (d['vs'],d['frame'],d['ordinal'],d['render_frame'],d['eye'])==(
+            (0xB7790CBFC6554097,0x81216C77F90DEDD6,0x95D01BA609BF7500,0x46546443FD3C3F88)[i],100+i,10+i,601+i,i%2)
+        j=d['join']
+        assert (j['scene_frame'],j['epoch'],j['scheduled_index'],j['scheduled_render_frame'])==(501,7,2,601)
+        assert (j['fp_frame'],j['fp_sequence'],j['g_game_frame'],j['item_serial'],j['rig_generation'])==(701,801,901,11,13)
+        assert (j['rig'],j['pose_qpc'],j['draw_qpc'],j['capture_sequence'],j['valid_flags'])==(0x1234,1001,1002,0,191)
+        assert j['arm_joints']==(21,0,0,0,0,26)
+        for cb in d['buffers'][:3]:
+            assert cb['whole']==1024 and struct.unpack('<256f',cb['data'])==tuple(float(n+1) for n in range(256))
+    d=hud['draws'][4]
+    assert d['render_frame']==0 and d['eye']==-1 and d['join']['valid_flags']==0 and d['join']['draw_qpc']==0
+    assert d['join']['scheduled_index']==0xffffffff and d['join']['capture_sequence']==0
+
+
 def verify_fixture(capture):
     assert len(capture['draws']) == 7 and len(capture['surfaces']) == 1
     assert capture['dropped'] == 0 and capture['failures'] == 0
@@ -1610,6 +1628,7 @@ def main():
     c = read_menu(a.path) if Path(a.path).suffix.lower()=='.json' else read(a.path)
     if a.verify_fixture:
         verify_fixture(c)
+        verify_hud_fixture(read(str(a.path)+'.hud'))
         sprite_path = Path(str(a.path) + '.sprite')
         assert dump_io.exists(sprite_path), 'sprite diagnostic fixture is required'   # NAME or NAME.z: the rig's writer compresses it
         verify_sprite_fixture(read(sprite_path))

@@ -62,6 +62,7 @@ public:
     // rig would otherwise miss, vertex shader bytes and surface included.
     static constexpr uint64_t kHoloGuiFxOff = kHoloGuiFxOffVs;
     static constexpr uint64_t kHud = 0xB7790CBFC6554097ull, kSprite=0xE508648660A352B2ull;
+    static constexpr uint64_t kOnFootHudA=0x95D01BA609BF7500ull,kOnFootHudB=0x46546443FD3C3F88ull;
     static constexpr uint64_t kSpritePs=0x63ABD86359B57D01ull;
     static constexpr uint64_t kPanel=0xA888D51024D9798Eull,kScreen=0x4EF6DDB075A927FAull;
     static constexpr uint64_t kVscreen=0x5C36AF051B98B9F1ull,kVscreenPs=0xCFE84157BC76E921ull;
@@ -139,6 +140,18 @@ public:
     static const GUID& effectLayoutKey() {
         static const GUID key={0x10e33b44,0x1cf4,0x4fa2,{0x82,0x1f,0x63,0x51,0xda,0xeb,0x43,0x99}};return key;
     }
+    // Read the original creation metadata, independently of diagnostic arming.
+    // No registry or borrowed semantic-name pointers survive layout creation.
+    static bool readLayout(ID3D11InputLayout* layout,Layout (&items)[32],UINT& count) noexcept {
+        count=0;
+        UINT bytes=sizeof(items);
+        if(!layout || FAILED(layout->GetPrivateData(effectLayoutKey(),&bytes,items)) ||
+           !bytes || bytes>sizeof(items) || bytes%sizeof(Layout))return false;
+        const UINT n=bytes/sizeof(Layout);
+        for(UINT i=0;i<n;++i)
+            if(!items[i].semantic[0] || !std::memchr(items[i].semantic,0,sizeof(items[i].semantic)))return false;
+        count=n;return true;
+    }
     // Any layout that reads the instance pool's per-instance record index is
     // a pool family (EB52 and its material layers, the unknown-A/B pairs,
     // 5B4D/BBE5 among them): the cull gate probe's geometry capture needs
@@ -150,7 +163,7 @@ public:
     }
     static void rememberLayout(ID3D11InputLayout* layout,const D3D11_INPUT_ELEMENT_DESC* e,UINT n,uint64_t vs) {
         if((!sourceEffect(vs) && !sourceMesh(vs) && !planetSurface(vs) && !solarDraw(vs) && vs!=kNight && vs!=kSprite && vs!=kBoltVs &&
-            !lateMenuFamily(vs) && !poolLayout(e,n)) || !layout || !e || !n || n>32)return;
+            !lateMenuFamily(vs) && vs!=kHud && vs!=0x94D5C556DFD6D705ull && !poolLayout(e,n)) || !layout || !e || !n || n>32)return;
         std::vector<Layout> items(n);
         for(UINT i=0;i<n;++i) {
             if(!e[i].SemanticName || strlen(e[i].SemanticName)>=64)return;
@@ -203,12 +216,14 @@ public:
         if(palettes[1]==bound)return 0;
         return -1;
     }
+    // These families need per-draw camera stamps, not inferred camera identity.
+    static bool watchedHud(uint64_t vs) {
+        return vs==kHolo || vs==kHoloGuiFxOff || vs==kHud || vs==kOnFootHudA || vs==kOnFootHudB;
+    }
     static bool watches(uint64_t vs) {
+        if(watchedHud(vs))return true;
         if(solarDraw(vs))return true;
         switch (vs) {
-        case kHolo:
-        case kHoloGuiFxOff:
-        case kHud:
         case kSprite:
         case kPanel:
         case kScreen:
@@ -501,6 +516,16 @@ public:
         if(!sourceMesh(vs))return;
         // Reserved ordinal distinct from the source camera and eye ledger.
         capture(ctx,frame,UINT32_MAX-1,vs,ps,kind,count,instances,startInstance,start,base,true);
+    }
+
+    // Attach owner-provided stamps only to the draw this call appended. A
+    // declined range, exhausted budget or unknown family leaves earlier rows alone.
+    void captureWatched(ID3D11DeviceContext* ctx,uint32_t frame,uint32_t renderFrame,int32_t eye,
+                        const EyeMeshJoinStamp& join,uint32_t ordinal,uint64_t vs,uint64_t ps,
+                        char kind,uint32_t count,uint32_t instances,uint32_t startInstance,uint32_t start,int32_t base) {
+        const size_t before=draws.size();
+        capture(ctx,frame,ordinal,vs,ps,kind,count,instances,startInstance,start,base,false,false,false,renderFrame,eye);
+        if(draws.size()>before)draws.back().join=join;
     }
 
     // The 12:02:29 exterior hull was absent from the UI/terrain snapshot;
@@ -965,11 +990,25 @@ public:
         ctx->VSGetConstantBuffers(0, 3, buffers);
         ctx->PSGetConstantBuffers(2, 1, buffers + 3);
         UINT constantFirst[3]{},constantCount[3]{};
-        if(lateEvidenceRole) {
+        const bool strictHud=watchedHud(vs) && !lateEvidenceRole;
+        bool rangesKnown=false;
+        if(lateEvidenceRole || strictHud) {
             Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ranged;
             if(SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ranged)))) {
                 for(unsigned i=0;i<3;++i){if(buffers[i])buffers[i]->Release();buffers[i]=nullptr;}
                 ranged->VSGetConstantBuffers1(0,3,buffers,constantFirst,constantCount);
+                rangesKnown=true;
+            }
+        }
+        // Ordinary records serialize payload origin zero, without CB range
+        // metadata. Refuse before any copies if that payload would include
+        // unbound constants. D3D11.0 has only whole-buffer bindings.
+        if(strictHud && rangesKnown)for(unsigned i=0;i<3;++i)if(buffers[i]) {
+            D3D11_BUFFER_DESC desc{};buffers[i]->GetDesc(&desc);
+            const uint32_t bytes=(std::min)(desc.ByteWidth,i==0?1024u:8192u);
+            if(constantFirst[i] || uint64_t(constantCount[i])*16u<bytes) {
+                for(auto* buffer:buffers)if(buffer)buffer->Release();
+                ++failures;return;
             }
         }
         if(vs==kNight && ps==kNightPs) {

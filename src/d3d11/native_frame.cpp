@@ -138,7 +138,7 @@ void refreshLowLatency(State& state, uint64_t cached, bool fromPresent) {
         const auto& cfg = edvr::Config::get();
         const Mode saved = (stamp & 1) ? parseMode(cfg.getString("fix.nvidia_reflex", "off")) : Mode::Off;
         const bool frameGenerationSelected = (stamp & 1) &&
-            edvr::nativeFgSelection(cfg.getString("fix.frame_generation", "off")).enabled();
+            edvr::nativeFgSelection(cfg.getString("fix.nvidia_frame_generation", "off")).enabled();
         // Explicit FG selection requires On even during warmup or native
         // fallback. With both saved features Off, the session stays inert.
         const Mode requested = forFrameGeneration(saved, frameGenerationSelected);
@@ -961,7 +961,7 @@ extern "C" HRESULT WINAPI edvrAcquireNativeFrame(
     const auto requested = edvr::runtimeVrProfile() && !edvr::graphicsRuntimeDisabled()
         ? edvr::native_reflex::forFrameGeneration(
               edvr::native_reflex::parseMode(cfg.getString("fix.nvidia_reflex", "off")),
-              edvr::nativeFgSelection(cfg.getString("fix.frame_generation", "off")).enabled())
+              edvr::nativeFgSelection(cfg.getString("fix.nvidia_frame_generation", "off")).enabled())
         : edvr::native_reflex::Mode::Off;
     state.lowLatencyStarted = requested != edvr::native_reflex::Mode::Off;
     if (state.lowLatencyStarted) {

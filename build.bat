@@ -823,7 +823,7 @@ if errorlevel 1 ( echo [edup] ERROR: ml64 failed & exit /b 1 )
 ml64.exe /nologo /c /Fo"%OBJ%\d3d11\weapon_ui_getter_probe.obj" "src\d3d11\weapon_ui_getter_probe.asm" >nul
 if errorlevel 1 ( echo [edup] ERROR: ml64 failed on weapon UI getter probe & exit /b 1 )
 
-python tools\compile_cache.py --prune --keep thunks.obj --keep weapon_ui_getter_probe.obj cl.exe %CFLAGS% %NGXFLAGS% %FSRFLAGS% %XESSFLAGS% %FSR4FLAGS% %REFLEXFLAGS% /Fo"%OBJ%\d3d11"\ ^
+python tools\compile_cache.py --prune --keep thunks.obj --keep weapon_ui_getter_probe.obj cl.exe %CFLAGS% /I"third_party\openxr\include" %NGXFLAGS% %FSRFLAGS% %XESSFLAGS% %FSR4FLAGS% %REFLEXFLAGS% /Fo"%OBJ%\d3d11"\ ^
 
     "src\common\log.cpp" "src\common\config.cpp" ^
     "src\common\config_audit.cpp" ^
@@ -1602,6 +1602,7 @@ if not exist "%OBJ%\uifg" mkdir "%OBJ%\uifg"
 %CC% /nologo /O2 /MT /std:c++17 /EHsc /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I"%GEN%" ^
     /Fo"%OBJ%\uifg\\" /Fe"%OBJ%\uifg\ui_layer_fg_test.exe" ^
     "tools\ui_layer_fg_test\ui_layer_fg_test.cpp" "src\d3d11\map_smaa.cpp" ^
+    "third_party\dxbc_hash\DxilHash.cpp" ^
     /link /INCREMENTAL:NO d3d11.lib
 if errorlevel 1 ( echo [edup] ERROR: UI FG adapter test build failed & exit /b 1 )
 "%OBJ%\uifg\ui_layer_fg_test.exe" || exit /b 1
@@ -4554,7 +4555,7 @@ REM nothing; the raw entries run with the route's internal scope up. A curved sc
 REM planned like a flat one, and a re-issue that did not land takes no eye (held by tools\vr_world_route_test\mutants.py --run).
 REM Built outside build\ like the seed rig above.
 if not exist "%OBJ%\uilayerworld" mkdir "%OBJ%\uilayerworld"
-%CC% /I"%GEN%" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
+%CC% /I"%GEN%" /I"third_party\openxr\include" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
     /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
     /Fo"%OBJ%\uilayerworld\\" /Fe"%OBJ%\uilayerworld\ui_layer_world_test.exe" ^
     "tools\ui_layer_world_test\ui_layer_world_test.cpp" "src\d3d11\ui_layer.cpp" "tools\sharp_weapons_test\cockpit_glass_stub.cpp" "src\d3d11\scope_zoom.cpp" "src\d3d11\map_smaa.cpp" ^
@@ -4564,6 +4565,29 @@ if not exist "%OBJ%\uilayerworld" mkdir "%OBJ%\uilayerworld"
 if errorlevel 1 ( echo [edup] ERROR: ui layer world test build failed & exit /b 1 )
 "%OBJ%\uilayerworld\ui_layer_world_test.exe" --dry-run || exit /b 1
 "%OBJ%\uilayerworld\ui_layer_world_test.exe" --self-test || exit /b 1
+exit /b 0
+
+:rig_native_hud_phase_test
+echo [edup] === native_hud_phase_test.exe ===
+REM Actual UI layer replay module plus synthetic shaders, WARP only. Independent
+REM ray/plane projection checks both eyes at 2x/3x, affine operator order, original-B
+REM screen/depth semantics, pre-writeback snapshots, HDR tone and fault restoration.
+REM The test macro exposes synthetic shader hashes only in this fixture executable.
+if not exist "%OBJ%\nativehudphase" mkdir "%OBJ%\nativehudphase"
+%CC% /I"%GEN%" /I"third_party\openxr\include" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
+    /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /DEDVR_NATIVE_HUD_PHASE_TEST ^
+    /Fo"%OBJ%\nativehudphase\\" /Fe"%OBJ%\nativehudphase\native_hud_phase_test.exe" ^
+    "tools\native_hud_phase_test\native_hud_phase_test.cpp" "tools\sharp_weapons_test\cockpit_glass_stub.cpp" ^
+    "src\d3d11\scope_zoom.cpp" "src\d3d11\map_smaa.cpp" ^
+    "src\common\config.cpp" "src\common\log.cpp" "src\common\guard.cpp" ^
+    "third_party\dxbc_hash\DxilHash.cpp" ^
+    /link /INCREMENTAL:NO d3d11.lib d3dcompiler.lib user32.lib
+if errorlevel 1 ( echo [edup] ERROR: native HUD phase module test build failed & exit /b 1 )
+"%OBJ%\nativehudphase\native_hud_phase_test.exe" --dry-run || exit /b 1
+"%OBJ%\nativehudphase\native_hud_phase_test.exe" --self-test || exit /b 1
+REM The red control must fail its numeric oracle, not fail to initialize.
+"%OBJ%\nativehudphase\native_hud_phase_test.exe" --red-post-writeback
+if not "%errorlevel%"=="1" ( echo [edup] ERROR: native HUD writeback red control did not fail numerically & exit /b 1 )
 exit /b 0
 
 :rig_ui_layer_device_test
@@ -4577,7 +4601,7 @@ REM composite shader and parameter buffer, both layers, the composite output -- 
 REM the caller's bindings come back. Then a same-device resize (uiLayerFlatRelease) at another size: the pixel again, nothing
 REM device-bound rebuilt. Built outside build\ like the world rig.
 if not exist "%OBJ%\uilayerdevice" mkdir "%OBJ%\uilayerdevice"
-%CC% /I"%GEN%" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
+%CC% /I"%GEN%" /I"third_party\openxr\include" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
     /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
     /Fo"%OBJ%\uilayerdevice\\" /Fe"%OBJ%\uilayerdevice\ui_layer_device_test.exe" ^
     "tools\ui_layer_device_test\ui_layer_device_test.cpp" "tools\ui_layer_device_test\ui_layer_device_bridge.cpp" "tools\sharp_weapons_test\cockpit_glass_stub.cpp" "src\d3d11\scope_zoom.cpp" "src\d3d11\map_smaa.cpp" ^
@@ -5169,7 +5193,7 @@ REM the named tone route re-issues its on/plain plan, and the flat output copy b
 REM Includes HUD-quality-off and HUD-free quality-on cases plus stale/alien target refusals. Its System32 D3D11 device
 REM lives beside its own objects, never beside build\d3d11.dll.
 if not exist "%OBJ%\flatweaponadmit" mkdir "%OBJ%\flatweaponadmit"
-%CC% /I"%GEN%" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
+%CC% /I"%GEN%" /I"third_party\openxr\include" /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
     /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /utf-8 ^
     /Fo"%OBJ%\flatweaponadmit\\" /Fe"%OBJ%\flatweaponadmit\flat_weapon_admission_test.exe" ^
     "tools\sharp_weapons_test\flat_weapon_admission_test.cpp" "tools\sharp_weapons_test\flat_weapon_bridge.cpp" "tools\sharp_weapons_test\cockpit_glass_stub.cpp" "src\d3d11\scope_zoom.cpp" "src\d3d11\map_smaa.cpp" ^

@@ -664,6 +664,43 @@ using UiLayerFgCaptureSink = bool(*)(void*, const UiLayerFgPlanes&) noexcept;
 bool uiLayerFgCaptureTo(ID3D11DeviceContext* context, uint64_t sequence, uint32_t eye,
     ID3D11Texture2D* frame, const uint32_t region[4], const float layerUv[4],
     UiLayerFgCaptureSink sink, void* cookie, UiLayerFgInfo* info = nullptr) noexcept;
+namespace native_hud_phase { struct Source; struct DrawGeometry; }
+// Captures the native draw replay for one generated phase. Its recorded pair,
+// route and history must match the coordinator's exact immutable source pair.
+// No phase exists implicitly: missing or failed replay refuses the source.
+bool uiLayerFgCapturePhaseTo(ID3D11DeviceContext* context, uint64_t sequence, uint32_t eye,
+    ID3D11Texture2D* frame, const uint32_t region[4], const float layerUv[4], unsigned phase,
+    const native_hud_phase::Source& pair, UiLayerFgCaptureSink sink, void* cookie,
+    UiLayerFgInfo* info = nullptr) noexcept;
+struct DrawArgs;
+// Borrowed only for the synchronous provider call. Reuse the original draw
+// offsets: shared bindings do not distinguish instanced object records.
+struct UiLayerNativeHudDrawArguments {
+    char kind = 0;
+    uint32_t count = 0, instances = 0;
+    const DrawArgs* offsets = nullptr;
+    bool valid() const noexcept {
+        return offsets && count && instances &&
+            (kind == 'D' || kind == 'I' || kind == 'N' || kind == 'X') &&
+            ((kind == 'N' || kind == 'X') || instances == 1);
+    }
+};
+// Read-only draw evidence supplied while original bindings are live. The
+// provider must prove actual metric W, attachment and effective projection for
+// this shader/object draw, including placement overrides and current CB ranges.
+// Hash membership alone is not evidence. gameEye and jittered tangents must
+// match the supplied temporal B endpoint; unsupported placement returns false.
+using UiLayerNativeHudGeometryProvider = bool (*)(ID3D11DeviceContext*,
+    const native_hud_phase::Source&, unsigned eye, uint64_t vsHash, uint64_t psHash,
+    const UiLayerNativeHudDrawArguments&, native_hud_phase::DrawGeometry&) noexcept;
+void uiLayerSetNativeHudGeometryProvider(UiLayerNativeHudGeometryProvider) noexcept;
+using UiLayerNativeHudDraw = void (*)(void*);
+// Replays the decided original draw after the primary/multiply issues and
+// BEFORE native depth/stencil writeback, while all game bindings remain live.
+// Each successful replay contributes to a phase's private native L/T/M planes.
+void uiLayerNativeHudPhases(ID3D11DeviceContext*, UiLayerNativeHudDraw, void*,
+    const UiLayerNativeHudDrawArguments& = {}) noexcept;
+void uiLayerNativeHudTonePhases(ID3D11DeviceContext*, UiLayerNativeHudDraw, void*) noexcept;
 // The frame that arrived at this eye's door this sequence is exactly the temporal pass's output
 // (EDVR's own, rewritten in full each frame): the `ownedFrame` of a composite over `source`.
 bool uiLayerDoorFromPass(uint32_t eye);

@@ -1,5 +1,10 @@
 #include "native_on_foot.h"
 #include "native_preview_camera.h"
+#include "native_hud_submit.h"
+#include "native_hud_phase_bridge.h"
+#include "object_record_writer_hook.h"
+#include "engine_velocity_emit.h"
+#include "vr_camera_census.h"
 
 #include <windows.h>
 #include <d3d11.h>   // F18: the body cull's rasterizer-state clones
@@ -2728,6 +2733,119 @@ using F9Fn4 = uint64_t(__fastcall*)(void*, void*, uint64_t, uint64_t);
 using F9Fn6 = uint64_t(__fastcall*)(void*, void*, uint64_t, uint64_t, uint64_t, uint64_t);
 using F9Fn3 = uint64_t(__fastcall*)(void*, void*, void*);
 
+// Native HUD evidence lives only across the synchronous HRC/instance calls.
+// Render-frame freshness and copier-frame identity deliberately use separate clocks.
+struct NativeHudPlacementReceipt {
+    native_hud_submit::Token token{};
+    uint32_t nativeFrame=0;
+    uintptr_t hrc=0;
+    std::array<uintptr_t,nofoot::kF9Hrc> instances{};
+    float applied[2][16]{};
+    native_hud_phase::Source source{};
+    bool valid=false;
+};
+thread_local NativeHudPlacementReceipt* g_nativeHudPlacementTls=nullptr;
+thread_local native_hud_submit::Submit* g_nativeHudSubmitTls=nullptr;
+std::atomic<uint64_t> g_nativeHudPlacementSerial{0},g_nativeHudSubmitSerial{0};
+std::atomic<bool> g_nativeHudWriterActive{false};
+
+// Source metadata comes from the announced immutable pair, never a later pose
+// query. Failure or disagreement cannot issue a partial token.
+bool nativeHudCurrentSource(native_hud_submit::Token& token,
+                            native_hud_phase::Source& source) noexcept {
+    if (!native_hud_phase::enabled.load(std::memory_order_acquire)) return false;
+    const uint64_t sequence=nativeTemporalFrameSequence();
+    // Capture the owner's frame and lifecycle together before submitting work.
+    // Rechecks compare this context; they never restamp the original receipt.
+    if (!sequence || !native_hud_placement::captureClaimContext(token) ||
+        !token.renderFrame || !token.ownerGeneration || !native_hud_phase::source(sequence,source)) return false;
+    const auto& current=source.current;
+    const auto& temporal=source.temporalCurrent;
+    if (current.sequence!=sequence || temporal.sequence!=sequence ||
+        !current.generation || temporal.generation!=current.generation ||
+        !current.referenceGeneration || temporal.referenceGeneration!=current.referenceGeneration) return false;
+    token.sourceSequence=sequence;
+    token.sourceGeneration=current.generation;
+    token.referenceGeneration=current.referenceGeneration;
+    return true;
+}
+
+bool nativeHudReadAppend(uintptr_t dictionary,uintptr_t entry,
+                         native_hud_submit::AppendState& state) noexcept {
+    namespace emit=engine_velocity_emit;
+    if (dictionary<emit::kOwnerDictionary || !entry || entry>UINTPTR_MAX-emit::kEntryTail) return false;
+    const uintptr_t owner=dictionary-emit::kOwnerDictionary;
+    state={};state.entry=entry;
+    // Epoch and count share the existing owner count's eight-byte window.
+    if (!guardedRead(owner+emit::kOwnerCount-sizeof(uint32_t),&state.epoch,sizeof(state.epoch)) ||
+        !guardedRead(owner+emit::kOwnerCount,&state.ownerCount,sizeof(state.ownerCount)) ||
+        !guardedRead(entry+emit::kEntryTail,&state.tail,sizeof(state.tail))) return false;
+    if (state.tail==entry+emit::kEntryAnchor) return true;
+    if (!state.tail || state.tail>UINTPTR_MAX-(emit::kNodeRecords+emit::kNodeCapacity*emit::kItemBytes)) return false;
+    uintptr_t next=0;
+    return guardedRead(state.tail,&next,sizeof(next)) && next==entry+emit::kEntryAnchor &&
+        guardedRead(state.tail+emit::kNodePrev,&state.previous,sizeof(state.previous)) &&
+        guardedRead(state.tail+emit::kNodeCount,&state.tailCount,sizeof(state.tailCount)) &&
+        state.tailCount>0 && state.tailCount<=emit::kNodeCapacity;
+}
+
+uint64_t nativeHudBeginLookup(uintptr_t dictionary,uintptr_t key,uintptr_t record) noexcept {
+    auto* submit=g_nativeHudSubmitTls;
+    if (!submit || !native_hud_submit::lookup(*submit,key,0x180u)) return 0;
+    if (!guardedRead(record,submit->record.data(),sizeof(submit->record))) {
+        submit->refused=true;return 0;
+    }
+    submit->dictionary=dictionary;
+    return submit->token.submitSerial;
+}
+void nativeHudCompleteLookup(uint64_t serial,uintptr_t entry) noexcept {
+    auto* submit=g_nativeHudSubmitTls;
+    if (!submit || submit->token.submitSerial!=serial || submit->refused) return;
+    if (!nativeHudReadAppend(submit->dictionary,entry,submit->before)) submit->refused=true;
+}
+const NativeHudWriterObserver g_nativeHudWriterObserver{&nativeHudBeginLookup,&nativeHudCompleteLookup};
+
+void nativeHudWriterTick() noexcept {
+    const bool wanted=nativeOnFootActive() && native_hud_phase::enabled.load(std::memory_order_acquire) &&
+        native_hud_placement::g_claimNativeHud.load(std::memory_order_acquire) &&
+        g_meshCreateLive.load(std::memory_order_relaxed);
+    if (wanted==g_nativeHudWriterActive.load(std::memory_order_acquire)) return;
+    if (!wanted) {
+        g_nativeHudWriterActive.store(false,std::memory_order_release);
+        detachNativeHudWriterObserver(&g_nativeHudWriterObserver);
+    } else if (std::strcmp(attachNativeHudWriterObserver(&g_nativeHudWriterObserver),"installed")==0) {
+        g_nativeHudWriterActive.store(true,std::memory_order_release);
+    }
+}
+
+// Recheck the placement and source after submit. Record bytes validate the
+// selected slot; they never select an instance, source, or submission.
+void nativeHudFinishSubmit(native_hud_submit::Submit& submit,
+                           const NativeHudPlacementReceipt* placement) noexcept {
+    namespace emit=engine_velocity_emit;
+    if (!placement || !placement->valid || submit.refused || submit.lookups!=1 || !submit.before.entry ||
+        !g_nativeHudWriterActive.load(std::memory_order_acquire) ||
+        placement->nativeFrame!=nativeOnFootRenderFrame()) return;
+    native_hud_submit::Token current{};
+    native_hud_phase::Source source{};
+    if (!nativeHudCurrentSource(current,source) || !native_hud_submit::sameSource(submit.token,current)) return;
+    for (unsigned i=0;i<2;++i) {
+        float matrix[16]{};
+        const uintptr_t offset=i?nofoot::kHudMatrix2Off:nofoot::kF9HrcMatrixOff;
+        if (!guardedRead(placement->hrc+offset,matrix,sizeof(matrix)) ||
+            std::memcmp(matrix,placement->applied[i],sizeof(matrix))) return;
+    }
+    native_hud_submit::AppendState after{};
+    if (!nativeHudReadAppend(submit.dictionary,submit.before.entry,after) ||
+        !native_hud_submit::oneAppend(submit.before,after,submit.before.entry+emit::kEntryAnchor,emit::kNodeCapacity)) return;
+    const uintptr_t address=after.tail+emit::kNodeRecords+(after.tailCount-1)*emit::kItemBytes;
+    std::array<uint32_t,84> native{};
+    static_assert(sizeof(native)==emit::kItemBytes,"HRC records use the native copy owner's stride");
+    if (guardedRead(address,native.data(),sizeof(native)))
+        native_hud_submit::complete(submit,after,submit.before.entry+emit::kEntryAnchor,
+                                   emit::kNodeCapacity,address,native,current);
+}
+
 // Weapon UI proof: the AR renderer is scoped only around its original call; submit callbacks copy scalars and never retain game pointers.
 uint64_t f30Qpc() noexcept;
 bool opticItemRead(uint32_t* serial, char name[64]) noexcept;
@@ -3630,6 +3748,7 @@ void f13PlaceHud(void* hrcPtr, uintptr_t listB) noexcept {
         g_f12Hrc = h;
         for (auto& m : g_f12Mat) m = F12Matrix{};
     }
+    float applied[2][16]{};
     const uint32_t offs[2] = {nofoot::kF9HrcMatrixOff, nofoot::kHudMatrix2Off};
     for (size_t i = 0; i < 2; ++i) {
         float cur[16] = {};
@@ -3637,6 +3756,7 @@ void f13PlaceHud(void* hrcPtr, uintptr_t listB) noexcept {
             f12Stand("a placement matrix could not be read");
             return;
         }
+        std::memcpy(applied[i],cur,sizeof(cur));
         F12Matrix& m = g_f12Mat[i];
         const bool ours = m.have && std::memcmp(cur, m.written, sizeof(cur)) == 0;
         if (ours && neutral) {
@@ -3645,6 +3765,7 @@ void f13PlaceHud(void* hrcPtr, uintptr_t listB) noexcept {
                 f12Stand("a placement matrix could not be written");
                 return;
             }
+            std::memcpy(applied[i],m.base,sizeof(m.base));
             m.have = false;
             continue;
         }
@@ -3657,10 +3778,40 @@ void f13PlaceHud(void* hrcPtr, uintptr_t listB) noexcept {
             f12Stand("a placement matrix could not be written");
             return;
         }
+        std::memcpy(applied[i],target,sizeof(target));
         std::memcpy(m.written, target, sizeof(target));
         m.in = in;
         m.have = true;
     }
+    auto* receipt=g_nativeHudPlacementTls;
+    if (!receipt || receipt->hrc!=h) return;
+    for (unsigned i=0;i<2;++i) {
+        float readback[16]{};
+        if (!guardedRead(h+offs[i],readback,sizeof(readback)) ||
+            std::memcmp(readback,applied[i],sizeof(readback))) return;
+        for (float value:readback) if (!std::isfinite(value)) return;
+    }
+    if (wantHead) {
+        // F34 always uses AFTER order. Even zero configured smoothing may
+        // retain an older smooth sample, so require the actual input too.
+        F13Head raw{};
+        const char* why=nullptr;
+        if (!in.head || g_followSmoothMs.load(std::memory_order_relaxed)!=0 ||
+            !f13ReadHeadInto(listB,raw,&why) || std::memcmp(in.C,raw.C,sizeof(in.C))) return;
+        const float* head=receipt->source.temporalCurrent.head;
+        // Native temporal is column-vector 3x4; F13 uses row-vector 4x4.
+        // This checks a receipt already identified by source sequence. It
+        // never discovers identity by matching a matrix.
+        for (unsigned row=0;row<3;++row) {
+            for (unsigned col=0;col<3;++col)
+                if (!std::isfinite(head[row*4+col]) || std::fabs(in.C[col*4+row]-head[row*4+col])>1.e-5f) return;
+            if (!std::isfinite(head[row*4+3]) || std::fabs(in.C[12+row]-head[row*4+3])>1.e-5f) return;
+        }
+        receipt->token.attachment=native_hud_placement::Attachment::HeadLocked;
+    } else if (!in.head) receipt->token.attachment=native_hud_placement::Attachment::ReferenceSpace;
+    else return;
+    std::memcpy(receipt->applied,applied,sizeof(applied));
+    receipt->valid=true;
 }
 
 double f13YawDeg(const float* C) noexcept {
@@ -5351,6 +5502,37 @@ void f116Tick(uint64_t now) {
 // F22: defined with the look-to-aim block below. Reads list B into the look head when the frame thread wants it (never stands anything down).
 void lookReadHeadP2(uintptr_t listB) noexcept;
 
+// Only scalar/trivial caller-owned state crosses the SEH cleanup frame.
+struct HrcGameCall {
+    F9Fn6 original;
+    void* hrc;
+    void* a2;
+    uint64_t a3,a4,a5,a6;
+};
+uint64_t invokeHrcOriginal(void* context) {
+    const auto& call=*static_cast<HrcGameCall*>(context);
+    f13PlaceHud(call.hrc,static_cast<uintptr_t>(call.a3));
+    return call.original(call.hrc,call.a2,call.a3,call.a4,call.a5,call.a6);
+}
+struct InstanceGameCall {
+    F9Fn4 original;
+    void* instance;
+    void* view;
+    uint64_t r8,r9;
+    bool previousWeaponValid;
+    unsigned char previousWeapon[sizeof(WeaponUiPartSample)];
+};
+uint64_t invokeInstanceOriginal(void* context) {
+    const auto& call=*static_cast<InstanceGameCall*>(context);
+    return call.original(call.instance,call.view,call.r8,call.r9);
+}
+void restoreWeaponSubmit(void* context) noexcept {
+    const auto& call=*static_cast<InstanceGameCall*>(context);
+    if (call.previousWeaponValid)
+        std::memcpy(&g_weaponUiMatchedSubmitTls,call.previousWeapon,sizeof(call.previousWeapon));
+    g_weaponUiMatchedSubmitTlsValid=call.previousWeaponValid;
+}
+
 // P2: rcx = HRC, and five more arguments, all forwarded (the later chunks were not scanned for stack arguments).
 uint64_t __fastcall f9HrcSubmitHooked(void* hrc, void* a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
     const F9Fn6 original = reinterpret_cast<F9Fn6>(g_f9Probe[1].original);
@@ -5360,8 +5542,21 @@ uint64_t __fastcall f9HrcSubmitHooked(void* hrc, void* a2, uint64_t a3, uint64_t
     // F116: while a terminal fills the view, nothing is submitted and nothing written, as when the game's own gate answers no (it returns 0 before anything
     // with a side effect). The counters' read inside is logged only.
     if (f116Hrc(hrc)) return 0;
-    f13PlaceHud(hrc, static_cast<uintptr_t>(a3));   // F12/F13: the HUD placement (distance, size, head), before the original runs
-    return original(hrc, a2, a3, a4, a5, a6);
+    NativeHudPlacementReceipt placement{};
+    placement.hrc=reinterpret_cast<uintptr_t>(hrc);
+    placement.nativeFrame=nativeOnFootRenderFrame();
+    const bool collect=g_nativeHudWriterActive.load(std::memory_order_acquire) &&
+        nativeHudCurrentSource(placement.token,placement.source);
+    if (collect) {
+        placement.token.placementSerial=g_nativeHudPlacementSerial.fetch_add(1,std::memory_order_relaxed)+1;
+        for (size_t i=0;i<placement.instances.size();++i)
+            if (!guardedRead(placement.hrc+nofoot::kF9HrcInst0Off+i*sizeof(uintptr_t),&placement.instances[i],sizeof(uintptr_t)))
+                placement.instances[i]=0;
+    }
+    if (g_nativeHudPlacementTls) g_nativeHudPlacementTls->valid=false;
+    HrcGameCall call{original,hrc,a2,a3,a4,a5,a6};
+    return native_hud_submit::invokeGameCall(g_nativeHudPlacementTls,collect?&placement:nullptr,
+                                             &invokeHrcOriginal,&call);
 }
 
 // P3: rcx = instance, rdx = view, r8d. Compares rcx against the three HRC instances only.
@@ -5370,9 +5565,9 @@ uint64_t __fastcall f9InstSubmitHooked(void* inst, void* view, uint64_t r8, uint
     if (!original) return 0;
     g_f135Ctr.add(nofoot::f135::kInstSubmit);   // F135
     // F100: the 260-byte sample is saved and restored only when it is valid (its one reader, nativeOnFootWeaponUiCurrentSubmit, reads the flag first).
-    const bool previousSubmitValid=g_weaponUiMatchedSubmitTlsValid;
-    alignas(WeaponUiPartSample) unsigned char previousSubmit[sizeof(WeaponUiPartSample)];
-    if(previousSubmitValid)std::memcpy(previousSubmit,&g_weaponUiMatchedSubmitTls,sizeof(previousSubmit));
+    InstanceGameCall call{original,inst,view,r8,r9,g_weaponUiMatchedSubmitTlsValid,{}};
+    if (call.previousWeaponValid)
+        std::memcpy(call.previousWeapon,&g_weaponUiMatchedSubmitTls,sizeof(call.previousWeapon));
     g_weaponUiMatchedSubmitTlsValid=false;
     const uintptr_t ia = reinterpret_cast<uintptr_t>(inst);
     const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -5382,9 +5577,24 @@ uint64_t __fastcall f9InstSubmitHooked(void* inst, void* view, uint64_t r8, uint
         if (ia && g_hrcInst[i].load(std::memory_order_relaxed) == ia) k = static_cast<int>(i);
     }
     if (k >= 0 && !g_f9Stop[2].load(std::memory_order_relaxed)) f9RecordInst(f9State(), static_cast<uint8_t>(k), view);
-    const uint64_t result=original(inst, view, r8, r9);
-    if(previousSubmitValid)std::memcpy(&g_weaponUiMatchedSubmitTls,previousSubmit,sizeof(previousSubmit));
-    g_weaponUiMatchedSubmitTlsValid=previousSubmitValid;
+    native_hud_submit::Submit hudSubmit{};
+    const auto* placement=g_nativeHudPlacementTls;
+    if (placement && placement->valid) {
+        size_t matches=0;
+        for (uintptr_t candidate:placement->instances) if (ia && candidate==ia) ++matches;
+        native_hud_submit::Token current{};
+        native_hud_phase::Source source{};
+        if (matches==1 && placement->nativeFrame==nativeOnFootRenderFrame() &&
+            nativeHudCurrentSource(current,source) && native_hud_submit::sameSource(placement->token,current)) {
+            hudSubmit.token=placement->token;
+            hudSubmit.token.instance=ia;
+            hudSubmit.token.submitSerial=g_nativeHudSubmitSerial.fetch_add(1,std::memory_order_relaxed)+1;
+        }
+    }
+    if (g_nativeHudSubmitTls) g_nativeHudSubmitTls->refused=true;
+    const uint64_t result=native_hud_submit::invokeGameCall(g_nativeHudSubmitTls,&hudSubmit,
+        &invokeInstanceOriginal,&call,&restoreWeaponSubmit);
+    nativeHudFinishSubmit(hudSubmit,placement);
     return result;
 }
 
@@ -38732,6 +38942,7 @@ void nativeOnFootFrameBoundary(uint32_t frameNo) {
     f111Tick(now);   // F111: the panel pointer instrument (read only): its hooks once, their gate, its lines
     weaponUiTelemetryTick(now);
     f13FrameTick(now);
+    nativeHudWriterTick();
     // F22: the training load wait and probe A (read only, VR, once); the look's two hooks (once, when its key first reads on); the look controller;
     // and the total the runtime reads for its compensation (every frame).
     installF22ProbesOnce();

@@ -484,7 +484,7 @@ int wmain(int argc, wchar_t** argv) {
               "switching back to VR resumes the retained frame owner without creating a new session");
 
         cfg.set("fix.nvidia_reflex", "off");
-        cfg.set("fix.frame_generation", "2x");
+        cfg.set("fix.nvidia_frame_generation", "2x");
         updateOnGamePresent(device.Get());
         check(g_latencyCalls.size() == 5 && g_latencyCalls.back().mode == Mode::On,
               "selecting frame generation requests low latency before the first generated frame");
@@ -520,11 +520,11 @@ int wmain(int argc, wchar_t** argv) {
         const auto renewedOn = confirmedFrameGenerationProof(device.Get(), request.generation);
         check(renewedOn && renewedOn != recoveredOn && g_latencyCalls.size() == 5,
               "effective On recovery publishes another proof within the same device and generation");
-        cfg.set("fix.frame_generation", "auto");
+        cfg.set("fix.nvidia_frame_generation", "auto");
         updateOnGamePresent(device.Get());
         check(g_latencyCalls.size() == 5 && cfg.getString("fix.nvidia_reflex", "") == "off",
               "a cadence change preserves the saved Off preference without a driver write");
-        cfg.set("fix.frame_generation", "off");
+        cfg.set("fix.nvidia_frame_generation", "off");
         updateOnGamePresent(device.Get());
         check(g_latencyCalls.size() == 6 && g_latencyCalls.back().mode == Mode::Off,
               "disabling frame generation restores the saved Off preference");
@@ -6810,7 +6810,7 @@ int wmain(int argc, wchar_t** argv) {
         using edvr::native_reflex::updateOnGamePresent;
         auto& cfg = edvr::Config::get();
         cfg.set("fix.nvidia_reflex", "off");
-        cfg.set("fix.frame_generation", "2x");
+        cfg.set("fix.nvidia_frame_generation", "2x");
         g_reportFrameAvailable = false;
         auto pendingRequest = request;
         pendingRequest.generation = 44;
@@ -6833,7 +6833,7 @@ int wmain(int argc, wchar_t** argv) {
         check(pendingTable.close(pendingTable.context) == S_OK && g_latencyCalls.size() == beforeClose + 1 &&
               g_latencyCalls.back().mode == edvr::native_reflex::Mode::Off && g_latencyCalls.back().alreadyOwned,
               "closing after qualification withdraws the owned On mode");
-        cfg.set("fix.frame_generation", "off");
+        cfg.set("fix.nvidia_frame_generation", "off");
         cfg.set("fix.nvidia_reflex", "on");
     }
     {
@@ -6896,7 +6896,7 @@ int wmain(int argc, wchar_t** argv) {
         using namespace edvr::native_reflex;
         auto& cfg = edvr::Config::get();
         cfg.set("fix.nvidia_reflex", "off");
-        cfg.set("fix.frame_generation", "2x");
+        cfg.set("fix.nvidia_frame_generation", "2x");
         const auto writes = g_latencyCalls.size(), retries = size_t(g_enrollmentRetries);
         auto replacement = request;
         replacement.generation = 46;
@@ -6922,7 +6922,7 @@ int wmain(int argc, wchar_t** argv) {
               !confirmedFrameGenerationProof(device.Get(), replacement.generation - 1),
               "first qualified source reconfirms the same replacement without another restart");
         check(replacementTable.close(replacementTable.context) == S_OK, "the replacement owns normal Off cleanup");
-        cfg.set("fix.frame_generation", "off");
+        cfg.set("fix.nvidia_frame_generation", "off");
     }
     {
         using edvr::native_reflex::Mode;

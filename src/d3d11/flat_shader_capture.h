@@ -4,7 +4,13 @@
 #include <cstdint>
 
 namespace edvr {
-// Creation-time cache for the manually armed, exact-resource producer probe.
+// The same creation-time cache serves the flat producer probe and native VR
+// HUD programs. Retain VR VS/PS even before FG is enabled, so a later enable
+// can resolve original bytecode. Other stages remain exclusive to flat scope.
+inline constexpr bool flatProbeShaderRetain(bool flatScope,bool vrScope,char stage) {
+    return flatScope || (vrScope && (stage=='v' || stage=='p'));
+}
+// Shared bounded storage; VR retention adds no cache and performs no dumps.
 // Count and byte budgets are independent; arithmetic never wraps.
 inline constexpr bool flatProbeShaderFits(size_t count, size_t used, size_t incoming) {
     constexpr size_t budget = 16u * 1024u * 1024u;

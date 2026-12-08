@@ -3,6 +3,9 @@
 #include "frame_generation_coordinator.h"
 #include "ui_layer.h"
 #include "scene_projection_capture.h"
+#include "native_hud_camera.h"
+#include "native_hud_projection_gpu.h"
+#include "vr_camera_census.h"
 #include "temporal_history.h"
 #include "flat_stationary_camera_capture.h"   // mapCameraChanges, mapCameraAnyOpen: the map camera's pose is the map frames' stillness signal
 #include "../common/runtime_profile.h"
@@ -2957,6 +2960,7 @@ struct RigidDrawRows {
     uint32_t frame = 0, seq = 0, writesAtDraw = 0, observedWritesAtDraw = 0;
     uint32_t observedEvictionsAtDraw = 0;
     bool seen = false, observed = false, valid = false;
+    native_hud_camera::Sample nativeHud;
 };
 struct ObservedRowsWrite {
     const void* resource = nullptr;
@@ -3014,6 +3018,7 @@ uint32_t g_camPairs = 0;
 bool     g_camNoted = false;
 RowsChoiceCapture g_rowsChoice;
 RigidDrawRows g_rigidDraw[2];
+native_hud_projection::Reader g_nativeHudCameraReader;
 RigidDrawRows g_prevRigidDraw[2];
 struct CantedWorldStats {
     uint32_t examined = 0, geometry = 0, cameraPairs = 0, parallel = 0, canted = 0, mapped = 0;
@@ -6511,8 +6516,13 @@ bool temporalPassWantsRigidDraw(int eye) {
     return !g_rigidDraw[eye].seen || g_rigidDraw[eye].frame != g_rowsFrame;
 }
 
-void temporalPassNoteRigidDraw(int eye, const void* resource, uint64_t vertexShaderHash) {
-    if (!temporalPassWantsRigidDraw(eye)) return;
+bool temporalPassWantsNativeHudCameraDraw(int eye) {
+    return eye>=0 && eye<=1 && temporalPassNativeHudCameraWanted() && !runtimeFlatProfile() &&
+        (!g_rigidDraw[eye].seen || g_rigidDraw[eye].frame!=g_rowsFrame);
+}
+
+void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* resource, uint64_t vertexShaderHash) {
+    if (!temporalPassWantsRigidDraw(eye) && !temporalPassWantsNativeHudCameraDraw(eye)) return;
     RigidDrawRows sample{};
     sample.seen = true;
     sample.frame = g_rowsFrame;
@@ -6532,7 +6542,43 @@ void temporalPassNoteRigidDraw(int eye, const void* resource, uint64_t vertexSha
             sample.projection = observed->projection;
         }
     }
+    // Read the current shader-visible range at the world draw, independently
+    // of AA's mapped-write tracker and before the HUD can replace this camera.
+    if(ctx && native_hud_phase::enabled.load(std::memory_order_acquire) && !runtimeFlatProfile()) {
+        native_hud_camera::PairProvider absent=nullptr;
+        native_hud_camera::pairProvider.compare_exchange_strong(absent,&temporalPassNativeHudCameraPair,
+            std::memory_order_acq_rel,std::memory_order_acquire);
+        const uint64_t sequence=nativeTemporalFrameSequence();
+        native_hud_phase::Source source;
+        native_hud_projection::Reader::Snapshot captured;
+        if(sequence && native_hud_phase::source(sequence,source) &&
+           source.current.sequence==sequence &&
+           g_nativeHudCameraReader.read(ctx,1,270,captured) &&
+           captured.sceneBuffer.Get()==resource && nativeTemporalFrameSequence()==sequence &&
+           native_hud_camera::finiteRows(captured.scene.view)) {
+            auto& camera=sample.nativeHud;
+            std::memcpy(camera.rows,captured.scene.view,sizeof(camera.rows));
+            camera.sequence=sequence;camera.generation=source.current.generation;
+            camera.referenceGeneration=source.current.referenceGeneration;
+            camera.vertexShader=vertexShaderHash;camera.resource=reinterpret_cast<uintptr_t>(resource);
+            camera.firstConstant=captured.sceneFirst;camera.constantCount=captured.sceneCount;
+            camera.sceneFrame=g_rowsFrame;camera.drawOrdinal=detail::g_cameraDrawCount;camera.valid=true;
+        }
+    }
     g_rigidDraw[eye] = sample;
+}
+
+void temporalPassNoteRigidDraw(int eye, const void* resource, uint64_t vertexShaderHash) {
+    temporalPassNoteRigidDraw(nullptr,eye,resource,vertexShaderHash);
+}
+
+bool temporalPassNativeHudCameraPair(unsigned eye, uint64_t previousSequence,
+                                    uint64_t currentSequence, native_hud_camera::Pair& out) {
+    if(eye>1 || !native_hud_phase::enabled.load(std::memory_order_acquire) || runtimeFlatProfile())return false;
+    const auto& current=g_rigidDraw[eye];
+    if(current.frame!=g_rowsFrame || nativeTemporalFrameSequence()!=currentSequence)return false;
+    return native_hud_camera::select(g_prevRigidDraw[eye].nativeHud,current.nativeHud,
+                                     previousSequence,currentSequence,out);
 }
 
 namespace {
@@ -6724,7 +6770,7 @@ static void temporalPassSkyDiagTick() {
 
 void temporalPassFrameBoundary() {
     g_eyeFinalClock.boundary(g_eyeFinalRun.armed);
-    if (!detail::g_temporalPassWantedFssChrome) return;
+    if (!detail::g_temporalPassWantedFssChrome && !native_hud_phase::enabled.load(std::memory_order_acquire)) return;
     for (int eye = 0; eye < 2; ++eye) {
         if (g_rigidDraw[eye].seen && g_rigidDraw[eye].frame == g_rowsFrame) {
             g_prevRigidDraw[eye] = g_rigidDraw[eye];
@@ -6732,6 +6778,9 @@ void temporalPassFrameBoundary() {
             g_prevRigidDraw[eye] = RigidDrawRows{};
         }
     }
+    // Camera evidence advances even with AA off. Do not warm shaders, choose
+    // SR camera rows, or advance AA history merely to retain the two samples.
+    if(!detail::g_temporalPassWantedFssChrome) { ++g_rowsFrame; return; }
     // The frame's full camera-write count, for the burst offset the dump joins by frame; P3's window; no write waits for a draw across a frame.
     closeWriteDraws();
     g_burst.push(g_rowsFrame, g_rowsWrites);
@@ -7302,6 +7351,10 @@ static void pollAirborneCompanion() {
 }
 
 void temporalPassShutdown() {
+    auto cameraProvider=&temporalPassNativeHudCameraPair;
+    native_hud_camera::pairProvider.compare_exchange_strong(cameraProvider,nullptr,std::memory_order_acq_rel);
+    g_nativeHudCameraReader.reset();
+    for(unsigned eye=0;eye<2;++eye){g_rigidDraw[eye]={};g_prevRigidDraw[eye]={};}
     if(g_airborneCompanion.request.state!=edvr::eye_airborne_capture::State::Idle)
         Log::get().note("eye capture: airborne companion parent=%ls cancelled reason=shutdown state=%s",g_airborneCompanion.parentStamp,airborneCompanionStateName(g_airborneCompanion.request.state));
     g_airborneCompanion=AirborneCompanionRequest{};

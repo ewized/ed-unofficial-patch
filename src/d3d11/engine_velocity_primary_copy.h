@@ -3,6 +3,7 @@
 // copier's source address, never from a pose/content match. Source relocation
 // or reuse must invalidate/transfer its claim before another copier can see it.
 #include "engine_velocity_emit.h"
+#include "native_hud_placement.h"
 #include "engine_motion_cpu.h"   // the render thread's id (emcpu::g_gate) and the clock, for the lock instrument below
 #include <d3d11.h>
 #include "engine_velocity_primary_copy_shader.h"
@@ -27,20 +28,29 @@ using Microsoft::WRL::ComPtr;
 constexpr uint32_t kWords=84,kBytes=336,kMaxEmissions=16384,kMaxPatches=16384,kMaxPools=32;
 struct Patch { uint32_t slot=0,marker=0; std::array<uint32_t,kWords> native{}; emit::Pose previous{}; };
 static_assert(sizeof(Patch)==364,"GPU structured patch layout");
-struct Emission { Patch patch; uint32_t frame=0; };
+// One source-address owner; exact bytes are shared by independent motion and HUD claims.
+struct Emission {
+    std::array<uint32_t,kWords> native{};
+    emit::Pose previous{};
+    native_hud_placement::NativeHudPlacementToken nativeHud{};
+    uint32_t marker=0,frame=0;
+    bool hasMotion=false,hasNativeHud=false;
+};
 struct Pool {
     ComPtr<ID3D11Buffer> held;
     uintptr_t base=0; uint32_t bytes=0,frame=0;
     uint64_t sequence=0,generation=0;
     bool active=false,valid=false;
     std::unordered_map<uint32_t,Patch> patches;
-    // A conservative bound on the slots of `patches`: every patch's slot is in [patchLo, patchHi] whenever the map is not empty.
+    std::unordered_map<uint32_t,native_hud_placement::NativeHudPlacementToken> nativeHud;
+    // A conservative bound on motion and HUD slots: every retained claim is in [patchLo, patchHi].
     // Raised by notePatch before an insert, reset by clearPatches; an erase leaves it as it was (wider, never narrower). It is what the
     // copier's claim check reads (through the published view) to know that a copy range holds no patch to erase.
     uint32_t patchLo=~0u,patchHi=0;
 };
 inline void notePatch(Pool& p,uint32_t slot) noexcept {if(slot<p.patchLo)p.patchLo=slot;if(slot>p.patchHi)p.patchHi=slot;}
-inline void clearPatches(Pool& p) noexcept {p.patches.clear();p.patchLo=~0u;p.patchHi=0;}
+// The published bounds and every invalidation cover both kinds of retained claim.
+inline void clearPatches(Pool& p) noexcept {p.patches.clear();p.nativeHud.clear();p.patchLo=~0u;p.patchHi=0;}
 enum class ScatterFailure { None,Arguments,Descriptor,Bound,Shader,Upload,Map,View,Counts,Unexpected };
 inline const char* scatterFailureName(ScatterFailure f) {
     constexpr const char* names[]={"none","arguments","descriptor","clone_bound","shader","upload","map","view","counts","unexpected"};
@@ -69,6 +79,11 @@ inline Stats g_stats;
 inline uint32_t g_overflowFrame=~0u;
 inline uint32_t g_emissionFrame=~0u;
 inline uint64_t g_emissionEpoch=1;
+// HUD callbacks enter without the engine mutex. Admission and the raw atomic
+// frame reader are owned by this mutex. Receipts capture this generation before
+// submission, so even their first claim cannot enter a later lifetime. Motion is unchanged.
+inline native_hud_placement::CurrentFrame g_nativeHudClock=nullptr;
+inline std::atomic<uint64_t> g_nativeHudGeneration{1};
 // Two published flags, each as of the last release of g_mutex by anyone who locks it. They sit on their own cache lines
 // so readers are not invalidated by the mutex's traffic, and each is written only when its value changes.
 //   g_claimsLive    = !g_emissions.empty() || !g_mergePlans.empty(). The typed-dictionary clear reads it: with it false
@@ -100,6 +115,7 @@ inline emit::ShardedCounter g_copierNoLeaseSkipped;
 inline emit::ShardedCounter g_copierPrechecked;
 inline emit::ShardedCounter g_copierPrecheckedNoLease;
 inline emit::ShardedCounter g_copierPrecheckDeclined;
+// In the published view, "patches" and its bounds include retained HUD claims too.
 // What the copier's lock-free exit needs besides g_emissionsLive: whether any pool holds a patch, and the active leases
 // (base address, slots = bytes / kBytes). A seqlock: the writer holds g_mutex, makes seq odd, rewrites, makes it even;
 // a reader keeps what it read only if seq was even and unchanged on both sides. Both flags are stored inside the
@@ -322,7 +338,7 @@ private:
         g_poolsDirty=false;
         uint32_t count=0;uintptr_t base[kMaxPools];uint32_t slots[kMaxPools],lo[kMaxPools],hi[kMaxPools];bool patches=false;
         for(const auto& entry:g_pools) {
-            const bool held=!entry.second.patches.empty();
+            const bool held=!entry.second.patches.empty() || !entry.second.nativeHud.empty();
             patches=patches || held;
             if(!entry.second.active)continue;
             if(count<kMaxPools) {
@@ -437,9 +453,39 @@ inline void overflow(uint32_t frame) {
     g_overflowFrame=frame;++g_stats.overflows;g_emissions.clear();++g_emissionEpoch;
     for(auto& entry:g_pools)clearPatches(entry.second);
 }
+// Configure/shutdown hold the engine mutex before taking this owner mutex.
+// The clock must only read the engine's atomic frame, never acquire that mutex.
+inline void setNativeHudAdmission(native_hud_placement::CurrentFrame clock) noexcept {
+    ClaimLock lock;
+    if(g_nativeHudClock==clock)return;
+    g_nativeHudClock=clock;
+    g_nativeHudGeneration.fetch_add(1,std::memory_order_release);
+}
+inline bool nativeHudAdmitted(uint64_t generation,uint32_t frame) noexcept {
+    // Caller holds g_mutex. No state may change before this admission check.
+    return generation && generation==g_nativeHudGeneration.load(std::memory_order_relaxed) &&
+           g_nativeHudClock && g_nativeHudClock()==frame;
+}
+inline uint32_t nativeHudCurrentFrame() noexcept {
+    const uint64_t generation=g_nativeHudGeneration.load(std::memory_order_acquire);
+    ClaimLock lock;
+    if(generation!=g_nativeHudGeneration.load(std::memory_order_relaxed) || !g_nativeHudClock)return 0;
+    return g_nativeHudClock();
+}
+// Bind the receipt to this lifecycle before the producer invokes a claim.
+inline bool captureNativeHudContext(native_hud_placement::NativeHudPlacementToken& token) noexcept {
+    ClaimLock lock;
+    if(!g_nativeHudClock)return false;
+    const uint32_t frame=g_nativeHudClock();
+    if(!frame)return false;
+    token.renderFrame=frame;
+    token.ownerGeneration=g_nativeHudGeneration.load(std::memory_order_relaxed);
+    return true;
+}
+inline void invalidatePlansAt(uintptr_t source) noexcept; // g_mutex held; defined after MergePlan
 inline void invalidateEmission(uintptr_t source) noexcept {
     ClaimLock lock(Caller::Emit);
-    if(source)g_emissions.erase(source);else {g_emissions.clear();++g_emissionEpoch;++g_stats.invalidated;++g_stats.sourceResets;}
+    if(source){g_emissions.erase(source);invalidatePlansAt(source);}else {g_emissions.clear();++g_emissionEpoch;++g_stats.invalidated;++g_stats.sourceResets;}
 }
 inline void invalidateMapped(uintptr_t base) noexcept {
     ClaimLock lock(Caller::Other);g_poolsDirty=true;
@@ -452,6 +498,7 @@ inline bool recordEmission(uintptr_t source,const uint32_t native[kWords],const 
     ClaimLock lock(Caller::Emit);
     if(g_emissionFrame!=frame){g_emissions.clear();g_emissionFrame=frame;++g_emissionEpoch;++g_stats.sourceResets;}
     if(!source || !native || g_overflowFrame==frame)return false;
+    invalidatePlansAt(source);
     const emit::Pose now=current(native);
     const bool joined=marker==(emit::kJoined^emit::markerHash(now,previous,frame));
     const bool masked=marker==(emit::kMasked^emit::markerHash(now,previous,frame));
@@ -459,22 +506,101 @@ inline bool recordEmission(uintptr_t source,const uint32_t native[kWords],const 
     if(native[0] || native[1]!=0x3F800000u || native[77]!=native[1] ||
        native[73]!=native[4] || native[74]!=native[5] || native[75]!=native[6] ||
        native[78]!=native[2] || native[79]!=native[3] || (!joined && !masked) || (masked && previous!=now)) {
-        g_emissions.erase(source);++g_stats.declined;return false;
+        auto old=g_emissions.find(source);
+        if(old!=g_emissions.end() && old->second.hasNativeHud &&
+           !std::memcmp(old->second.native.data(),native,kBytes))old->second.hasMotion=false;
+        else g_emissions.erase(source);
+        ++g_stats.declined;return false;
     }
     try {
         auto old=g_emissions.find(source);
         if(old!=g_emissions.end() && old->second.frame==frame) {
-            const auto& p=old->second.patch;
-            if(p.marker!=marker || p.previous!=previous || std::memcmp(p.native.data(),native,kBytes)) {
+            auto& e=old->second;
+            if(std::memcmp(e.native.data(),native,kBytes) ||
+               (e.hasMotion && (e.marker!=marker || e.previous!=previous))) {
                 g_emissions.erase(old);++g_stats.declined;return false;
             }
-            return true;
+            e.marker=marker;e.previous=previous;e.hasMotion=true;return true;
         }
         if(g_emissions.size()>=kMaxEmissions){overflow(frame);return false;}
-        Emission e;e.frame=frame;e.patch.marker=marker;e.patch.previous=previous;
-        std::memcpy(e.patch.native.data(),native,kBytes);g_emissions[source]=e;++g_stats.emissions;
+        Emission e;e.frame=frame;e.marker=marker;e.previous=previous;e.hasMotion=true;
+        std::memcpy(e.native.data(),native,kBytes);g_emissions[source]=e;++g_stats.emissions;
         return true;
     } catch(...) {overflow(frame);return false;}
+}
+#ifdef EDVR_ENGINE_VELOCITY_RIG
+// Pause one claim before lock acquisition to prove frame/lifecycle admission races.
+inline void (*g_nativeHudBeforeLock)() noexcept=nullptr;
+#endif
+// A producer must identify the exact native record before claiming it. No
+// attachment is inferred here; zero source metadata or Unknown fails closed.
+inline bool claimNativeHud(uintptr_t source,const std::array<uint32_t,kWords>& native,
+                           const native_hud_placement::NativeHudPlacementToken& token) noexcept {
+    // This proof belongs to receipt preparation, never to this invocation.
+    const uint64_t generation=token.ownerGeneration;
+#ifdef EDVR_ENGINE_VELOCITY_RIG
+    if(g_nativeHudBeforeLock)g_nativeHudBeforeLock();
+#endif
+    ClaimLock lock(Caller::Emit);
+    const uint32_t frame=token.renderFrame;
+    if(!nativeHudAdmitted(generation,frame))return false;
+    // Serial arithmetic permits uint32 wrap but never lets a delayed HUD
+    // callback erase a newer emission epoch, even if the clock regresses.
+    if(g_emissionFrame!=~0u && frame-g_emissionFrame>=0x80000000u)return false;
+    if(g_emissionFrame!=frame){g_emissions.clear();g_emissionFrame=frame;++g_emissionEpoch;++g_stats.sourceResets;}
+    if(!source || g_overflowFrame==frame)return false;
+    invalidatePlansAt(source);
+    using native_hud_placement::Attachment;
+    const bool known=token.attachment==Attachment::ReferenceSpace || token.attachment==Attachment::HeadLocked;
+    std::array<uint32_t,kWords> observed{};
+    try {
+        auto old=g_emissions.find(source);
+        if(!emit::read(source,observed.data(),kBytes) || observed!=native) {
+            g_emissions.erase(source);++g_stats.declined;return false;
+        }
+        if(!known || !token.instance || !token.submitSerial || !token.placementSerial ||
+           !token.sourceSequence || !token.sourceGeneration || !token.referenceGeneration) {
+            if(old!=g_emissions.end()) {
+                old->second.hasNativeHud=false;
+                if(!old->second.hasMotion || old->second.native!=native)g_emissions.erase(old);
+            }
+            ++g_stats.declined;return false;
+        }
+        if(old!=g_emissions.end()) {
+            auto& e=old->second;
+            const auto& t=e.nativeHud;
+            const bool same=t.instance==token.instance && t.submitSerial==token.submitSerial &&
+                t.placementSerial==token.placementSerial && t.sourceSequence==token.sourceSequence &&
+                t.sourceGeneration==token.sourceGeneration && t.referenceGeneration==token.referenceGeneration &&
+                t.renderFrame==token.renderFrame && t.attachment==token.attachment && t.ownerGeneration==token.ownerGeneration;
+            if(e.native!=native || (e.hasNativeHud && !same)) {
+                g_emissions.erase(old);++g_stats.declined;return false;
+            }
+            e.nativeHud=token;e.hasNativeHud=true;return true;
+        }
+        if(g_emissions.size()>=kMaxEmissions){overflow(frame);return false;}
+        Emission e;e.native=native;e.frame=frame;e.nativeHud=token;e.hasNativeHud=true;
+        g_emissions.emplace(source,e);++g_stats.emissions;return true;
+    } catch(...) {overflow(frame);return false;}
+}
+// Only a completed, valid, retained lease in this render frame qualifies.
+// Token source metadata is unchanged; optional outputs describe the pool lease.
+// Failure leaves all outputs unchanged.
+inline bool lookupNativeHud(ID3D11Buffer* resource,uint32_t recordIndex,uint32_t frame,
+                            native_hud_placement::NativeHudPlacementToken& tokenOut,
+                            uint64_t* generationOut=nullptr,uint64_t* sequenceOut=nullptr) noexcept {
+    const uint64_t generation=g_nativeHudGeneration.load(std::memory_order_acquire);
+    ClaimLock lock(Caller::Other);
+    if(!nativeHudAdmitted(generation,frame))return false;
+    const auto i=g_pools.find(resource);
+    if(i==g_pools.end() || i->second.active || !i->second.valid || i->second.frame!=frame ||
+       g_overflowFrame==frame || recordIndex>=i->second.bytes/kBytes)return false;
+    const auto& p=i->second;const auto claim=p.nativeHud.find(recordIndex);
+    if(claim==p.nativeHud.end() || claim->second.renderFrame!=frame || claim->second.ownerGeneration!=generation)return false;
+    tokenOut=claim->second;
+    if(generationOut)*generationOut=p.generation;
+    if(sequenceOut)*sequenceOut=p.sequence;
+    return true;
 }
 inline bool beginMap(ID3D11Buffer* resource,void* base,uint32_t bytes,uint32_t stride,D3D11_MAP type,
                      uint64_t sequence,uint32_t frame) noexcept {
@@ -615,7 +741,10 @@ inline void copier(uintptr_t base,uint32_t stride,uintptr_t source,uint32_t firs
     const bool range=pool && stride==kBytes && count && firstSlot<=pool->bytes/kBytes && count<=pool->bytes/kBytes-firstSlot;
     if(pool) {
         if(!range){clearPatches(*pool);pool->valid=false;++g_stats.invalidated;++g_stats.copierInvalidRange;}
-        else for(uint32_t i=0;i<count;++i)g_stats.invalidated+=pool->patches.erase(firstSlot+i);
+        else for(uint32_t i=0;i<count;++i) {
+            g_stats.invalidated+=pool->patches.erase(firstSlot+i);
+            g_stats.invalidated+=pool->nativeHud.erase(firstSlot+i);
+        }
     }
     // Claims are consumed even on a refused copy: an allocator reuse cannot
     // inherit an emission after that source item has been drained.
@@ -629,10 +758,17 @@ inline void copier(uintptr_t base,uint32_t stride,uintptr_t source,uint32_t firs
         std::array<uint32_t,kWords> src{},dst{};
         if(!emit::read(source+uintptr_t(i)*kBytes,src.data(),kBytes) ||
            !emit::read(base+uintptr_t(firstSlot+i)*kBytes,dst.data(),kBytes) ||
-           src!=emission.patch.native || dst!=emission.patch.native) {++g_stats.declined;continue;}
+           src!=emission.native || dst!=emission.native) {++g_stats.declined;continue;}
         try {
-            if(pool->patches.size()>=kMaxPatches){overflow(frame);return;}
-            Patch patch=emission.patch;patch.slot=firstSlot+i;notePatch(*pool,patch.slot);pool->patches[patch.slot]=patch;++g_stats.joined;
+            if((emission.hasMotion && pool->patches.size()>=kMaxPatches) ||
+               (emission.hasNativeHud && pool->nativeHud.size()>=kMaxPatches)){overflow(frame);return;}
+            if(emission.hasMotion) {
+                Patch patch{firstSlot+i,emission.marker,emission.native,emission.previous};
+                notePatch(*pool,patch.slot);pool->patches[patch.slot]=patch;++g_stats.joined;
+            }
+            if(emission.hasNativeHud) {
+                notePatch(*pool,firstSlot+i);pool->nativeHud[firstSlot+i]=emission.nativeHud;
+            }
         } catch(...) {overflow(frame);return;}
     }
 }
@@ -671,6 +807,12 @@ inline bool privateBound(ID3D11DeviceContext* ctx,ID3D11Buffer* buffer) {
 }
 struct MergeTransfer { uintptr_t target=0; Emission emission; };
 struct MergePlan { std::vector<MergeTransfer> transfers; std::vector<uintptr_t> addresses; uint64_t epoch=0; uint32_t frame=0; bool invalid=false; };
+// A write/reuse of a staged source or target invalidates its detached plan too.
+// Exact bytes cannot resurrect a claim after its storage lifetime ended.
+inline void invalidatePlansAt(uintptr_t source) noexcept {
+    for(auto* plan:g_mergePlans)
+        if(std::find(plan->addresses.begin(),plan->addresses.end(),source)!=plan->addresses.end())plan->invalid=true;
+}
 inline Stats stats() {
     ClaimLock lock;Stats result=g_stats;
     const uint64_t clearSkipped=g_clearSkipped.load(std::memory_order_relaxed),mergeSkipped=g_mergeSkipped.load(std::memory_order_relaxed);
@@ -913,7 +1055,7 @@ inline void* beginMergeOpaque(uintptr_t destination,uintptr_t source,uint32_t fr
                    if(claim==g_emissions.end() || claim->second.frame!=frame)continue;
                    std::array<uint32_t,kWords> native{};
                    if(!emit::read(old,native.data(),kBytes))return false;
-                   if(native!=claim->second.patch.native)continue;
+                   if(native!=claim->second.native)continue;
                    const uintptr_t target=i<fill?tail+emit::kNodeRecords+uintptr_t(tailCount+i)*kBytes:
                        node+emit::kNodeRecords+uintptr_t(i-fill)*kBytes;
                    plan->transfers.push_back({target,claim->second});
@@ -939,7 +1081,7 @@ inline void endMergeOpaque(void* opaque,bool completed) noexcept {
     try {
         for(const auto& move:plan->transfers) {
             std::array<uint32_t,kWords> native{};
-            if(!emit::read(move.target,native.data(),kBytes) || native!=move.emission.patch.native) {
+            if(!emit::read(move.target,native.data(),kBytes) || native!=move.emission.native) {
                 g_emissions.erase(move.target);++g_stats.declined;continue;
             }
             // A concurrently re-registered target is not this merge's owner.

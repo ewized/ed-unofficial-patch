@@ -30,7 +30,8 @@ void wait_gpu(ID3D11DeviceContext* ctx, ID3D11Device* dev) {
     hr(ready); check(ready == S_OK, "GPU timeout");
 }
 int wmain(int argc, wchar_t** argv) {
-    check(argc == 2, "output path required");
+    const bool hudOnly=argc==3 && std::wcscmp(argv[2],L"--hud-evidence")==0;
+    check(argc==2 || hudOnly, "output path required; optional --hud-evidence selects the focused regression");
     const std::string menuInputFixture=menuInputChecks();
     {
         using S=edvr::EyeDrawSnapshot;edvr::LateMenuWindow menu;menu.arm(100);
@@ -127,6 +128,110 @@ int wmain(int argc, wchar_t** argv) {
     ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx;
     hr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
                          D3D11_SDK_VERSION, &dev, nullptr, &ctx));
+    {
+        using Snapshot=edvr::EyeDrawSnapshot;
+        const char* source="float4 main(float3 p:POSITION):SV_Position{return float4(p,1);}";
+        ComPtr<ID3DBlob> code;
+        hr(D3DCompile(source,std::strlen(source),"original layout evidence",nullptr,nullptr,"main","vs_5_0",0,0,&code,nullptr));
+        D3D11_INPUT_ELEMENT_DESC desc{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,7,12,D3D11_INPUT_PER_INSTANCE_DATA,2};
+        for(uint64_t vs:{Snapshot::kHud,0x94D5C556DFD6D705ull}) {
+            ComPtr<ID3D11InputLayout> layout;
+            hr(dev->CreateInputLayout(&desc,1,code->GetBufferPointer(),code->GetBufferSize(),&layout));
+            Snapshot::Layout elements[32];UINT count=99;
+            check(!Snapshot::readLayout(layout.Get(),elements,count) && count==0,"unregistered original layout is unknown");
+            Snapshot::rememberLayout(layout.Get(),&desc,1,vs);
+            check(Snapshot::readLayout(layout.Get(),elements,count) && count==1 &&
+                  std::strcmp(elements[0].semantic,"POSITION")==0 && elements[0].slot==7 &&
+                  elements[0].offset==12 && elements[0].format==DXGI_FORMAT_R32G32B32_FLOAT &&
+                  elements[0].classification==D3D11_INPUT_PER_INSTANCE_DATA && elements[0].step==2,
+                  "B779 and VS94 retain original layout metadata without diagnostic arming");
+            const unsigned char malformed=1;
+            hr(layout->SetPrivateData(Snapshot::effectLayoutKey(),sizeof(malformed),&malformed));
+            check(!Snapshot::readLayout(layout.Get(),elements,count) && !count,"malformed metadata is not layout evidence");
+        }
+    }
+    {
+        using Snapshot=edvr::EyeDrawSnapshot;
+        ComPtr<ID3D11DeviceContext1> ranged;hr(ctx.As(&ranged));
+        D3D11_BUFFER_DESC desc{};desc.ByteWidth=1024;desc.Usage=D3D11_USAGE_DEFAULT;
+        desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        float values[256];for(unsigned i=0;i<256;++i)values[i]=float(i+1);
+        D3D11_SUBRESOURCE_DATA initial{values,0,0};ComPtr<ID3D11Buffer> constants;
+        hr(dev->CreateBuffer(&desc,&initial,&constants));
+        ID3D11Buffer* buffers[3]={constants.Get(),constants.Get(),constants.Get()};
+        UINT first[3]={0,0,0},count[3]={64,16,64};
+        ranged->VSSetConstantBuffers1(0,3,buffers,first,count);
+        Snapshot shortHud;
+        shortHud.capture(ctx.Get(),100,1,Snapshot::kHud,0,'X',3,1,0);
+        check(shortHud.draws.empty() && shortHud.failures==1,
+              "ordinary HUD refuses a short CB1 range before copying unbound constants");
+        Snapshot stamped;
+        edvr::EyeMeshJoinStamp join{};
+        join.sceneFrame=501;join.epoch=7;join.scheduledIndex=2;join.scheduledRenderFrame=601;
+        join.fpFrame=701;join.fpSequence=801;join.gGameFrame=901;join.itemSerial=11;
+        join.rig=0x1234;join.rigGeneration=13;join.poseQpc=1001;join.drawQpc=1002;
+        join.armJoints[0][0]=21;join.armJoints[1][2]=26;
+        join.validFlags=(1u<<0)|(1u<<1)|(1u<<2)|(1u<<3)|(1u<<4)|(1u<<5)|(1u<<7);
+        const uint64_t families[]={Snapshot::kHud,Snapshot::kHolo,Snapshot::kOnFootHudA,Snapshot::kOnFootHudB};
+        for(unsigned i=0;i<4;++i) {
+            first[0]=first[1]=first[2]=0;count[0]=count[1]=count[2]=64;
+            ranged->VSSetConstantBuffers1(0,3,buffers,first,count);
+            check(Snapshot::watches(families[i]) && Snapshot::watchedHud(families[i]),
+                  "ship and both on-foot HUD families participate in ordinary manual capture");
+            stamped.captureWatched(ctx.Get(),100+i,601+i,int32_t(i%2),join,10+i,families[i],0,'X',3,1,0,0,0);
+            check(stamped.draws.size()==i+1 && stamped.draws.back().renderFrame==601+i &&
+                  stamped.draws.back().eye==int32_t(i%2) && stamped.draws.back().join.drawQpc==1002 &&
+                  stamped.draws.back().join.captureSequence==0,
+                  "ordinary capture retains exact owner stamps without inventing submit capture sequence");
+            for(unsigned slot=0;slot<3;++slot)
+                check(stamped.draws.back().copied[slot]==1024,"zero-origin full ranges preserve complete bounded payloads");
+        }
+        const auto previous=stamped.draws.back().join;
+        auto foreign=join;foreign.drawQpc=9999;
+        for(unsigned fault=0;fault<6;++fault) {
+            first[0]=first[1]=first[2]=0;count[0]=count[1]=count[2]=64;
+            if(fault<3){first[fault]=16;count[fault]=16;}else count[fault-3]=16;
+            ranged->VSSetConstantBuffers1(0,3,buffers,first,count);
+            const auto failures=stamped.failures;
+            stamped.captureWatched(ctx.Get(),110,999,1,foreign,20,Snapshot::kHud,0,'X',3,1,0,0,0);
+            check(stamped.draws.size()==4 && stamped.failures==failures+1 &&
+                  stamped.draws.back().join.drawQpc==previous.drawQpc,
+                  "nonzero or insufficient VS CB0/1/2 ranges decline without stamping an earlier draw");
+        }
+        ComPtr<ID3D11Buffer> stillBound;UINT boundFirst=0,boundCount=0;
+        ranged->VSGetConstantBuffers1(2,1,&stillBound,&boundFirst,&boundCount);
+        check(stillBound.Get()==constants.Get() && boundFirst==0 && boundCount==16,
+              "range refusal leaves the game's original ranged bindings intact");
+        first[1]=16;count[0]=count[2]=64;count[1]=16;
+        ranged->VSSetConstantBuffers1(0,3,buffers,first,count);
+        Snapshot menuRange;
+        menuRange.capture(ctx.Get(),100,0,Snapshot::kLateMenuVs,Snapshot::kLateMenuPs,'X',3,1,0,0,0,
+                          false,false,true,601,0,true,false,nullptr,1);
+        check(menuRange.draws.size()==1 && menuRange.draws.back().copied[1]==256,
+              "late-menu evidence retains its separately serialized nonzero CB1 origin");
+        first[0]=first[1]=first[2]=0;count[0]=count[1]=count[2]=64;
+        ranged->VSSetConstantBuffers1(0,3,buffers,first,count);
+        stamped.captureWatched(ctx.Get(),111,0,-1,{},30,Snapshot::kHud,0,'X',3,1,0,0,0);
+        check(stamped.draws.size()==5 && stamped.draws.back().renderFrame==0 && stamped.draws.back().eye==-1 &&
+              stamped.draws.back().join.validFlags==0 && stamped.draws.back().join.scheduledIndex==UINT32_MAX,
+              "unavailable owner stamps remain explicitly unknown");
+        stamped.captureWatched(ctx.Get(),111,999,1,foreign,31,123,0,'X',3,1,0,0,0);
+        check(stamped.draws.size()==5 && stamped.draws.back().join.validFlags==0,
+              "unwatched draw cannot overwrite the preceding unknown stamp");
+        stamped.draws.resize(Snapshot::kMaxDraws);
+        stamped.draws.back().join=join;
+        stamped.captureWatched(ctx.Get(),111,999,1,foreign,32,Snapshot::kHud,0,'X',3,1,0,0,0);
+        check(stamped.dropped==1 && stamped.draws.back().join.drawQpc==1002,
+              "draw budget refusal cannot overwrite the last stored stamp");
+        stamped.draws.resize(5);
+        wait_gpu(ctx.Get(),dev.Get());
+        check(stamped.write(ctx.Get(),(std::wstring(argv[1])+L".hud").c_str()),
+              "ordinary HUD stamp and payload fixture serializes through the unchanged owner format");
+        check(stamped.failures==6,"declined HUD ranges remain explicit in serialized failure count");
+        std::puts("ordinary HUD evidence: 4 stamped families, 6 range refusals, unknown/budget guards PASS");
+        ID3D11Buffer* none[3]={};ctx->VSSetConstantBuffers(0,3,none);
+    }
+    if(hudOnly)return 0;
     {
         constexpr UINT sw=1024,sh=768;
         std::vector<uint8_t> grid(size_t(sw)*sh*4);

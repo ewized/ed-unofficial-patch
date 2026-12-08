@@ -5,6 +5,7 @@
 #include "../../src/d3d11/ui_layer_fg_adapter.h"
 #include "../../src/d3d11/ui_layer_math.h"
 #include "../../src/d3d11/ui_layer_shaders.h"
+#include "native_hud_dxbc_cases.h"
 #include "temporal_shader_bytecode.h" // build-generated production bytecode include directory
 #include <windows.h>
 #include <d3d11.h>
@@ -85,7 +86,6 @@ static void contracts() {
         "facts.world = g_screenHeld == 1",
         "return ui_layer_fg::capture(context, frame, source, g_fgCaptureCache[eye], info)",
         "return ui_layer_fg::captureTo(context, frame, source, g_fgCaptureCache[eye], sink, cookie, info)",
-        "return ui_layer_fg::retireStorage(g_fgCaptureCache, context, device.Get())",
     };
     for (const char* pin : pins) {
         const auto at = text.find(pin);
@@ -93,6 +93,41 @@ static void contracts() {
         auto deleted = text;
         if (at != std::string::npos) deleted.erase(at, std::strlen(pin));
         check(deleted.find(pin) == std::string::npos, "wiring deletion control detects removal");
+    }
+    // Retirement now covers native phase caches as well as both original
+    // eyes. Pin the function boundary and failure/ordering semantics, rather
+    // than its former single return expression.
+    const auto retireStart = text.find("bool uiLayerFgRetireStorage(");
+    const auto retireEnd = text.find("\n}", retireStart);
+    check(retireStart != std::string::npos && retireEnd != std::string::npos,
+        "capture storage retirement function available");
+    const auto retireBody = text.substr(retireStart, retireEnd - retireStart);
+    const char* retirePins[] = {
+        "if (!context) return false;",
+        "if (!fgOwner(context, device.Get())) return false;",
+        "for (auto& phase : g_phaseCaptureCache) for (unsigned eye = 0; eye < 2; ++eye)",
+        "if (!phase[eye].canRetireStorage(context, device.Get(), eye)) return false;",
+        "if (!ui_layer_fg::retireStorage(g_fgCaptureCache, context, device.Get())) return false;",
+        "for (auto& phase : g_phaseCaptureCache)",
+        "if (!ui_layer_fg::retireStorage(phase, context, device.Get())) return false;",
+        "return true;",
+    };
+    const auto retiresEveryCache = [&](const std::string& body) {
+        size_t after = 0;
+        for (const char* pin : retirePins) {
+            const auto at = body.find(pin, after);
+            if (at == std::string::npos) return false;
+            after = at + std::strlen(pin);
+        }
+        return true;
+    };
+    check(retiresEveryCache(retireBody), "all phase storage preflights before original/phase cache retirement and success");
+    for (const char* pin : retirePins) {
+        auto deleted = retireBody;
+        const auto at = deleted.find(pin);
+        check(at != std::string::npos, "scoped retirement guard exists");
+        deleted.erase(at, std::strlen(pin));
+        check(!retiresEveryCache(deleted), "removing any retirement preflight/owner/refusal/route is detected");
     }
     const auto observeStart = text.find("bool uiLayerFgObserveCoverage(");
     const auto observeEnd = text.find("\n}", observeStart);
@@ -1082,6 +1117,7 @@ static void gpu() {
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     hr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
         D3D11_SDK_VERSION, &device, nullptr, &context), "WARP device");
+    checks += native_hud_dxbc_cases::runGpu(device.Get(), context.Get());
     poolCases(device.Get(), context.Get());
     retirementCases(device.Get(), context.Get());
     for (unsigned layerSize : {8u, 10u, 12u})
@@ -1232,6 +1268,7 @@ static void gpu() {
 int main(int argc, char** argv) {
     try {
         check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--gpu")), "optional --gpu only");
+        checks += native_hud_dxbc_cases::runCpu();
         contracts();
         sceneSafetyCases();
         sceneHistoryResetCases();

@@ -311,7 +311,7 @@ struct Gpu {
         }
         check(!adapter->publish(runtime.context.Get(), sequence, 1, frameGenerationRequiredPlanes),
               "extra captured UI cannot be silently omitted by a smaller required mask");
-        captured.lease = adapter->publish(runtime.context.Get(), sequence, 1, fg_interop::allPlanes);
+        captured.lease = adapter->publish(runtime.context.Get(), sequence, 1, 31);
         check(captured.lease && captured.lease->sequence() == sequence && captured.lease->historyGeneration() == 1,
               "actual publication has paired eyes and exact full plane mask");
         check(captured.lease->producerFence() && captured.lease->producerValue(), "publication exposes ordered producer fence");
@@ -476,7 +476,7 @@ UiGenerationFrame captureUiGeneration(Gpu& gpu, FrameGenerationInterop& interop,
             world.Get(), sequence), "generation captures world after immutable UI");
         gpu.sources.push_back(world);
     }
-    frame.lease = interop.publish(gpu.runtime.context.Get(), sequence, 1, fg_interop::allPlanes);
+    frame.lease = interop.publish(gpu.runtime.context.Get(), sequence, 1, 31);
     check(frame.lease && frame.lease->cancel(), "generation publishes a real paired lease with no consumer GPU submissions");
     return frame;
 }

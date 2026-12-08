@@ -53,7 +53,7 @@
   span while armed (H1), the per-eye GPU share (H9) and the eye-position miss
   (H6). Nothing shown in the headset changes.
 - **Temporary key (proposed, not built):** `fix.frame_generation_shadow`
-  (off | on), Phase 1 only. The user key `fix.frame_generation` (off | auto)
+  (off | on), Phase 1 only. The user key `fix.nvidia_frame_generation` (off | auto)
   comes with Phase 2. Its `on` value (forced, ignoring the gate's performance
   terms) is temporary, for A/B flights.
 - **Declined in design (re-open on new evidence):** ## Declined, including AFW
@@ -548,7 +548,7 @@ luma error, against the floor.
 
 ## Config
 
-- `fix.frame_generation` = `off` (default) | `auto`. The menu label is
+- `fix.nvidia_frame_generation` = `off` (default) | `auto`. The menu label is
   "Frame generation". The value names what the user gets. `on` is a temporary
   A/B value that forces Lock in admitted contexts, ignoring the performance
   terms, and goes when the arc closes.
@@ -607,7 +607,7 @@ luma error, against the floor.
      combat zone if one is reachable.
    - **Gate:** H1-H4, H6, H8 and H9 decided per context, and the gate's
      thresholds set from the floor.
-3. **Phase 2, Lock on surfaces (`fix.frame_generation = auto | on`).**
+3. **Phase 2, Lock on surfaces (`fix.nvidia_frame_generation = auto | on`).**
    - Build the presenter, the S publication, the ABI extension and the
      gate.
    - **Flight:** an A/B at one settlement, off (vendor smoothing at its

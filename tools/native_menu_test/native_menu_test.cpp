@@ -537,7 +537,7 @@ int wmain(int argc, wchar_t** argv) {
             const size_t fgRule = menu.find("bool frameGenerationRequiresReflex(");
             const auto rule = fgRule == std::string::npos ? std::string() : menu.substr(fgRule, menu.find('}', fgRule) - fgRule);
             check(rule.find("!runtimeFlatProfile() && native_reflex::availableForUser()") != std::string::npos &&
-                  rule.find("nativeFgSelection(shownValue(\"fix\", \"frame_generation\")).enabled()") != std::string::npos,
+                  rule.find("nativeFgSelection(shownValue(\"fix\", \"nvidia_frame_generation\")).enabled()") != std::string::npos,
                   "only eligible VR Reflex follows the pending F8 frame-generation selection");
             check(menu.find("if (!requiresReflex || c.value != \"off\") out.push_back(c);") != std::string::npos &&
                   menu.find("reflexChoiceWord(d, cur)") != std::string::npos &&

@@ -94,6 +94,7 @@
 #include "vscreen_footprint.h"   // fix.vscreen_res_width = auto's footprint instrument (the on-foot screen's width in the eye)
 #include "map_wait.h"         // the game's time inside Map, for the native timing line
 #include "flat_runtime.h"
+#include "native_hud_constants.h"
 #include "flat_temporal.h"   // bounded, flat-profile-only scene discovery
 #include "cross_profile_cost.h"   // the flat PS constant-buffer observer's cost while VR is active (log only)
 #include "../common/runtime_profile.h"
@@ -146,7 +147,7 @@ namespace {
 // has disabled the standalone timing diagnostic.
 bool applicationGpuTimingEnabled(const Config& cfg) {
     return cfg.getBool("advanced.app_gpu_timing", false) ||
-           (runtimeVrProfile() && nativeFgSelection(cfg.getString("fix.frame_generation", "off")).automatic);
+           (runtimeVrProfile() && nativeFgSelection(cfg.getString("fix.nvidia_frame_generation", "off")).automatic);
 }
 
 
@@ -3407,19 +3408,24 @@ void STDMETHODCALLTYPE hookedVSSetConstantBuffers1(ID3D11DeviceContext* self, UI
 void STDMETHODCALLTYPE hookedCopySubresourceRegion1(ID3D11DeviceContext* self, ID3D11Resource* dst, UINT dstSub,
                                                     UINT dstX, UINT dstY, UINT dstZ, ID3D11Resource* src, UINT srcSub,
                                                     const D3D11_BOX* box, UINT copyFlags) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dst);
     if (!foreignContext(self)) flatIssueEpochNoteResource(dst);
     g_state->realCopySubresourceRegion1(self, dst, dstSub, dstX, dstY, dstZ, src, srcSub, box, copyFlags);
 }
 void STDMETHODCALLTYPE hookedUpdateSubresource1(ID3D11DeviceContext* self, ID3D11Resource* dst, UINT dstSub,
                                                 const D3D11_BOX* box, const void* data, UINT rowPitch, UINT depthPitch, UINT copyFlags) {
+    if (native_hud_constants::observing())
+        native_hud_constants::observeUpdate(self,dst,dstSub,box,data,copyFlags,!g_flatComputeInternal);
     if (!foreignContext(self)) flatIssueEpochNoteResource(dst);
     g_state->realUpdateSubresource1(self, dst, dstSub, box, data, rowPitch, depthPitch, copyFlags);
 }
 void STDMETHODCALLTYPE hookedDiscardResource(ID3D11DeviceContext* self, ID3D11Resource* resource) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(resource);
     if (!foreignContext(self)) flatIssueEpochNoteResource(resource);
     g_state->realDiscardResource(self, resource);
 }
 void STDMETHODCALLTYPE hookedDiscardView(ID3D11DeviceContext* self, ID3D11View* view) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate();
     // The view's resource is not known without another query. A discard is rare; revoke.
     if (!foreignContext(self)) flatIssueEpochRevoke();
     g_state->realDiscardView(self, view);
@@ -3569,6 +3575,7 @@ void STDMETHODCALLTYPE hookedClearState(ID3D11DeviceContext* self) {
 void STDMETHODCALLTYPE hookedExecuteCommandList(ID3D11DeviceContext* self,
                                                 ID3D11CommandList* list,
                                                 BOOL restoreContextState) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate();
     if (!foreignContext(self)) flatIssueEpochRevoke();
     gpuFrameCommandIfLive(self);
     State* s = g_state;
@@ -3636,6 +3643,7 @@ HRESULT STDMETHODCALLTYPE hookedMap(ID3D11DeviceContext* self, ID3D11Resource* r
     if (g_flatComputeInternal) {
         if (!foreignContext(self) && type != D3D11_MAP_READ) flatIssueEpochNoteResource(res);
         const HRESULT hr=g_state->realMap(self,res,sub,type,flags,mapped);
+        if (native_hud_constants::observing()) native_hud_constants::observeMap(self,res,sub,type,hr,mapped,false);
         if (!runtimeVrProfile()) flatRuntimeMapBounceNoteMap(self,res,sub,type,true,SUCCEEDED(hr));
         return hr;
     }
@@ -3649,6 +3657,7 @@ HRESULT STDMETHODCALLTYPE hookedMap(ID3D11DeviceContext* self, ID3D11Resource* r
     if (foreignContext(self)) {
         if(type!=D3D11_MAP_READ)engineVelocityResourceUnknown(res);
         const HRESULT hr=s->realMap(self, res, sub, type, flags, mapped);
+        if (native_hud_constants::observing()) native_hud_constants::observeMap(self,res,sub,type,hr,mapped);
         if (!runtimeVrProfile()) flatRuntimeMapBounceNoteMap(self,res,sub,type,false,SUCCEEDED(hr));
         if (type!=D3D11_MAP_READ && SUCCEEDED(hr) && flatRuntimeActive())
             flatRuntimeOverlayForeignMutation();
@@ -3695,6 +3704,7 @@ HRESULT STDMETHODCALLTYPE hookedMap(ID3D11DeviceContext* self, ID3D11Resource* r
     if (!runtimeVrProfile()) flatRuntimeMapBounceNoteMap(self,res,sub,type,false,mapData);
     // Install refuses unless flatRuntimeActive() (flat_runtime.cpp), so the call is made only for the term it would test.
     if (mapData0 && flatRuntimeActive()) mapped->pData=flatRuntimeMapBounceInstall(self,res,sub,type,mapped->pData);
+    if (native_hud_constants::observing()) native_hud_constants::observeMap(self,res,sub,type,hr,mapped);
     if (mapData0 && flatRuntimeActive()) {
         if (type != D3D11_MAP_READ) {
             auto detail=FlatMutationDetails::named(FlatOverlayMutationOp::Map,"Map");
@@ -3842,6 +3852,7 @@ void STDMETHODCALLTYPE hookedUnmap(ID3D11DeviceContext* self, ID3D11Resource* re
     // lifetime. The game's pointer remains valid for every tee below.
     // Skipped while nothing is bounced: BeginUnmap returns an empty lease at that same test. A bounce left open across a flat-to-VR switch still flushes.
     auto bounceLease = flatRuntimeMapBounceAnyOpen() ? flatRuntimeMapBounceBeginUnmap(self,res) : FlatMapBounce::Lease{};
+    if (native_hud_constants::observing()) native_hud_constants::observeUnmap(self,res,sub,!g_flatComputeInternal);
     if (g_flatComputeInternal) { bounceLease.finish(); g_state->realUnmap(self, res, sub); return; }
     // See hookedMap: necessary, not sufficient, for gpuFrameCommand to do
     // anything but return.
@@ -4279,6 +4290,13 @@ __declspec(noinline) void flatBlendProbeOffer(ID3D11DeviceContext* self, char ki
 // pay its frame for the rest.
 __declspec(noinline) void crispHudTonemapReissue(ID3D11DeviceContext* self, char kind, UINT count,
                                                  UINT instances, const DrawArgs& args) {
+    struct NativeToneDraw {ID3D11DeviceContext* ctx;char kind;UINT count,instances;const DrawArgs* args;};
+    NativeToneDraw phaseDraw{self,kind,count,instances,&args};
+    uiLayerNativeHudTonePhases(self,+[](void* cookie){
+        const auto& d=*static_cast<NativeToneDraw*>(cookie);
+        pureDrawReissue(ReissueCaller::UiLayerSecond,d.ctx,d.kind,d.count,d.instances,*d.args);
+    },&phaseDraw);
+    if (uiLayerIssueBlocked()) return;
     if (uiLayerCrispToneBegin(self)) {
         GpuCensusScope census(self, GpuCensusSection::FrameUiLayerReissues);
         census.markIssued();   // the tonemap re-issue: its scope opens only when the begin admitted the draw
@@ -4551,6 +4569,10 @@ void uiLayerSecondIssues(ID3D11DeviceContext* self, char kind, UINT count, UINT 
         pureDrawReissue(ReissueCaller::UiLayerSecond, self, kind, count, instances, args);
         uiLayerEnd(self);
     }
+    // Phase occlusion must see original B depth before this draw writes it.
+    MapDepthDraw phaseDraw{self,kind,count,instances,&args};
+    uiLayerNativeHudPhases(self,mapDepthDraw,&phaseDraw,{kind,count,instances,&args});
+    if (uiLayerIssueBlocked()) return;
     if (uiLayerWriteBackBegin(self)) {
         census.markIssued();
         pureDrawReissue(ReissueCaller::UiLayerSecond, self, kind, count, instances, args);
@@ -5103,6 +5125,7 @@ void forwardWithVerdict(ID3D11DeviceContext* self, DrawVerdict v, const DrawCall
 // session that is by definition the one being measured.
 void STDMETHODCALLTYPE hookedCopyResource(ID3D11DeviceContext* self,
                                           ID3D11Resource* dst, ID3D11Resource* src) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dst);
     if (g_flatComputeInternal) {
         if (!foreignContext(self)) flatIssueEpochNoteResource(dst);
         g_state->realCopyResource(self, dst, src); return;
@@ -5333,6 +5356,7 @@ void STDMETHODCALLTYPE hookedDrawInstancedIndirect(ID3D11DeviceContext* self,
 void STDMETHODCALLTYPE hookedCopyStructureCount(ID3D11DeviceContext* self,
                                                 ID3D11Buffer* dst, UINT off,
                                                 ID3D11UnorderedAccessView* src) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dst);
     gpuFrameCommandIfLive(self);
     if (foreignContext(self) && flatRuntimeActive()) flatRuntimeOverlayForeignMutation();
     if (!foreignContext(self) && flatRuntimeActive()) {
@@ -5353,6 +5377,7 @@ void STDMETHODCALLTYPE hookedCopyStructureCount(ID3D11DeviceContext* self,
 void STDMETHODCALLTYPE hookedCopySubresourceRegion(
     ID3D11DeviceContext* self, ID3D11Resource* dst, UINT dstSub, UINT dstX, UINT dstY,
     UINT dstZ, ID3D11Resource* src, UINT srcSub, const D3D11_BOX* box) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dst);
     if (g_flatComputeInternal) {
         if (!foreignContext(self)) flatIssueEpochNoteResource(dst);
         g_state->realCopySubresourceRegion(self,dst,dstSub,dstX,dstY,dstZ,src,srcSub,box); return;
@@ -5401,6 +5426,8 @@ void STDMETHODCALLTYPE hookedUpdateSubresource(ID3D11DeviceContext* self,
                                                ID3D11Resource* dst, UINT dstSub,
                                                const D3D11_BOX* box, const void* data,
                                                UINT rowPitch, UINT depthPitch) {
+    if (native_hud_constants::observing())
+        native_hud_constants::observeUpdate(self,dst,dstSub,box,data,0,!g_flatComputeInternal);
     if (g_flatComputeInternal) {
         if (!foreignContext(self)) flatIssueEpochNoteResource(dst);
         g_state->realUpdateSubresource(self, dst, dstSub, box, data, rowPitch, depthPitch); return;
@@ -6175,22 +6202,25 @@ void STDMETHODCALLTYPE hookedDrawIndexedInstanced(ID3D11DeviceContext* self,
             const uint64_t sceneVs = eyeGeometry ? bindingShaderHash(BindSlot::Vs) : 0;
             const bool recognisedScene = eyeGeometry && glitchFrameIsSceneDraw(sceneVs);
             int temporalEye = -1;
+            const bool nativeHudCamera = recognisedScene && temporalPassNativeHudCameraWanted() &&
+                (temporalPassWantsNativeHudCameraDraw(0) || temporalPassWantsNativeHudCameraDraw(1));
             // temporalPassRigidDrawMayWant is the callee's own first test (temporal_pass.h), inline, so a build without the temporal pass makes no call.
             if (recognisedScene && ((temporalPassRigidDrawMayWant(0) && temporalPassWantsRigidDraw(0)) ||
-                                    (temporalPassRigidDrawMayWant(1) && temporalPassWantsRigidDraw(1)))) {
+                                    (temporalPassRigidDrawMayWant(1) && temporalPassWantsRigidDraw(1)) || nativeHudCamera)) {
                 int targetIndex = -1;
                 depthProbeCurrentSceneEyeOf(
                     static_cast<ID3D11DepthStencilView*>(bindingGet(BindSlot::Dsv0)),
                     &temporalEye, &targetIndex);
             }
             const bool temporalWantsScene = recognisedScene &&
-                temporalPassRigidDrawMayWant(temporalEye) && temporalPassWantsRigidDraw(temporalEye);
+                ((temporalPassRigidDrawMayWant(temporalEye) && temporalPassWantsRigidDraw(temporalEye)) ||
+                 (nativeHudCamera && temporalPassWantsNativeHudCameraDraw(temporalEye)));
             // At most one temporal VS-b1 query per identified eye/frame. A null
             // binding is still recorded by the temporal provenance as a seen
             // draw with no mapped write, rather than silently retried later.
             if (temporalWantsScene) {
                 ID3D11Buffer* scene=nullptr;self->VSGetConstantBuffers(1,1,&scene);
-                temporalPassNoteRigidDraw(temporalEye, scene, sceneVs);
+                temporalPassNoteRigidDraw(self, temporalEye, scene, sceneVs);
                 if(scene)scene->Release();
             }
             // TEMPORARY (the concourse cull's VR bake, concourse_pane.h): while a bake runs, each eye's camera rows (VS b1 270..279) are copied on the GPU at its first
@@ -6769,6 +6799,7 @@ void vScreenUpdateSubresourceRaw(ID3D11DeviceContext* ctx, ID3D11Resource* dstRe
                                  uint32_t dstSubresource, const D3D11_BOX* dstBox,
                                  const void* srcData, uint32_t srcRowPitch, uint32_t srcDepthPitch) {
     if (!g_state || !g_state->realUpdateSubresource || !ctx) return;
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dstResource);
     flatIssueEpochNoteResource(dstResource);
     g_state->realUpdateSubresource(ctx, dstResource, dstSubresource, dstBox, srcData, srcRowPitch,
                                    srcDepthPitch);
@@ -6800,6 +6831,7 @@ void vScreenClearRenderTargetViewRaw(ID3D11DeviceContext* ctx, ID3D11RenderTarge
 
 void vScreenCopyResourceRaw(ID3D11DeviceContext* ctx, ID3D11Resource* dst, ID3D11Resource* src) {
     if (!ctx || !dst || !src) return;
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dst);
     flatIssueEpochNoteResource(dst);
     if (g_state && g_state->realCopyResource) {
         g_state->realCopyResource(ctx, dst, src);
@@ -6810,6 +6842,7 @@ void vScreenCopyResourceRaw(ID3D11DeviceContext* ctx, ID3D11Resource* dst, ID3D1
 
 void vScreenCopySubresourceRegionRaw(ID3D11DeviceContext* ctx, ID3D11Resource* dst, uint32_t dstX, ID3D11Resource* src, const D3D11_BOX* box) {
     if (!ctx || !dst || !src) return;
+    if (native_hud_constants::observing()) native_hud_constants::invalidate(dst);
     flatIssueEpochNoteResource(dst);
     if (g_state && g_state->realCopySubresourceRegion) {
         g_state->realCopySubresourceRegion(ctx, dst, 0, dstX, 0, 0, src, 0, box);
@@ -7973,6 +8006,8 @@ void installVScreenFixes(ID3D11Device* device, HookMode mode) {
     device->GetImmediateContext(&ctx);
     if (!ctx) return;
 
+    native_hud_constants::reset();
+
     // The measured owner path supplies the canonical context and actual OS
     // thread. Timing failure never prevents installing the rendering fixes.
     // Bypass hookedBegin/hookedEnd for ED-UP's own timing queries so they do not pay flat replay
@@ -8291,6 +8326,7 @@ bool vScreenHooksSawExecuteCommandList() {
     return g_state && g_state->sawExecuteCommandList;
 }
 void vScreenExecuteCommandListRaw(ID3D11DeviceContext* ctx,ID3D11CommandList* list,int restore) {
+    if (native_hud_constants::observing()) native_hud_constants::invalidate();
     if(g_state && ctx==g_state->ownerCtx && g_state->realExecuteCommandList)g_state->realExecuteCommandList(ctx,list,restore!=0);
     else ctx->ExecuteCommandList(list,restore!=0);
 }
@@ -8340,6 +8376,7 @@ extern "C" void* edvr_selftest_binding(unsigned int slot, uint32_t* generation) 
 namespace edvr {
 
 void shutdownVScreenFixes() {
+    native_hud_constants::reset();
     graphicsBridgeUninstallTransport();
     if (!g_state) return;
 

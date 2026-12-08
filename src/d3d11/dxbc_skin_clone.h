@@ -91,10 +91,20 @@ inline const OpcodeShape* shapeOf(uint32_t opcode) {
     return nullptr;
 }
 
-// The length in tokens of the operand that starts at `at` (extended tokens,
-// index words, immediates). Relative addressing and 64-bit forms decline.
-inline size_t operandLength(const std::vector<uint32_t>& t, size_t at, size_t limit) {
-    if (at >= limit) throw std::runtime_error("operand bounds");
+// Default-strict consumers (including skin cloning) never admit relative
+// indices. Opt-in consumers may read a CB row indexed by a direct TEMP scalar;
+// the CB slot stays immediate and the nested TEMP is bounded by the declaration.
+struct OperandParseOptions {
+    bool allowCbTempRelative = false;
+    uint32_t temporaryCount = 0;
+};
+
+// Measure an operand, including its extensions, index words and immediates.
+// The only optional relative form is CB[immediateSlot][TEMP.component + imm32].
+// All other relative, nested, port and 64-bit forms retain strict refusal.
+inline size_t operandLength(const std::vector<uint32_t>& t, size_t at, size_t limit,
+                            const OperandParseOptions& options = {}) {
+    if (limit > t.size() || at >= limit) throw std::runtime_error("operand bounds");
     const uint32_t tok = t[at];
     size_t n = 1;
     bool more = (tok >> 31) != 0;
@@ -106,8 +116,29 @@ inline size_t operandLength(const std::vector<uint32_t>& t, size_t at, size_t li
     const uint32_t dim = (tok >> 20) & 3u;
     for (uint32_t i = 0; i < dim; ++i) {
         const uint32_t repr = (tok >> (22 + 3 * i)) & 7u;
-        if (repr != 0) throw std::runtime_error("relative or 64-bit operand index");
-        ++n;
+        if (!options.allowCbTempRelative) {
+            if (repr != 0) throw std::runtime_error("relative or 64-bit operand index");
+            ++n;
+            continue;
+        }
+        if (repr == 0) { ++n; continue; }
+        if (typeOf(tok) != kTypeCb || dim != 2 || i != 1 || (repr != 2 && repr != 3))
+            throw std::runtime_error("relative or 64-bit operand index");
+        if (repr == 3) {
+            if (at + n >= limit) throw std::runtime_error("relative CB offset bounds");
+            ++n; // immediate32 offset; never an immediate64 index
+        }
+        if (at + n >= limit) throw std::runtime_error("relative CB operand bounds");
+        const uint32_t relative = t[at + n];
+        // Canonical four-component/select-one TEMP with one immediate32 index.
+        // Reject extensions, nested indices, INPUT/SV_Position and resource types.
+        const uint32_t component = (relative >> 4) & 3u;
+        if (relative != (0x0010000au | (component << 4)))
+            throw std::runtime_error("relative CB index is not a direct TEMP scalar");
+        const size_t relativeLength = operandLength(t, at + n, limit);
+        if (relativeLength != 2 || t[at + n + 1] >= options.temporaryCount)
+            throw std::runtime_error("relative CB TEMP outside declaration");
+        n += relativeLength;
     }
     const uint32_t type = typeOf(tok);
     if (type == kTypeImm32) {
@@ -135,7 +166,8 @@ struct Instr {
     std::vector<size_t> operand;      // token index of each operand
     std::vector<size_t> operandLen;
 };
-inline Instr parseInstr(const std::vector<uint32_t>& t, size_t at) {
+inline Instr parseInstr(const std::vector<uint32_t>& t, size_t at,
+                        const OperandParseOptions& options = {}) {
     Instr in;
     in.at = at;
     in.length = instructionLength(t, at);
@@ -148,7 +180,7 @@ inline Instr parseInstr(const std::vector<uint32_t>& t, size_t at) {
         ++pos;
     }
     while (pos < at + in.length) {
-        const size_t n = operandLength(t, pos, at + in.length);
+        const size_t n = operandLength(t, pos, at + in.length, options);
         in.operand.push_back(pos);
         in.operandLen.push_back(n);
         pos += n;

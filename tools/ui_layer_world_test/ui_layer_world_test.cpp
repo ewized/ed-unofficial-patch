@@ -237,6 +237,16 @@ bool journalWatchActive() { return true; }
 bool journalGuiFocus(uint32_t*) { return false; }
 bool journalOnFootKnown() { return g_stubs.journalKnown; }
 bool journalOnFoot() { return g_stubs.journalOnFoot; }
+// Native HUD phase replay asks the shader-creation bytecode owner. The world
+// fixture has no registered material bytes; the dedicated phase fixture
+// supplies its own compiled synthetic shaders under this test-only build flag.
+#ifndef EDVR_NATIVE_HUD_PHASE_TEST
+bool flatProbeShaderLookup(char, uint64_t, const uint8_t** data, size_t* bytes) {
+    if (data) *data = nullptr;
+    if (bytes) *bytes = 0;
+    return false;
+}
+#endif
 ID3D11VertexShader* shaderSwapCreateVs(ID3D11DeviceContext* ctx, const void* bytes, size_t n, const char*, const char*) {
     ComPtr<ID3D11Device> dev;
     ctx->GetDevice(&dev);
@@ -318,6 +328,14 @@ void vScreenOMSetDepthStencilStateRaw(ID3D11DeviceContext* c, ID3D11DepthStencil
 void vScreenPSSetShaderRaw(ID3D11DeviceContext* c, ID3D11PixelShader* s, ID3D11ClassInstance* const* ci, uint32_t n) {
     rawNote();
     c->PSSetShader(s, ci, n);
+}
+void vScreenVSSetShaderRaw(ID3D11DeviceContext* c, ID3D11VertexShader* s, ID3D11ClassInstance* const* ci, uint32_t n) {
+    rawNote();
+    c->VSSetShader(s, ci, n);
+}
+void vScreenPSSetConstantBuffersRaw(ID3D11DeviceContext* c, uint32_t start, uint32_t n, ID3D11Buffer* const* buffers) {
+    rawNote();
+    c->PSSetConstantBuffers(start, n, buffers);
 }
 void vScreenCopyResourceRaw(ID3D11DeviceContext* c, ID3D11Resource* d, ID3D11Resource* s) {
     rawNote();

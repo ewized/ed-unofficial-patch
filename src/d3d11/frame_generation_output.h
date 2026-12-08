@@ -21,6 +21,10 @@ struct FrameGenerationOutputSource {
     // backing. Requires independent projection and no colored multiply for
     // generated output; native-only fallback keeps the original composite.
     bool transparentUiProjection = false;
+    // M2/M3 only: compose each captured native HUD phase after world-only NGX.
+    // Both planes must be explicit for every phase, including neutral HUDs.
+    // All phases share each eye's current useMult, uv, extent and AA contract.
+    bool nativeHudComposite = false;
 };
 enum class FrameGenerationOutputFailure : uint32_t {
     None, Off, NotInitialized, WrongThread, InvalidArgument, InvalidMetadata,
@@ -94,6 +98,10 @@ public:
     // blending, so this contract preserves native HUD pixels, not exact final
     // composite colors. Generated multiply HUDs fail before GPU publication.
     // The complete native endpoint retains its HUD for safe fallback.
+    // nativeHudComposite instead requires explicit native phase pairs at M2/M3
+    // and exports only phase-composed images with uiFlags=0. All captured HUD
+    // resources return to COMMON behind finalFence. Rejects UI-recomposed NGX
+    // and separate projection metadata to prevent applying the HUD twice.
     FrameGenerationOutputTicket submit(const std::shared_ptr<FrameGenerationInteropLease>&,
         const FrameGenerationNgxTicket&, const FrameGenerationOutputUi (&)[2],
         const FrameGenerationOutputSource&, bool nativeOnly = false) noexcept;

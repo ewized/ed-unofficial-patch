@@ -172,10 +172,10 @@ inline void referenceCopier(uintptr_t base,uint32_t stride,uintptr_t source,uint
         std::array<uint32_t,copy::kWords> src{},dst{};
         if(!emit::read(source+uintptr_t(i)*copy::kBytes,src.data(),copy::kBytes) ||
            !emit::read(base+uintptr_t(firstSlot+i)*copy::kBytes,dst.data(),copy::kBytes) ||
-           src!=emission.patch.native || dst!=emission.patch.native) {++copy::g_stats.declined;continue;}
+           src!=emission.native || dst!=emission.native) {++copy::g_stats.declined;continue;}
         try {
             if(pool->patches.size()>=copy::kMaxPatches){copy::overflow(frame);return;}
-            copy::Patch patch=emission.patch;patch.slot=firstSlot+i;copy::notePatch(*pool,patch.slot);pool->patches[patch.slot]=patch;++copy::g_stats.joined;
+            copy::Patch patch{0,emission.marker,emission.native,emission.previous};patch.slot=firstSlot+i;copy::notePatch(*pool,patch.slot);pool->patches[patch.slot]=patch;++copy::g_stats.joined;
         } catch(...) {copy::overflow(frame);return;}
     }
 }

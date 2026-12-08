@@ -586,11 +586,11 @@ const std::string& shownValue(const char* section, const char* key) {
 // session still offers Off for recovery.
 bool frameGenerationRequiresReflex(const MenuRowDef& d) {
     return isNvidiaLowLatencyRow(d) && !runtimeFlatProfile() && native_reflex::availableForUser() &&
-           nativeFgSelection(shownValue("fix", "frame_generation")).enabled();
+           nativeFgSelection(shownValue("fix", "nvidia_frame_generation")).enabled();
 }
 
 bool isNativeFgRow(const MenuRowDef& d) {
-    return strcmp(d.section, "fix") == 0 && strcmp(d.key, "frame_generation") == 0;
+    return strcmp(d.section, "fix") == 0 && strcmp(d.key, "nvidia_frame_generation") == 0;
 }
 
 std::string nativeFgCapabilityHint(unsigned maximum, const std::string& value) {

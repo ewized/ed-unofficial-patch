@@ -433,7 +433,9 @@ void checkRecomposition(FrameGenerationOutput& output, ID3D12Device* device, ID3
         output.status().submitted == initialStatus.submitted,
         "released consumers unpin the original source and allow complete drain");
 }
-void run() {
+#include "native_hud_phase_cases.h"
+
+void run(bool nativeHudOnly = false) {
     Runtime runtime;
     FrameGenerationInterop interop;
     FrameGenerationInteropInit init; init.enabled = true; init.device11 = runtime.producer.Get();
@@ -495,6 +497,12 @@ void run() {
     const auto syntheticStart = GetTickCount64();
     while (syntheticReady->GetCompletedValue() < 1 && GetTickCount64() - syntheticStart < 3000) Sleep(1);
     check(syntheticReady->GetCompletedValue() == 1, "synthetic inputs ready before admission stub");
+    if (nativeHudOnly) {
+        checkNativeHudPhases(runtime, interop, *output, generated, queue.Get(), syntheticReady.Get(),
+            consumer1.Get(), consumer5.Get(), context4.Get(), retired.Get(), retiredHandle.value, *keepAlive);
+        check(output->drain(2000), "native HUD final bounded drain"); delete output; delete keepAlive;
+        return;
+    }
     uint64_t previousAllocation=0;
     std::array<std::vector<Pixel>, 2> alphaBaseline[3];
     for (unsigned route = 0; route <= precisionPreparationRoute; ++route) {
@@ -820,6 +828,8 @@ void run() {
         std::printf("route=%u multiplier=%u phaseMask=%u stereoPhases=%u mapBusyRetries=%u HUD=production-shader uiFlags=%u worldVariant=%u syntheticNGXAdmission=1 PASS\n",
             route, multiplier, batch.phaseMask, phases, readbackRetries, batch.uiFlags, alphaWorldVariant(route) ? 1u : 0u);
     }
+    checkNativeHudPhases(runtime, interop, *output, generated, queue.Get(), syntheticReady.Get(),
+        consumer1.Get(), consumer5.Get(), context4.Get(), retired.Get(), retiredHandle.value, *keepAlive);
     check(output->drain(2000), "final bounded drain"); delete output; delete keepAlive;
 }
 } // namespace
@@ -827,10 +837,11 @@ namespace edvr {
 FrameGenerationNgxCompletion FrameGenerationNgxTicket::poll() const noexcept { return admission; }
 }
 int main(int argc, char** argv) {
-    if (argc != 2 || std::strcmp(argv[1], "--gpu")) {
+    const bool nativeHudOnly = argc == 2 && !std::strcmp(argv[1], "--gpu-native-hud");
+    if (!nativeHudOnly && (argc != 2 || std::strcmp(argv[1], "--gpu"))) {
         std::puts("DRY: use --gpu explicitly for real NVIDIA output/HUD/shared-consumer correctness; synthetic NGX admission only.");
         return argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test")) ? 0 : 2;
     }
-    try { run(); std::printf("FG output GPU correctness PASS checks=%u NGXEvaluations=0 XR=0\n", checks); return 0; }
+    try { run(nativeHudOnly); std::printf("FG output GPU correctness PASS checks=%u NGXEvaluations=0 XR=0\n", checks); return 0; }
     catch (const std::exception& error) { std::printf("FG output GPU correctness FAIL checks=%u reason=%s\n", checks, error.what()); return 1; }
 }

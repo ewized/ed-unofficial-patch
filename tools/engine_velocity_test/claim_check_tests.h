@@ -81,7 +81,7 @@ inline void* referenceBeginMerge(uintptr_t destination,uintptr_t source,uint32_t
                 if(claimed==copy::g_emissions.end() || claimed->second.frame!=frame)continue;
                 std::array<uint32_t,copy::kWords> native{};
                 if(!emit::read(old,native.data(),copy::kBytes)){copy::invalidateClaims();return nullptr;}
-                if(native!=claimed->second.patch.native)continue;
+                if(native!=claimed->second.native)continue;
                 const uintptr_t target=i<fill?tail+emit::kNodeRecords+uintptr_t(tailCount+i)*copy::kBytes:
                     node+emit::kNodeRecords+uintptr_t(i-fill)*copy::kBytes;
                 plan->transfers.push_back({target,claimed->second});

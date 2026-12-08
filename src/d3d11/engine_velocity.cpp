@@ -3166,10 +3166,33 @@ void armSkinForProfileLocked() {
     Log::get().note("skin join: the session started in the flat profile and is now in VR: arming the second skin at the switch.");
     armSkinLocked();
 }
+// Lightweight HUD callers enter the existing copy owner without pulling its
+// D3D implementation or link dependencies into the producer/UI translation units.
+uint32_t nativeHudClock() noexcept { return frameNow(); }
+uint32_t nativeHudFrame() noexcept { return primaryCopy::nativeHudCurrentFrame(); }
+bool captureNativeHudContext(native_hud_placement::NativeHudPlacementToken& token) noexcept {
+    return primaryCopy::captureNativeHudContext(token);
+}
+bool claimNativeHudPlacement(uintptr_t source,const std::array<uint32_t,84>& record,
+                             const native_hud_placement::NativeHudPlacementToken& token) noexcept {
+    return primaryCopy::claimNativeHud(source,record,token);
+}
+bool lookupNativeHudPlacement(ID3D11Buffer* buffer,uint32_t index,uint32_t frame,
+                              native_hud_placement::NativeHudPlacementToken& token,
+                              uint64_t* generation,uint64_t* sequence) noexcept {
+    return primaryCopy::lookupNativeHud(buffer,index,frame,token,generation,sequence);
+}
 }  // namespace engine_velocity_detail
 
 void engineVelocityConfigure(bool on) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (on) {
+        primaryCopy::setNativeHudAdmission(&nativeHudClock);
+        native_hud_placement::g_currentFrame.store(&nativeHudFrame, std::memory_order_release);
+        native_hud_placement::g_captureClaimContext.store(&captureNativeHudContext, std::memory_order_release);
+        native_hud_placement::g_claimNativeHud.store(&claimNativeHudPlacement, std::memory_order_release);
+        native_hud_placement::g_lookupNativeHud.store(&lookupNativeHudPlacement, std::memory_order_release);
+    }
     if (on && live.load(std::memory_order_acquire) && !g_emitAttached) { attachEmitLocked(true); return; }
     if (on == live.load(std::memory_order_acquire)) { if (on) armSkinForProfileLocked(); return; }
     if (!on) { engineVelocityShutdown(); return; }
@@ -3215,6 +3238,11 @@ void engineVelocityDiagnostics(bool on) { g_diagnosticsWanted.store(on, std::mem
 
 void engineVelocityShutdown() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    primaryCopy::setNativeHudAdmission(nullptr); // revokes already-loaded callbacks before reset
+    native_hud_placement::g_currentFrame.store(nullptr, std::memory_order_release);
+    native_hud_placement::g_captureClaimContext.store(nullptr, std::memory_order_release);
+    native_hud_placement::g_claimNativeHud.store(nullptr, std::memory_order_release);
+    native_hud_placement::g_lookupNativeHud.store(nullptr, std::memory_order_release);
     const bool was = live.exchange(false, std::memory_order_acq_rel);
     flatOriginWitnessShutdown();
     guardForget();

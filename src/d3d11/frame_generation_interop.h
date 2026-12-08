@@ -7,9 +7,27 @@
 #include <limits>
 
 namespace edvr {
-enum class FrameGenerationPlane : unsigned { Color, Depth, Motion, UiColorTransmittance, UiMultiply, Count };
+enum class FrameGenerationPlane : unsigned {
+    Color, Depth, Motion, UiColorTransmittance, UiMultiply,
+    UiPhase1ColorTransmittance, UiPhase1Multiply, UiPhase2ColorTransmittance, UiPhase2Multiply, Count
+};
 inline constexpr unsigned frameGenerationPlaneBit(FrameGenerationPlane role) noexcept { return 1u << unsigned(role); }
 inline constexpr unsigned frameGenerationRequiredPlanes = 7;
+inline constexpr unsigned frameGenerationBaseUiPlanes = frameGenerationRequiredPlanes |
+    frameGenerationPlaneBit(FrameGenerationPlane::UiColorTransmittance) |
+    frameGenerationPlaneBit(FrameGenerationPlane::UiMultiply);
+inline constexpr unsigned frameGenerationUiPhase1Planes =
+    frameGenerationPlaneBit(FrameGenerationPlane::UiPhase1ColorTransmittance) |
+    frameGenerationPlaneBit(FrameGenerationPlane::UiPhase1Multiply);
+inline constexpr unsigned frameGenerationUiPhase2Planes =
+    frameGenerationPlaneBit(FrameGenerationPlane::UiPhase2ColorTransmittance) |
+    frameGenerationPlaneBit(FrameGenerationPlane::UiPhase2Multiply);
+// Complete stereo capture mask for bounded native HUD postcomposition.
+// Unsupported multipliers have no native HUD transport contract.
+inline constexpr unsigned frameGenerationNativeHudPlanes(unsigned multiplier) noexcept {
+    return multiplier == 2 ? frameGenerationBaseUiPlanes | frameGenerationUiPhase1Planes :
+        multiplier == 3 ? frameGenerationBaseUiPlanes | frameGenerationUiPhase1Planes | frameGenerationUiPhase2Planes : 0u;
+}
 enum class FrameGenerationInteropFailure : unsigned {
     None, Off, NotInitialized, WrongThreadOrContext, InvalidSequence, InvalidDescriptor,
     InvalidFormat, WrongDevice, WrongAdapter, Busy, Device, Allocation, Fence, Incomplete, DeviceRemoved
@@ -146,7 +164,11 @@ inline bool format(FrameGenerationPlane role, DXGI_FORMAT value) noexcept {
     case FrameGenerationPlane::Depth: return value == DXGI_FORMAT_R32_FLOAT;
     case FrameGenerationPlane::Motion: return value == DXGI_FORMAT_R16G16_FLOAT;
     case FrameGenerationPlane::UiColorTransmittance:
-    case FrameGenerationPlane::UiMultiply: return color || value == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case FrameGenerationPlane::UiMultiply:
+    case FrameGenerationPlane::UiPhase1ColorTransmittance:
+    case FrameGenerationPlane::UiPhase1Multiply:
+    case FrameGenerationPlane::UiPhase2ColorTransmittance:
+    case FrameGenerationPlane::UiPhase2Multiply: return color || value == DXGI_FORMAT_R16G16B16A16_FLOAT;
     default: return false;
     }
 }

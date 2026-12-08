@@ -1,5 +1,6 @@
 #include "../../src/d3d11/object_classification_probe.h"
 #include "../../src/d3d11/object_record_writer_hook.h"
+#include "../../src/d3d11/native_hud_submit.h"
 #include "../../src/common/game_build.h"
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -99,6 +100,168 @@ struct KinematicFixture {
     uintptr_t inlineOwner() const{return registry+0x78;}
     uintptr_t inlineDictionary() const{return inlineOwner()+0x260;}
 };
+
+unsigned hudClaims=0;
+uintptr_t hudClaimAddress=0;
+edvr::native_hud_submit::Token hudClaimToken{};
+bool captureHudClaim(uintptr_t address,const std::array<uint32_t,84>&,
+                     const edvr::native_hud_submit::Token& token) noexcept {
+    ++hudClaims;hudClaimAddress=address;hudClaimToken=token;return true;
+}
+// Run the same no-object SEH bracket used by both game-call owners. The
+// outer recovery deliberately sits beyond both TLS bindings under /EHsc.
+struct HudPlacementFixture { uint64_t serial=0; };
+thread_local HudPlacementFixture* hudPlacementTls=nullptr;
+thread_local edvr::native_hud_submit::Submit* hudSubmitTls=nullptr;
+thread_local uint32_t hudWeaponTls=0;
+struct HudUnwindFixture {
+    HudPlacementFixture placement{11};
+    edvr::native_hud_submit::Submit submit{};
+    uint32_t previousWeapon=0,mode=0;
+    bool observed=false,red=false;
+};
+constexpr DWORD kHudSehCode=0xE0424855u;
+uint64_t hudUnwindOriginal(void* context) {
+    auto& fixture=*static_cast<HudUnwindFixture*>(context);
+    fixture.observed=hudPlacementTls==&fixture.placement && hudSubmitTls==&fixture.submit;
+    hudWeaponTls=99;
+    if (fixture.mode==1) RaiseException(kHudSehCode,0,0,nullptr);
+    if (fixture.mode==2) throw 42;
+    return 0x123456789ABCDEF0ull;
+}
+void hudUnwindWeaponRestore(void* context) noexcept {
+    hudWeaponTls=static_cast<HudUnwindFixture*>(context)->previousWeapon;
+}
+uint64_t hudUnwindPlacement(void* context) {
+    auto& fixture=*static_cast<HudUnwindFixture*>(context);
+    return edvr::native_hud_submit::invokeGameCall(hudSubmitTls,&fixture.submit,
+        &hudUnwindOriginal,context,&hudUnwindWeaponRestore);
+}
+__declspec(noinline) uint64_t hudUnwindOldScope(void* context) {
+    auto& fixture=*static_cast<HudUnwindFixture*>(context);
+    auto* previous=hudPlacementTls;
+    hudPlacementTls=&fixture.placement;
+    edvr::native_hud_submit::Scope old(hudSubmitTls,fixture.submit);
+    const uint64_t result=hudUnwindOriginal(context);
+    hudPlacementTls=previous;
+    hudUnwindWeaponRestore(context);
+    return result;
+}
+__declspec(noinline) bool hudRecoverOutsideBothBindings(HudUnwindFixture* fixture) {
+    __try {
+        if (fixture->red) hudUnwindOldScope(fixture);
+        else edvr::native_hud_submit::invokeGameCall(hudPlacementTls,&fixture->placement,
+                 &hudUnwindPlacement,fixture);
+    } __except(GetExceptionCode()==kHudSehCode ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+    return false;
+}
+void nativeHudUnwindTests(bool red) {
+    HudPlacementFixture enclosingPlacement{7};
+    edvr::native_hud_submit::Submit enclosingSubmit{};
+    for (bool nested:{false,true}) {
+        hudPlacementTls=nested?&enclosingPlacement:nullptr;
+        hudSubmitTls=nested?&enclosingSubmit:nullptr;
+        hudWeaponTls=17;
+        HudUnwindFixture fixture{};fixture.previousWeapon=hudWeaponTls;
+        const uint64_t result=edvr::native_hud_submit::invokeGameCall(hudPlacementTls,&fixture.placement,
+            &hudUnwindPlacement,&fixture);
+        check(result==0x123456789ABCDEF0ull && fixture.observed,"HUD SEH bracket preserves original return and bindings");
+        check(hudPlacementTls==(nested?&enclosingPlacement:nullptr) &&
+              hudSubmitTls==(nested?&enclosingSubmit:nullptr) && hudWeaponTls==17,
+              "HUD normal call restores both bindings and weapon context");
+        fixture.mode=1;fixture.observed=false;fixture.red=red;
+        check(hudRecoverOutsideBothBindings(&fixture) && fixture.observed,"HUD RaiseException propagates to outer recovery");
+        check(hudPlacementTls==(nested?&enclosingPlacement:nullptr) &&
+              hudSubmitTls==(nested?&enclosingSubmit:nullptr) && hudWeaponTls==17,
+              "HUD hardware exception restores both bindings and weapon context");
+        fixture.mode=2;fixture.observed=false;
+        bool caught=false;
+        try {
+            edvr::native_hud_submit::invokeGameCall(hudPlacementTls,&fixture.placement,&hudUnwindPlacement,&fixture);
+        } catch (int value) { caught=value==42; }
+        check(caught && fixture.observed,"HUD SEH bracket preserves original C++ exception");
+        check(hudPlacementTls==(nested?&enclosingPlacement:nullptr) &&
+              hudSubmitTls==(nested?&enclosingSubmit:nullptr) && hudWeaponTls==17,
+              "HUD C++ exception restores both bindings and weapon context");
+    }
+    hudPlacementTls=nullptr;hudSubmitTls=nullptr;
+}
+
+bool captureHudOwnerContext(edvr::native_hud_submit::Token& token) noexcept {
+    token.renderFrame=9;token.ownerGeneration=5;return true;
+}
+void nativeHudSubmitTests(bool red) {
+    using namespace edvr::native_hud_submit;
+    AppendState before{0x1000,0x2000,0x1028,3,4,11};
+    AppendState after=before;after.tailCount=4;after.ownerCount=12;
+    check(oneAppend(before,after,0x1028,8),"HUD exactly one append in existing tail");
+    after.tailCount=5;after.ownerCount=13;
+    check(!oneAppend(before,after,0x1028,8),"HUD two appended records refuse");
+    after=before;after.tailCount=4;after.ownerCount=12;after.epoch++;
+    check(!oneAppend(before,after,0x1028,8),"HUD recycled entry epoch refuses");
+    before.tailCount=8;after=before;after.tail=0x3000;after.previous=before.tail;after.tailCount=1;after.ownerCount++;
+    check(oneAppend(before,after,0x1028,8),"HUD tail allocated after lookup is accepted");
+    after.previous=0x4000;
+    check(!oneAppend(before,after,0x1028,8),"HUD unrelated replacement tail refuses");
+    before.tail=0x1028;before.tailCount=0;after.previous=before.tail;
+    check(oneAppend(before,after,0x1028,8),"HUD first append from empty sentinel");
+    Submit outer{},inner{};outer.token={0x1000,1,1,10,2,3,9,edvr::native_hud_placement::Attachment::ReferenceSpace,5};
+    inner.token=outer.token;inner.token.instance=0x2000;inner.token.submitSerial=2;
+    auto previousCapture=edvr::native_hud_placement::g_captureClaimContext.exchange(&captureHudOwnerContext);
+    auto captured=outer.token;captured.renderFrame=0;captured.ownerGeneration=0;
+    check(edvr::native_hud_placement::captureClaimContext(captured) && sameSource(captured,outer.token) &&
+          captured.instance==outer.token.instance && captured.submitSerial==outer.token.submitSerial,
+          "HUD captures owner frame and generation without changing source identity");
+    edvr::native_hud_placement::g_captureClaimContext.store(nullptr);
+    const auto unchanged=captured;
+    check(!edvr::native_hud_placement::captureClaimContext(captured) && sameSource(captured,unchanged),
+          "HUD unavailable owner context refuses without restamping token");
+    edvr::native_hud_placement::g_captureClaimContext.store(previousCapture);
+    Submit* current=nullptr;
+    {
+        Scope first(current,outer);
+        check(lookup(*current,0x1180,0x180),"HUD exact instance lookup admitted");
+        {Scope nested(current,inner);check(current==&inner && lookup(*current,0x2180,0x180),"HUD nested submit retains distinct identity");}
+        check(current==&outer && outer.refused,"HUD reentrant outer interval refuses");
+    }
+    check(!current,"HUD synchronous submit scope restored");
+    Submit duplicate{};duplicate.token=inner.token;
+    check(!lookup(duplicate,0x1180,0x180),"HUD mismatched instance refuses");
+    check(lookup(duplicate,0x2180,0x180) && !lookup(duplicate,0x2180,0x180) && duplicate.refused,"HUD duplicate lookup refuses");
+    check(sameSource(outer.token,inner.token),"HUD source identity ignores distinct instance/serial");
+    auto mismatch=inner.token;mismatch.referenceGeneration++;
+    check(!sameSource(outer.token,mismatch),"HUD reference-generation change refuses");
+    mismatch=inner.token;mismatch.sourceGeneration++;
+    check(!sameSource(outer.token,mismatch),"HUD source-generation change refuses");
+    mismatch=inner.token;mismatch.sourceSequence++;
+    check(!sameSource(outer.token,mismatch),"HUD source-sequence change refuses");
+    mismatch=inner.token;mismatch.renderFrame++;
+    check(!sameSource(outer.token,mismatch),"HUD copy-owner frame change refuses");
+    mismatch=inner.token;mismatch.ownerGeneration++;
+    check(!sameSource(outer.token,mismatch),"HUD same-frame owner lifecycle change refuses");
+    auto prior=edvr::native_hud_placement::g_claimNativeHud.exchange(red?nullptr:&captureHudClaim);
+    Submit publish{};publish.token=inner.token;publish.lookups=1;
+    publish.before={0x1000,0x2000,0x1028,3,4,11};
+    after=publish.before;after.tailCount=4;after.ownerCount++;
+    publish.record.fill(123);
+    const uintptr_t address=0x2020+3*336;
+    check(complete(publish,after,0x1028,8,address,publish.record,publish.token) && hudClaims==1 &&
+          hudClaimAddress==address && hudClaimToken.instance==0x2000 && hudClaimToken.submitSerial==2,
+          "HUD registered production claim callback receives exact appended address and token");
+    auto badRecord=publish.record;badRecord[83]++;
+    check(!complete(publish,after,0x1028,8,address,badRecord,publish.token) && hudClaims==1,"HUD native record byte mismatch refuses");
+    mismatch=publish.token;mismatch.referenceGeneration++;
+    check(!complete(publish,after,0x1028,8,address,publish.record,mismatch) && hudClaims==1,"HUD source mismatch never reaches owner callback");
+    mismatch=publish.token;mismatch.ownerGeneration++;
+    check(!complete(publish,after,0x1028,8,address,publish.record,mismatch) && hudClaims==1,"HUD owner lifecycle mismatch never reaches callback");
+    after.tailCount++;after.ownerCount++;
+    check(!complete(publish,after,0x1028,8,address,publish.record,publish.token) && hudClaims==1,"HUD two appends never reach owner callback");
+    after=publish.before;after.tailCount++;after.ownerCount++;after.epoch++;
+    check(!complete(publish,after,0x1028,8,address,publish.record,publish.token) && hudClaims==1,"HUD recycled entry never reaches owner callback");
+    edvr::native_hud_placement::g_claimNativeHud.store(prior);
+}
 
 void recordWriterTests(){
     check(edvr::objectRecordWriterHookSelfTest()==0,"record-writer relay publishes original before gate and forwards exactly once");
@@ -256,4 +419,4 @@ void captureFixture(const wchar_t* directory){
 }
 }
 
-int wmain(int argc,wchar_t** argv){if(argc<2||argc>3){std::puts("usage: object_classification_test.exe <output-directory> [exact-Elite-executable]");return 2;}if(argc==3)realExecutableOpcodeTest(argv[2]);recordWriterTests();captureFixture(argv[1]);std::printf("object classification: %u checks passed; fixtures written\n",checks);return 0;}
+int wmain(int argc,wchar_t** argv){if(argc<2||argc>3){std::puts("usage: object_classification_test.exe <output-directory> [exact-Elite-executable]");return 2;}const bool red=argc==3&&std::wstring(argv[2])==L"--red-native-hud";const bool redSeh=argc==3&&std::wstring(argv[2])==L"--red-native-hud-seh";if(argc==3&&!red&&!redSeh)realExecutableOpcodeTest(argv[2]);nativeHudUnwindTests(redSeh);nativeHudSubmitTests(red);recordWriterTests();captureFixture(argv[1]);std::printf("object classification: %u checks passed; fixtures written\n",checks);return 0;}

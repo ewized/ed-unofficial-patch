@@ -1,6 +1,9 @@
 #pragma once
 #include "../../src/d3d11/engine_velocity_primary_copy.h"
+#include "../../src/d3d11/engine_velocity.h"
 #include <cstring>
+#include <condition_variable>
+#include <thread>
 
 namespace primary_copy_tests {
 namespace copy=edvr::engine_velocity_primary_copy;
@@ -131,8 +134,8 @@ inline void runObservers(ID3D11Device* device,void (*check)(bool,const char*)) {
         const auto retained=copy::patches(buffer.Get(),frame);
         check(retained.size()==1 && copy::patches(buffer.Get(),frame+1).empty(),"primary observer: retained output freshness remains frame-specific");
         const auto& current=copy::g_emissions.at(reinterpret_cast<uintptr_t>(&source.item(0)));
-        std::vector<uint32_t> result={uint32_t(copy::g_emissions.size()),copy::g_emissionFrame,copy::g_overflowFrame,uint32_t(copy::g_emissionEpoch-epoch),current.patch.marker};
-        result.insert(result.end(),current.patch.native.begin(),current.patch.native.end());result.insert(result.end(),current.patch.previous.w,current.patch.previous.w+5);
+        std::vector<uint32_t> result={uint32_t(copy::g_emissions.size()),copy::g_emissionFrame,copy::g_overflowFrame,uint32_t(copy::g_emissionEpoch-epoch),current.marker};
+        result.insert(result.end(),current.native.begin(),current.native.end());result.insert(result.end(),current.previous.w,current.previous.w+5);
         result.insert(result.end(),retained[0].native.begin(),retained[0].native.end());result.push_back(retained[0].marker);result.push_back(retained[0].slot);
         copy::reset();return result;
     };
@@ -143,6 +146,251 @@ inline void runObservers(ID3D11Device* device,void (*check)(bool,const char*)) {
     check(copy::stats().clearCalls==1 && copy::stats().clearNoClaims==1 && copy::stats().clearFailed==0 && copy::g_emissionEpoch==epoch,
           "primary observer: no-owner malformed dictionary is explicitly skipped without changing future epoch");
     copy::reset();
+}
+// Exercises the existing owner with HUD-only claims and byte-identical identities.
+inline void runNativeHud(ID3D11Device* device,ID3D11DeviceContext* ctx,void (*check)(bool,const char*)) {
+    namespace hud=edvr::native_hud_placement;
+    using Token=hud::NativeHudPlacementToken;
+    constexpr uint32_t frame=42;
+    Token a{101,201,301,401,501,601,frame,hud::Attachment::ReferenceSpace,0};
+    Token b{102,202,302,402,502,602,frame,hud::Attachment::HeadLocked,0};
+    auto same=[](const Token& x,const Token& y){return x.instance==y.instance && x.submitSerial==y.submitSerial &&
+        x.placementSerial==y.placementSerial && x.sourceSequence==y.sourceSequence &&
+        x.sourceGeneration==y.sourceGeneration && x.referenceGeneration==y.referenceGeneration &&
+        x.renderFrame==y.renderFrame && x.attachment==y.attachment && x.ownerGeneration==y.ownerGeneration;};
+    Record src[3]={record(10),record(10),record(30)},mapped[3]={src[0],src[1],src[2]};
+    D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(mapped);d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+    d.StructureByteStride=copy::kBytes;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    ComPtr<ID3D11Buffer> pool,other;
+    check(SUCCEEDED(device->CreateBuffer(&d,nullptr,&pool)) && SUCCEEDED(device->CreateBuffer(&d,nullptr,&other)),"native HUD: retained pools");
+    if(!pool || !other)return;
+    uint64_t seq=0;Token out{};
+    edvr::engineVelocityShutdown();
+    check(!hud::claimNativeHud(reinterpret_cast<uintptr_t>(src),src[0],a) &&
+          !hud::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: unregistered bridge fails closed");
+    edvr::engineVelocityConfigure(true);
+    edvr::engineVelocityNotePresentFrame(frame);
+    check(hud::currentFrame()==frame,"native HUD: producer and copier share engine frame clock");
+    check(hud::captureClaimContext(a) && hud::captureClaimContext(b) && a.ownerGeneration &&
+          a.ownerGeneration==b.ownerGeneration && a.renderFrame==frame,"native HUD: receipt context captures lifecycle and frame");
+    check(hud::g_claimNativeHud.load() && hud::g_lookupNativeHud.load(),"native HUD: normal initialization registers bridge");
+    Token missingCapability=a;missingCapability.ownerGeneration=0;
+    check(!hud::claimNativeHud(reinterpret_cast<uintptr_t>(src),src[0],missingCapability),
+          "native HUD: uncaptured lifecycle capability refuses");
+    Token wrongFrame=a;wrongFrame.renderFrame=frame+1;
+    check(!hud::claimNativeHud(reinterpret_cast<uintptr_t>(src),src[0],wrongFrame),"native HUD: claim bridge rejects another frame domain");
+    auto claimHud=[&](Record& rec,const Token& token){return hud::claimNativeHud(reinterpret_cast<uintptr_t>(&rec),rec,token);};
+    auto begin=[&](D3D11_MAP type=D3D11_MAP_WRITE_DISCARD,uint32_t tick=42){
+        return copy::beginMap(pool.Get(),mapped,sizeof(mapped),copy::kBytes,type,++seq,tick);};
+    auto forward=[&](Record* source,uint32_t slot,uint32_t count=1,uint32_t stride=copy::kBytes,uint32_t tick=42){
+        copy::copier(reinterpret_cast<uintptr_t>(mapped),stride,reinterpret_cast<uintptr_t>(source),slot,count,tick);};
+    auto lookup=[&](uint32_t slot,const Token& expected){return hud::lookupNativeHud(pool.Get(),slot,frame,out) && same(out,expected);};
+    copy::reset();check(claimHud(src[0],a),"native HUD: direct claim without motion");
+    check(copy::g_emissions.size()==1 && copy::g_emissionsLive.load() && copy::g_claimsLive.load(),"native HUD: existing source owner and fast-exit flags");
+    check(begin(),"native HUD: map begins");forward(src,0);
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: active map refuses lookup");
+    copy::endMap(pool.Get(),seq);
+    uint64_t generation=0,sequence=0;
+    check(copy::lookupNativeHud(pool.Get(),0,frame,out,&generation,&sequence) && same(out,a) && generation && sequence==seq,
+          "native HUD: completed exact lease carries every identity field");
+    check(copy::g_emissions.empty() && copy::patches(pool.Get(),frame).empty(),"native HUD: claim consumed without fake motion patch");
+    copy::OutputCache cache;const auto batches=copy::stats().scatterBatches;
+    check(copy::apply(ctx,other.Get(),pool.Get(),frame,cache) && copy::stats().scatterBatches==batches && !cache.view,
+          "native HUD: HUD-only copy never scatters");
+    check(!copy::lookupNativeHud(pool.Get(),0,frame+1,out) && !copy::lookupNativeHud(other.Get(),0,frame,out) &&
+          !copy::lookupNativeHud(pool.Get(),3,frame,out),"native HUD: wrong frame resource and index refuse");
+    // Identical bytes at another source address are not an identity.
+    check(begin(D3D11_MAP_WRITE_NO_OVERWRITE),"native HUD: no-overwrite retains generation");forward(src+1,1);copy::endMap(pool.Get(),seq);
+    check(lookup(0,a) && !copy::lookupNativeHud(pool.Get(),1,frame,out),"native HUD: source alias never infers claim");
+    uint64_t retained=0;copy::lookupNativeHud(pool.Get(),0,frame,out,&retained);
+    check(retained==generation,"native HUD: no-overwrite generation unchanged");
+    // This write must take the locked path even though no motion patch exists.
+    check(begin(D3D11_MAP_WRITE_NO_OVERWRITE),"native HUD: overwrite map");forward(src+1,0);copy::endMap(pool.Get(),seq);
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: unclaimed identical overwrite revokes HUD token");
+    check(claimHud(src[0],a) && claimHud(src[1],b),"native HUD: identical records get distinct explicit claims");
+    begin();forward(src,0,2);copy::endMap(pool.Get(),seq);
+    check(lookup(0,a) && lookup(1,b),"native HUD: identical bytes preserve distinct identities");
+    begin();copy::endMap(pool.Get(),seq);check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: discard clears retained token");
+    // Source reuse and conflicting identity revoke, and never replace implicitly.
+    check(claimHud(src[0],a),"native HUD: claim for reuse");copy::invalidateEmission(reinterpret_cast<uintptr_t>(src));
+    begin();forward(src,0);copy::endMap(pool.Get(),seq);check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: same bytes after source reuse refuse");
+    check(claimHud(src[0],a) && claimHud(src[0],a) && !claimHud(src[0],b),"native HUD: idempotent same claim conflicting claim revoked");
+    begin();forward(src,0);copy::endMap(pool.Get(),seq);check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: conflict leaves no inheritable identity");
+    for(bool motionFirst:{false,true}) {
+        if(motionFirst)check(claim(src[0],frame),"native HUD: motion precedes HUD");
+        check(claimHud(src[0],a),"native HUD: coexist claim");
+        if(!motionFirst)check(claim(src[0],frame),"native HUD: HUD precedes motion");
+        begin();forward(src,0);copy::endMap(pool.Get(),seq);
+        check(lookup(0,a) && copy::patches(pool.Get(),frame).size()==1,"native HUD: both claims survive either registration order");
+    }
+    check(claimHud(src[0],a),"native HUD: changed-source claim");src[0][10]^=1;begin();forward(src,0);copy::endMap(pool.Get(),seq);
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out) && copy::g_emissions.empty(),"native HUD: changed source refuses and consumes");src[0][10]^=1;
+    check(claimHud(src[0],a),"native HUD: changed-destination claim");mapped[0][11]^=1;begin();forward(src,0);copy::endMap(pool.Get(),seq);
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: changed destination refuses");mapped[0]=src[0];
+    for(unsigned failure=0;failure<5;++failure) {
+        check(claimHud(src[0],a),"native HUD: invalid copy claim");begin();
+        if(failure==0)forward(src,0,1,copy::kBytes+4);
+        if(failure==1)forward(src,3);
+        if(failure==2)forward(src,0,1,copy::kBytes,frame+1);
+        if(failure==3){copy::beginMap(other.Get(),mapped,sizeof(mapped),copy::kBytes,D3D11_MAP_WRITE_DISCARD,seq,frame);forward(src,0);copy::endMap(other.Get(),seq);}
+        if(failure==4){copy::endMap(pool.Get(),seq);forward(src,0);}
+        copy::endMap(pool.Get(),seq);
+        check(!copy::lookupNativeHud(pool.Get(),0,frame,out) && copy::g_emissions.empty(),"native HUD: invalid copy consumes claim without receipt");
+    }
+    check(claimHud(src[0],a),"native HUD: end-map mismatch claim");begin();forward(src,0);copy::endMap(pool.Get(),seq+1);
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: end-map mismatch revokes");
+    check(claimHud(src[0],a),"native HUD: mapped invalidation claim");begin();forward(src,0);copy::invalidateMapped(reinterpret_cast<uintptr_t>(mapped));copy::endMap(pool.Get(),seq);
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: mapped write invalidation revokes");
+    check(claimHud(src[0],a),"native HUD: forget claim");begin();forward(src,0);copy::endMap(pool.Get(),seq);copy::forget(pool.Get());
+    check(!copy::lookupNativeHud(pool.Get(),0,frame,out),"native HUD: forget removes retained identity");
+    // Partial relocation puts one record in the destination tail and shifts the rest.
+    copy::reset();seq=0;Node destination,source;uintptr_t da[2]={destination.ptr(),destination.ptr()},sa[2]={source.ptr(),source.ptr()};
+    destination.links(reinterpret_cast<uintptr_t>(da),7);source.links(reinterpret_cast<uintptr_t>(sa),3);
+    for(unsigned i=0;i<3;++i)source.item(i)=src[i];
+    check(claimHud(source.item(0),a) && claimHud(source.item(1),b),"native HUD: partial merge claims");
+    void* plan=copy::beginMergeOpaque(reinterpret_cast<uintptr_t>(da),reinterpret_cast<uintptr_t>(sa),frame);
+    check(plan && copy::g_emissions.empty(),"native HUD: partial merge detaches existing owner");
+    destination.item(7)=source.item(0);std::memmove(&source.item(0),&source.item(1),2*copy::kBytes);copy::endMergeOpaque(plan,true);
+    mapped[0]=destination.item(7);mapped[1]=source.item(0);begin();forward(&destination.item(7),0);forward(&source.item(0),1);copy::endMap(pool.Get(),seq);
+    check(lookup(0,a) && lookup(1,b),"native HUD: partial merge relocates distinct tokens");
+    // A full node splice keeps its payload address, including a trimmed source span.
+    copy::reset();seq=0;source.links(reinterpret_cast<uintptr_t>(sa),8);
+    uintptr_t empty[2];empty[0]=empty[1]=reinterpret_cast<uintptr_t>(empty);
+    source.item(1)=src[0];source.item(2)=src[1];
+    check(claimHud(source.item(1),a) && claimHud(source.item(2),b),"native HUD: full merge claims");
+    plan=copy::beginMergeOpaque(reinterpret_cast<uintptr_t>(empty),reinterpret_cast<uintptr_t>(sa),frame);copy::endMergeOpaque(plan,true);
+    mapped[1]=src[0];mapped[2]=src[1];begin();forward(&source.item(1),1,2);copy::endMap(pool.Get(),seq);
+    check(lookup(1,a) && lookup(2,b),"native HUD: full splice and trimmed span preserve record-to-slot identity");
+    Dictionary dictionary;dictionary.set(&source);
+    check(claimHud(source.item(0),a),"native HUD: typed clear claim");copy::invalidateDictionary(dictionary.ptr());
+    check(copy::g_emissions.empty() && lookup(1,a),"native HUD: typed clear revokes source but retains completed GPU lease");
+    check(claimHud(source.item(0),a),"native HUD: detached clear claim");
+    plan=copy::beginMergeOpaque(reinterpret_cast<uintptr_t>(empty),dictionary.anchor(),frame);
+    copy::invalidateDictionary(dictionary.ptr());copy::endMergeOpaque(plan,true);
+    check(copy::g_emissions.empty(),"native HUD: typed clear revokes detached merge token");
+    // An address write while its claim is staged revokes that plan even if
+    // the native payload bytes are unchanged when the merge completes.
+    check(claimHud(source.item(0),a),"native HUD: staged write claim");
+    plan=copy::beginMergeOpaque(reinterpret_cast<uintptr_t>(empty),dictionary.anchor(),frame);
+    copy::invalidateEmission(reinterpret_cast<uintptr_t>(&source.item(0)));copy::endMergeOpaque(plan,true);
+    check(copy::g_emissions.empty(),"native HUD: staged source write cannot resurrect token");
+    Token unknown=a;unknown.attachment=hud::Attachment::Unknown;
+    check(!claimHud(src[0],unknown),"native HUD: unknown attachment refuses");
+    for(unsigned field=0;field<6;++field) {
+        Token incomplete=a;
+        switch(field) {
+        case 0: incomplete.instance=0;break;
+        case 1: incomplete.submitSerial=0;break;
+        case 2: incomplete.placementSerial=0;break;
+        case 3: incomplete.sourceSequence=0;break;
+        case 4: incomplete.sourceGeneration=0;break;
+        default: incomplete.referenceGeneration=0;break;
+        }
+        check(!claimHud(src[0],incomplete),"native HUD: incomplete identity refuses");
+    }
+    check(claimHud(src[0],a) && !copy::recordEmission(reinterpret_cast<uintptr_t>(src),src[0].data(),previous(src[0]),0,frame),
+          "native HUD: motion rejection is independent of HUD claim");
+    mapped[0]=src[0];begin();forward(src,0);copy::endMap(pool.Get(),seq);
+    check(lookup(0,a) && copy::patches(pool.Get(),frame).empty(),"native HUD: rejected motion leaves valid HUD-only claim");
+    check(claim(src[0],frame) && !claimHud(src[0],unknown),"native HUD: HUD rejection is independent of motion claim");
+    begin();forward(src,0);copy::endMap(pool.Get(),seq);
+    check(!lookup(0,a) && copy::patches(pool.Get(),frame).size()==1,"native HUD: rejected HUD leaves valid motion-only claim");
+    check(claimHud(src[0],a),"native HUD: reset claim");copy::reset();
+    check(!copy::lookupNativeHud(pool.Get(),1,frame,out) && copy::g_emissions.empty(),"native HUD: reset removes all identity");
+    edvr::engineVelocityShutdown();
+    check(!hud::g_claimNativeHud.load() && !hud::g_lookupNativeHud.load() && hud::currentFrame()==0 && !hud::g_captureClaimContext.load(),"native HUD: shutdown unregisters bridge");
+}
+// A condition variable, rather than a delay, orders the callback's admission
+// attempt before a frame advance or a full shutdown/reenable cycle.
+struct NativeHudClaimPause {
+    std::mutex mutex;std::condition_variable cv;bool entered=false,released=false;
+    inline static thread_local NativeHudClaimPause* pending=nullptr;
+    static void beforeLock() noexcept {
+        auto* pause=pending;if(!pause)return;pending=nullptr;
+        std::unique_lock<std::mutex> lock(pause->mutex);
+        pause->entered=true;pause->cv.notify_all();
+        pause->cv.wait(lock,[&]{return pause->released;});
+    }
+    void wait(){std::unique_lock<std::mutex> lock(mutex);cv.wait(lock,[&]{return entered;});}
+    void release(){std::lock_guard<std::mutex> lock(mutex);released=true;cv.notify_all();}
+};
+// scenario 0: F callback delayed past F+1; 1: saved callback invoked while off;
+// 2: an in-flight same-frame callback delayed across shutdown and reenable.
+// 3: the saved callback is FIRST invoked only after shutdown and reenable.
+inline void runNativeHudAdmission(ID3D11Device* device,void (*check)(bool,const char*),unsigned scenario) {
+    namespace hud=edvr::native_hud_placement;
+    using Token=hud::NativeHudPlacementToken;
+    constexpr uint32_t frame=100;
+    Record records[2]={record(10),record(20)};
+    Token old{1,2,3,4,5,6,frame,hud::Attachment::ReferenceSpace,0};
+    Token newer=old;newer.instance=2;newer.submitSerial=3;
+    edvr::engineVelocityShutdown();edvr::engineVelocityNotePresentFrame(frame);edvr::engineVelocityConfigure(true);
+    check(hud::captureClaimContext(old),"native HUD admission: capture context before any claim invocation");
+    newer=old;newer.instance=2;newer.submitSerial=3;
+    const auto callback=hud::g_claimNativeHud.load();
+    const auto lookupCallback=hud::g_lookupNativeHud.load();
+    check(callback && lookupCallback,"native HUD admission: registered callbacks");
+    if(scenario==3) {
+        const auto oldGeneration=old.ownerGeneration;
+        edvr::engineVelocityShutdown();edvr::engineVelocityConfigure(true);
+        check(hud::currentFrame()==frame && hud::captureClaimContext(newer) && newer.ownerGeneration!=oldGeneration,
+              "native HUD admission: reenable issues a new capability in the same frame");
+        check(claim(records[1],frame) && hud::claimNativeHud(reinterpret_cast<uintptr_t>(&records[1]),records[1],newer),
+              "native HUD admission: new lifecycle motion and HUD claim");
+        const auto epoch=copy::g_emissionEpoch;
+        // This is deliberately the FIRST invocation of the saved callback.
+        check(!callback(reinterpret_cast<uintptr_t>(&records[0]),records[0],old),
+              "native HUD admission: first invocation after reenable rejects old receipt capability");
+        check(copy::g_emissionEpoch==epoch && copy::g_emissions.size()==1 &&
+              copy::g_emissions.count(reinterpret_cast<uintptr_t>(&records[1]))==1,
+              "native HUD admission: old capability preserves new lifecycle claims");
+        check(!copy::claimNativeHud(reinterpret_cast<uintptr_t>(&records[0]),records[0],old),
+              "native HUD admission: direct owner cannot bypass capability validation");
+        check(callback(reinterpret_cast<uintptr_t>(&records[1]),records[1],newer),
+              "native HUD admission: saved callback accepts explicitly fresh receipt capability");
+    } else if(scenario==1) {
+        edvr::engineVelocityShutdown();
+        check(!callback(reinterpret_cast<uintptr_t>(&records[0]),records[0],old),
+              "native HUD admission: acquired callback after shutdown refuses before mutation");
+        check(copy::g_emissions.empty(),"native HUD admission: shutdown remains empty after saved callback");
+        edvr::engineVelocityConfigure(true);
+        check(copy::g_emissions.empty(),"native HUD admission: same-frame reenable inherits no stale claims");
+        D3D11_BUFFER_DESC desc{};desc.ByteWidth=copy::kBytes;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;desc.StructureByteStride=copy::kBytes;
+        ComPtr<ID3D11Buffer> pool;check(SUCCEEDED(device->CreateBuffer(&desc,nullptr,&pool)),"native HUD admission: pool");
+        Record mapped=records[0];check(copy::beginMap(pool.Get(),&mapped,copy::kBytes,copy::kBytes,D3D11_MAP_WRITE_DISCARD,1,frame),
+                                      "native HUD admission: new lifecycle map");
+        copy::copier(reinterpret_cast<uintptr_t>(&mapped),copy::kBytes,reinterpret_cast<uintptr_t>(&records[0]),0,1,frame);
+        copy::endMap(pool.Get(),1);Token out{};
+        check(!lookupCallback(pool.Get(),0,frame,out,nullptr,nullptr),"native HUD admission: no stale receipt after same-frame reenable");
+    } else {
+        NativeHudClaimPause pause;bool accepted=true;
+        copy::g_nativeHudBeforeLock=&NativeHudClaimPause::beforeLock;
+        std::thread delayed([&]{NativeHudClaimPause::pending=&pause;
+            accepted=callback(reinterpret_cast<uintptr_t>(&records[0]),records[0],old);});
+        pause.wait();
+        if(scenario==0) {newer.renderFrame=frame+1;edvr::engineVelocityNotePresentFrame(frame+1);}
+        else {edvr::engineVelocityShutdown();edvr::engineVelocityConfigure(true);}
+        check(hud::captureClaimContext(newer),"native HUD admission: fresh capability for newer work");
+        check(claim(records[1],newer.renderFrame),"native HUD admission: newer motion claim");
+        check(hud::claimNativeHud(reinterpret_cast<uintptr_t>(&records[1]),records[1],newer),"native HUD admission: newer HUD claim");
+        const auto epoch=copy::g_emissionEpoch;
+        pause.release();delayed.join();copy::g_nativeHudBeforeLock=nullptr;
+        check(!accepted,scenario==0?"native HUD admission: delayed frame callback refused under owner lock":
+                                   "native HUD admission: callback from prior lifecycle refused under owner lock");
+        check(copy::g_emissionEpoch==epoch && copy::g_emissionFrame==newer.renderFrame && copy::g_emissions.size()==1 &&
+              copy::g_emissions.count(reinterpret_cast<uintptr_t>(&records[1]))==1,
+              "native HUD admission: rejected callback preserves newer frame epoch and claims");
+        const auto& retained=copy::g_emissions.at(reinterpret_cast<uintptr_t>(&records[1]));
+        check(retained.hasMotion && retained.hasNativeHud && retained.native==records[1] && retained.nativeHud.instance==newer.instance,
+              "native HUD admission: rejected callback preserves independent motion and HUD identity");
+        if(scenario==0) {
+            edvr::engineVelocityNotePresentFrame(frame);
+            check(!callback(reinterpret_cast<uintptr_t>(&records[0]),records[0],old) && copy::g_emissionEpoch==epoch,
+                  "native HUD admission: stale epoch never rewinds even if clock regresses");
+        }
+    }
+    edvr::engineVelocityShutdown();
 }
 inline void run(ID3D11Device* device,ID3D11DeviceContext* ctx,void (*check)(bool,const char*)) {
     copy::reset();copy::OutputCache output;const uint32_t frame=42;
@@ -349,8 +597,8 @@ inline void run(ID3D11Device* device,ID3D11DeviceContext* ctx,void (*check)(bool
     check(plan!=nullptr && copy::g_emissions.empty(),"primary copy: pre-merge stages claims then clears every original source address");
     destination.item(7)=s0;std::memmove(&source.item(0),&source.item(1),2*336);
     copy::endMergeOpaque(plan,true);
-    check(copy::g_emissions.size()==3 && copy::g_emissions.at(reinterpret_cast<uintptr_t>(&source.item(0))).patch.native==s1 &&
-          copy::g_emissions.at(reinterpret_cast<uintptr_t>(&source.item(1))).patch.native==s2,
+    check(copy::g_emissions.size()==3 && copy::g_emissions.at(reinterpret_cast<uintptr_t>(&source.item(0))).native==s1 &&
+          copy::g_emissions.at(reinterpret_cast<uintptr_t>(&source.item(1))).native==s2,
           "primary copy: authoritative partial merge preserves distinct shifted identities");
     mapped[0]=source.item(0);mapped[1]=source.item(1);begin(1);forward(&source.item(0),0,2);copy::endMap(native.Get(),1);
     check(copy::patches(native.Get(),frame).size()==2,"primary copy: relocated merge claims join native copier destination");

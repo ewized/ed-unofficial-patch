@@ -42,6 +42,7 @@ namespace edvr { void temporalPassDumpHistory(const char* trigger); }
 
 #include <cstddef>
 #include <cstdint>
+#include "native_hud_phase_bridge.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -96,6 +97,16 @@ void temporalPassNoteFirstEyeDraw(ID3D11DeviceContext* ctx);
 // path do not read this state. `resource` is the VS b1 object used by the draw.
 bool temporalPassWantsRigidDraw(int eye);
 void temporalPassNoteRigidDraw(int eye, const void* resource, uint64_t vertexShaderHash);
+// Same first-world-draw capture, with its live context for native HUD camera
+// evidence. The three-argument diagnostic entry point remains available.
+void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* resource, uint64_t vertexShaderHash);
+namespace native_hud_camera { struct Pair; }
+// Copied actual world cameras for exactly these runtime source sequences.
+// Available before SR/treat at the later HUD draw; false until that eye's first
+// recognized world draw occurred in both sources. Owner thread; no mutation.
+bool temporalPassNativeHudCameraPair(unsigned eye, uint64_t previousSequence,
+                                    uint64_t currentSequence, native_hud_camera::Pair& out);
+bool temporalPassWantsNativeHudCameraDraw(int eye);
 // The render target a camera-block write is drawn into (docs/sky-flicker-2026-10-13.md; camera_target_tag.h). The write precedes its draw, so the
 // chooser cannot know the target when the write is made; the FIRST DRAW AFTER the write tags it. vscreen.cpp's draw thunks (the owner context, the VR
 // path) call temporalPassNoteDraw while temporalPassWantsDraw() is true -- one bool load a draw -- and its OM set thunks call temporalPassNoteOmSet
@@ -166,6 +177,7 @@ inline bool temporalPassWantsFssChrome() { return detail::g_temporalPassWantedFs
 // The first test of temporalPassWantsRigidDraw, inline for the draw path: while it is false the call returns false at once. The callee keeps it as its own
 // first line, so an inline caller that tests this first changes nothing.
 inline bool temporalPassRigidDrawMayWant(int eye) { return detail::g_temporalPassWantedFssChrome && eye >= 0 && eye <= 1; }
+inline bool temporalPassNativeHudCameraWanted() { return native_hud_phase::enabled.load(std::memory_order_acquire); }
 
 // For the periodic totals line: eye-submits treated, the measured price,
 // and the share of pixels whose history was rejected (off the image or

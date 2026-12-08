@@ -360,7 +360,7 @@
       (unsigned long long)fgRepeated,(unsigned long long)fgEmpty,(unsigned long long)fgRefused,(unsigned long long)fgTick,
       (unsigned long long)activeFrameSequence,(unsigned long long)fgDisplayedSequence,fgLastPhase,
       (long long)fgLastSourceTime,double(fgLastAge)/1000000.);
-    nativeTracePrintf("native_fg_ui,composition=single_composed_projection,ui_recomposition_owner=provider,app_ui_reprojection=0,independent_ui_projection=0,translated_coverage_native_fallback=%llu,translated_coverage_behind=%llu\n",
+    nativeTracePrintf("native_fg_ui,composition=single_composed_projection,ui_composition_owner=provider,app_ui_reprojection=0,independent_ui_projection=0,translated_coverage_native_fallback=%llu,translated_coverage_behind=%llu\n",
       (unsigned long long)fgImages[unsigned(fghandoff::Images::TranslatedCoverage)],(unsigned long long)fgTranslatedBehind);
     nativeTracePrintf("native_fg_translation,generation=%llu,config=%llu,history=%llu,generated_presented=%llu,translated_generated_presented=%llu,max_optical_center_shift_mm=%.6f\n",
       (unsigned long long)runtimeGeneration,(unsigned long long)fgConfig,(unsigned long long)fgHistory,

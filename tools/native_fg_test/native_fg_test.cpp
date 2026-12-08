@@ -4,13 +4,16 @@
 #include "../../src/openxr/native_fg_lifecycle.h"
 #include "../../src/openxr/owner_service.h"
 #include "../../src/d3d11/frame_generation_auto_policy.h"
+#include "../../src/common/native_fg_ui_policy.h"
 #include "fg_cadence_cases.h"
 #include "hud_sampling_cases.h"
 #include "hud_projection_cases.h"
+#include "native_hud_geometry_cases.h"
 #include "recomposition_activation_cases.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -18,6 +21,20 @@ using namespace edvr::openxr;
 namespace {
 unsigned checks=0,failedChecks=0;
 void check(bool value,const char* label){++checks;if(!value){++failedChecks;std::printf("FAIL: %s\n",label);}}
+void uiRoutePolicy() {
+  using edvr::NativeFgUiRoute;
+  using edvr::nativeFgUiRoute;
+  for(float factor:{0.f,-0.f,-1.f,.25f,.5f,std::nextafter(1.f,0.f)})
+    check(nativeFgUiRoute(factor)==NativeFgUiRoute::Existing,
+      "HUD Panels Off and factors below100 retain existing capture admission");
+  for(float factor:{1.f,std::nextafter(1.f,2.f),1.25f,1.5f,2.f,(std::numeric_limits<float>::max)()})
+    check(nativeFgUiRoute(factor)==NativeFgUiRoute::NativeHud,
+      "finite HUD Panels factors at least100 select native HUD after world FG");
+  for(float factor:{std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN()})
+    check(nativeFgUiRoute(factor)==NativeFgUiRoute::Existing,
+      "nonfinite HUD Panels factors retain existing capture admission");
+}
 void automaticPolicy() {
   using namespace edvr::fg_auto;
   Policy policy;Sample s;s.valid=true;s.session=1;s.periodMs=1000./90;s.cpuMs=4;s.gpuMs=7;
@@ -267,10 +284,11 @@ void creditGate() {
 int main(int argc,char** argv) {
   if(argc==2&&std::strcmp(argv[1],"--dry-run")==0){std::puts("native_fg_test: CPU-only scheduler/credit contracts; no graphics/runtime");return 0;}
   if(argc!=2||std::strcmp(argv[1],"--self-test")!=0)return 2;
-  schedule();projectionPolicy();credits();creditGate();lifecycle();automaticPolicy();
+  schedule();projectionPolicy();credits();creditGate();lifecycle();automaticPolicy();uiRoutePolicy();
   test::runFgCadenceCases(check);
   edvr::openxr::fgtest::runFgHudSamplingCases(check);
   edvr::openxr::fgtest::runFgUiOverlayCases(check);
+  edvr::openxr::fgtest::runNativeHudGeometryCases(check);
   edvr::fg_recomposition::test::activationCases(check);
   std::printf("native_fg_test: %u checks, %u failures\n",checks,failedChecks);return failedChecks?1:0;
 }

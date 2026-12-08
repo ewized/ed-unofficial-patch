@@ -10,6 +10,7 @@
 //                 and creates on WARP, and draws SV_Target0..3 and depth
 //                 bit-identically to the stock pair (corpus_identity.h). Local
 //                 only: the game's shaders are not in the repository.
+//   --native-hud  only the native HUD placement owner regression
 //   --verbose     also print the log lines the linked engine_velocity.cpp wrote
 //   --bench       opt-in micro-benchmark of the job-thread merge/clear/copier
 //                 observers (primary_copy_observer_tests.h); runs nothing else
@@ -312,6 +313,8 @@ void corpus(ID3D11Device* device, ID3D11DeviceContext* context, const std::wstri
 int wmain(int argc, wchar_t** argv) {
     bool selfTest = false;
     bool bench = false;
+    bool nativeHudOnly = false;
+    int nativeHudAdmission = -1;
     bool claimOnly = false;   // --claim-check: only claim_check_tests, for mutants.py (the first failing check names the case)
     std::wstring corpusRoot;
     std::wstring realLinkRoot;
@@ -319,6 +322,11 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring a = argv[i];
         if (a == L"--self-test" || a == L"--dry-run") selfTest = true;
         else if (a == L"--bench") bench = true;
+        else if (a == L"--native-hud") nativeHudOnly = true;
+        else if (a == L"--native-hud-frame-race") nativeHudAdmission = 0;
+        else if (a == L"--native-hud-shutdown") nativeHudAdmission = 1;
+        else if (a == L"--native-hud-reenable") nativeHudAdmission = 2;
+        else if (a == L"--native-hud-first-invocation") nativeHudAdmission = 3;
         else if (a == L"--claim-check") claimOnly = true;
         else if (a == L"--verbose") lifecycle_tests::g_verbose = true;
         else if (a == L"--corpus" && i + 1 < argc) corpusRoot = argv[++i];
@@ -332,7 +340,7 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
     }
-    if (!bench && !claimOnly && !selfTest && corpusRoot.empty() && realLinkRoot.empty()) {
+    if (!bench && !nativeHudOnly && nativeHudAdmission < 0 && !claimOnly && !selfTest && corpusRoot.empty() && realLinkRoot.empty()) {
         std::fprintf(stderr, "usage: engine_velocity_test --self-test | --dry-run [--corpus <edup_logs dir> [--partial]] [--real-link <edup_logs dir>]\n");
         return 2;
     }
@@ -343,6 +351,14 @@ int wmain(int argc, wchar_t** argv) {
         // Opt-in micro-benchmark of the job-thread observers (primary_copy_observer_tests.h); never part of the gate.
         D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, &level, &context);
         primary_copy_observer_tests::bench::run(device.Get());
+        return 0;
+    }
+    if (nativeHudOnly || nativeHudAdmission >= 0) {
+        check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+              D3D11_SDK_VERSION, &device, &level, &context)), "native HUD: WARP device");
+        if (nativeHudOnly) primary_copy_tests::runNativeHud(device.Get(), context.Get(), &check);
+        else primary_copy_tests::runNativeHudAdmission(device.Get(), &check,static_cast<unsigned>(nativeHudAdmission));
+        std::printf("engine_velocity_test: native HUD: %u checks passed.\n", g_checks);
         return 0;
     }
     if (claimOnly) {
@@ -519,6 +535,9 @@ int wmain(int argc, wchar_t** argv) {
               "captured DE54/PS91 real VS link and G-buffer equivalence");
     }
     if (!corpusRoot.empty()) corpus(device.Get(), context.Get(), corpusRoot);
+    // Lifecycle counters in earlier fixtures start at zero; run this bridge lifecycle last.
+    primary_copy_tests::runNativeHud(device.Get(), context.Get(), &check);
+    for(unsigned scenario=0;scenario<4;++scenario)primary_copy_tests::runNativeHudAdmission(device.Get(),&check,scenario);
     // Last: it fills both remember tables to their cap for the rest of the process.
     remember_cap_tests::run({device.Get(), context.Get(), &check});
     std::printf("engine_velocity_test: %u checks passed%s%s%s.\n", g_checks,

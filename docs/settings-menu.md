@@ -368,18 +368,18 @@ flat view only. `flat_sharpen_test` holds the tables and the menu.cpp wiring.
 ### Frame generation in native OpenXR VR
 
 On the headset's Performance page, **Frame generation (experimental)**
-(`fix.frame_generation`) defaults to **Off**. With DLSS or DLAA and a compatible
-NVIDIA GPU, a fixed multiplier from **2x** through **32x** requests intermediate
-world images per native stereo pair: one less than the multiplier. For
-example, **6x** requests five intermediate images. The GPU and driver must
-support the requested number of frames. HUD content updates with the native pair.
-The runtime keeps presenting native frames when it lacks a complete pair or
-the GPU cannot generate the selected number of frames. Generated frames also
-require the driver to confirm effective NVIDIA low latency. **Auto** starts at
-native cadence and switches between native and 2x using recent CPU and GPU
-application timing. You can change the multiplier during a session. If both
-frame generation and NVIDIA low latency were Off at launch, select frame
-generation and restart Elite to start Reflex.
+(`fix.nvidia_frame_generation`) defaults to **Off**. With DLSS or DLAA and a
+compatible NVIDIA GPU, a fixed multiplier requests intermediate world images
+per native stereo pair: one less than the multiplier. For example, **6x**
+requests five intermediate images. The GPU and driver must support the
+requested number of frames. HUD content updates with the native pair. The
+runtime keeps presenting native frames when it lacks a complete pair or the GPU
+cannot generate the selected number of frames. Generated frames also require
+the driver to confirm effective NVIDIA low latency. **Auto** starts at native
+cadence and switches between native and 2x using recent CPU and GPU application
+timing. You can change the multiplier during a session. If both frame
+generation and NVIDIA low latency were Off at launch, select frame generation
+and restart Elite to start Reflex.
 
 Auto keeps native rendering through modest slowdowns and enables 2x only under
 sustained load. The [policy](../src/d3d11/frame_generation_auto_policy.h)
@@ -398,37 +398,37 @@ refresh: `55 * refreshHz / 90` and `80 * refreshHz / 90`.
 
 Opening the VR menu requests a background capability query on the game's
 adapter, including while frame generation is Off. The menu offers **Off**,
-**Auto** when verified 2x support is available, and each fixed multiplier from
-**2x** through the verified GPU/driver limit, capped at **32x**. It does not
-infer support from a GPU name. While capability is unknown or unavailable,
-only **Off** is offered, with a hint explaining why. The row remains a choice
-control. The choices and hint refresh when capability changes.
+**Auto** when verified 2x support is available, and supported **2x** and **3x**
+modes. Higher values explicitly entered in the config are retained within the
+GPU/driver limit. It does not infer support from a GPU name. While capability
+is unknown or unavailable, only **Off** is offered, with a hint explaining why.
+The row remains a choice control. The choices and hint refresh when capability
+changes.
 
-A saved unsupported multiplier or **Auto** remains visible until you change
-it; the hint explains that the saved selection is retained. Capability
-queries, opening the menu and refreshing its choices do not rewrite the INI
-or replace the selection with a lower multiplier. **Off** stays available.
+A saved unsupported multiplier or **Auto** remains visible until you change it;
+the hint explains that the saved selection is retained. Capability queries,
+opening the menu and refreshing its choices do not rewrite the INI or replace
+the selection with a lower multiplier. **Off** stays available.
 
-Frame generation processes only the HUD-free world. The runtime overlays the
-captured real HUD afterward, using its native content and resolution. NVIDIA
-UI recomposition is disabled for every multiplier. The UI layer must be
-available and complete in both eyes; a missing capture is not an empty HUD.
-If a recognized HUD draw remains in the scene, or HUD glow has already been
-fed into scene bloom, that eye cannot supply a HUD-free generation input.
-ED-UP keeps ordinary native rendering for those pairs without changing the
-saved HUD or glow settings.
-When the OpenXR runtime supports at least two composition layers, ED-UP
-negotiates an independent stereo HUD projection. The generated world keeps
-its original phase poses; the real HUD keeps the native endpoint's poses.
-Ordinary tracked head translation does not require those positions to be
-identical. The HUD remains outside NGX. A consumer using the older combined
-projection still requires coincident optical centers and falls back to the
-native pair when it cannot align the HUD safely.
+With HUD Panels at 100% or above and 2x/3x selected, frame generation processes
+only the HUD-free world. Native HUD geometry is drawn for each generated
+phase's eye pose and composed afterward into that same eye image. NVIDIA UI
+Recomposition is disabled on this route. HUD Panels Off retains the existing
+capture behavior. Explicit higher config multipliers retain NVIDIA UI
+Recomposition. The UI layer must be available and complete in both eyes; a
+missing capture is not an empty HUD. If a recognized HUD draw remains in the
+scene, or HUD glow has already been fed into scene bloom, that eye cannot
+supply a HUD-free generation input. ED-UP keeps ordinary native rendering for
+those pairs without changing the saved HUD or glow settings. The native runtime
+receives one complete projection image per eye and phase. It does not submit a
+second HUD projection. If the captured geometry, depth contract or source-pair
+identity cannot be established, ED-UP keeps the complete native frame rather
+than combining mismatched HUD and world images.
 
 When coverage prevents generation, ED-UP returns to ordinary native rendering
 and keeps the selected mode. It checks fresh stereo pose and HUD information
-without repeatedly running the generation pipeline. Generation can resume
-after eligible pairs and fresh generation history are available.
+without repeatedly running the generation pipeline. Generation can resume after
+eligible pairs and fresh generation history are available.
 
 When frame generation is active and rates are measured, the compact VR readout
 shows the native and generated rates and the active multiplier, for example

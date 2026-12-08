@@ -94,6 +94,11 @@ public:
         uint64_t ancestorTraces=0,ancestorTraceOverflow=0;
     };
 
+    // Reuse the diagnostic owner's build/pin checks and unwind recipe without
+    // arming, clearing, or otherwise changing a diagnostic capture.
+    static void* nativeHudTargetAddress() noexcept;
+    static bool nativeHudLookupRecord(uintptr_t returnAddress, const CONTEXT& captured,
+                                      uintptr_t& record) noexcept;
     bool arm(uint32_t meshFrame) noexcept;
     void armForTest(uint32_t meshFrame) noexcept;
     void finish() noexcept;
@@ -170,9 +175,9 @@ private:
     Pending beginRvaLocked(uint64_t returnRva,uintptr_t callerRsp,
                            uintptr_t dictionary,uintptr_t key,const CONTEXT& caller,
                            const OwnershipCandidate* ownership);
-    bool unwindCaller(uintptr_t returnAddress,const CONTEXT& captured,
+    static bool unwindCaller(uintptr_t returnAddress,const CONTEXT& captured,
                       CONTEXT& caller) noexcept;
-    bool unwindOne(CONTEXT& context) noexcept;
+    static bool unwindOne(CONTEXT& context) noexcept;
     OwnershipCandidate unwindOwnership(const CONTEXT& writer,
                                        uintptr_t fixtureReturn=0,uint64_t fixtureRva=0) noexcept;
     void captureOwnershipLocked(Record& record,const OwnershipCandidate& candidate);

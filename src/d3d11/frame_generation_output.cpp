@@ -85,6 +85,8 @@ bool pairValid(const FrameGenerationOutputSource& source, unsigned width, unsign
                bool generated) noexcept {
     if (!nativeFgFixedMultiplier(source.multiplier) || !source.historyGeneration ||
         !sourceValid(source.current, width, height)) return false;
+    if (source.nativeHudComposite && (!frameGenerationNativeHudPlanes(source.multiplier) ||
+        source.independentUiProjection || source.transparentUiProjection)) return false;
     if (!generated) return true;
     const auto& previous = source.previous;
     const auto& current = source.current;
@@ -137,7 +139,7 @@ struct FrameGenerationOutputLease {
     std::shared_ptr<FrameGenerationInteropLease> input;
     FrameGenerationNgxTicket backend;
     // Explicit COM ownership in addition to the producer's immutable lease.
-    ComPtr<ID3D12Resource> inputs[2][3];
+    ComPtr<ID3D12Resource> inputs[2][7]; // world plus three native HUD operator pairs
     ~FrameGenerationOutputLease() { if (readyHandle) CloseHandle(readyHandle); }
 };
 namespace {
@@ -359,21 +361,24 @@ struct FrameGenerationOutput::Impl {
         return !shared || slot.allocationId != 0 || fail(FrameGenerationOutputFailure::Allocation, E_UNEXPECTED);
     }
     bool bindInputs(FrameGenerationOutputLease& slot, const FrameGenerationInteropLease& input,
-        const FrameGenerationOutputUi (&ui)[2]) noexcept {
+        const FrameGenerationOutputUi (&ui)[2], unsigned hudPhases = 1) noexcept {
         constexpr FrameGenerationPlane roles[] = {FrameGenerationPlane::Color,
-            FrameGenerationPlane::UiColorTransmittance, FrameGenerationPlane::UiMultiply};
+            FrameGenerationPlane::UiColorTransmittance, FrameGenerationPlane::UiMultiply,
+            FrameGenerationPlane::UiPhase1ColorTransmittance, FrameGenerationPlane::UiPhase1Multiply,
+            FrameGenerationPlane::UiPhase2ColorTransmittance, FrameGenerationPlane::UiPhase2Multiply};
         for (unsigned e = 0; e < 2; ++e) {
             const auto* hud = input.plane(e, FrameGenerationPlane::UiColorTransmittance);
             if (!hud || (!ui[e].empty && !uiLayerFgSupportedSize(width, height, hud->sourceDesc.Width, hud->sourceDesc.Height)))
                 return fail(FrameGenerationOutputFailure::InvalidResource, E_INVALIDARG, false);
-            for (unsigned i = 0; i < std::size(roles); ++i) {
+            for (unsigned i = 0; i < 1 + 2 * hudPhases; ++i) {
                 const auto* plane = input.plane(e, roles[i]);
                 // Only the HUD and an active multiply plane share the HUD
                 // extent. Neutral placeholders use the native eye extent.
-                const bool atHudExtent = (i == 1 && !ui[e].empty) || (i == 2 && ui[e].useMult);
+                const bool atHudExtent = (i % 2 == 1 && !ui[e].empty) || (i && i % 2 == 0 && ui[e].useMult);
                 const unsigned w = atHudExtent ? hud->sourceDesc.Width : width;
                 const unsigned h = atHudExtent ? hud->sourceDesc.Height : height;
                 if (!plane || plane->state != D3D12_RESOURCE_STATE_COMMON ||
+                    plane->sourceDesc.Width != w || plane->sourceDesc.Height != h ||
                     !texture(device.Get(), plane->resource12, w, h, i == 0))
                     return fail(FrameGenerationOutputFailure::InvalidResource, E_INVALIDARG, false);
                 slot.inputs[e][i] = plane->resource12;
@@ -401,7 +406,8 @@ struct FrameGenerationOutput::Impl {
         batch.readyFence = slot.readyHandle;
     }
     void composite(FrameGenerationOutputLease& slot, ID3D12Resource* world, unsigned phase, unsigned eye,
-                   const FrameGenerationOutputUi& ui, D3D12_RESOURCE_STATES worldState,unsigned mode=0) noexcept {
+                   const FrameGenerationOutputUi& ui, D3D12_RESOURCE_STATES worldState,unsigned mode=0,
+                   unsigned hudPhase=0) noexcept {
         auto* list = slot.list.Get(); auto* output = slot.images[phase][eye].resource.Get();
         if (ui.empty) {
             transition(list, world, worldState, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -418,7 +424,8 @@ struct FrameGenerationOutput::Impl {
         const unsigned base = (descriptorImage * 2 + eye) * 4;
         auto cpu = slot.descriptors->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(base) * stride;
         auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += UINT64(base) * stride;
-        ID3D12Resource* resources[3] = {world, slot.inputs[eye][1].Get(), slot.inputs[eye][2].Get()};
+        ID3D12Resource* resources[3] = {world, slot.inputs[eye][1 + 2 * hudPhase].Get(),
+            slot.inputs[eye][2 + 2 * hudPhase].Get()};
         for (unsigned i = 0; i < 3; ++i) {
             D3D12_SHADER_RESOURCE_VIEW_DESC view{}; view.Format = resources[i]->GetDesc().Format;
             view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -511,7 +518,7 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
                 data.fail(FrameGenerationOutputFailure::UnsafeBackend);
                 ticket.accepted = ticket.unsafe = true; ticket.lease = std::move(retained); return ticket;
             }
-            if (backend.uiRecomposed && (source.independentUiProjection || source.transparentUiProjection)) {
+            if (backend.uiRecomposed && (source.independentUiProjection || source.transparentUiProjection || source.nativeHudComposite)) {
                 data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
             }
             if (!belongs(data.device.Get(), backend.completionFence) || backend.sequence != source.current.sequence) {
@@ -551,10 +558,11 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         const unsigned phases = generated ? source.multiplier : 1;
         // NVIDIA UIR already contains the HUD at each generated phase. Never
         // export another HUD plane that the runtime could compose a second time.
-        const bool separateUi = generated && !backend.uiRecomposed;
+        const bool separateUi = generated && !backend.uiRecomposed && !source.nativeHudComposite;
         const uint64_t images = uint64_t(edvrFgFullPhaseMask(phases)) |
             (separateUi ? imageBit(kUiImage) | imageBit(kNativeWorldImage) : 0u);
-        if (!data.prepare(slot, images, true) || !data.bindInputs(slot, *input, ui)) return ticket;
+        const unsigned hudPhases = source.nativeHudComposite ? source.multiplier : 1;
+        if (!data.bindInputs(slot, *input, ui, hudPhases) || !data.prepare(slot, images, true)) return ticket;
         if (generated) for (unsigned e = 0; e < 2; ++e) for (unsigned i = 0; i < backend.generatedCount; ++i)
             if (!texture(data.device.Get(), backend.generated[e][i], data.width, data.height, true)) {
                 data.fail(FrameGenerationOutputFailure::InvalidResource, E_INVALIDARG, false); return ticket;
@@ -578,12 +586,13 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         auto* list = slot.list.Get(); ID3D12DescriptorHeap* heaps[] = {slot.descriptors.Get()};
         list->SetDescriptorHeaps(1, heaps); list->SetComputeRootSignature(data.root.Get());
         for (unsigned e = 0; e < 2; ++e) {
-            if (!ui[e].empty||separateUi) for (unsigned i = 1; i < 3; ++i)
+            if (!ui[e].empty||separateUi) for (unsigned i = 1; i < 1 + 2 * hudPhases; ++i)
                 transition(list, slot.inputs[e][i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             data.composite(slot, slot.inputs[e][0].Get(), 0, e, ui[e], D3D12_RESOURCE_STATE_COMMON);
             FrameGenerationOutputUi worldOnly=ui[e];worldOnly.empty=true;
             for (unsigned p = 1; p < phases; ++p)
-                data.composite(slot, backend.generated[e][p - 1], p, e, worldOnly, backend.outputState);
+                data.composite(slot, backend.generated[e][p - 1], p, e, source.nativeHudComposite ? ui[e] : worldOnly,
+                    backend.outputState, 0, source.nativeHudComposite ? p : 0);
             if(separateUi){
                 data.composite(slot,slot.inputs[e][0].Get(),kNativeWorldImage,e,worldOnly,D3D12_RESOURCE_STATE_COMMON);
                 auto coverage=ui[e];coverage.empty=false;
@@ -591,7 +600,7 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
                 data.composite(slot,slot.inputs[e][0].Get(),kUiImage,e,coverage,D3D12_RESOURCE_STATE_COMMON,
                     source.transparentUiProjection?3u:2u);
             }
-            if (!ui[e].empty||separateUi) for (unsigned i = 1; i < 3; ++i)
+            if (!ui[e].empty||separateUi) for (unsigned i = 1; i < 1 + 2 * hudPhases; ++i)
                 transition(list, slot.inputs[e][i].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
         if (FAILED(hr = list->Close())) { data.fail(FrameGenerationOutputFailure::Queue, hr); return ticket; }
@@ -599,6 +608,12 @@ FrameGenerationOutputTicket FrameGenerationOutput::submit(const std::shared_ptr<
         ID3D12Fence* waitFence = backend.lease ? backend.completionFence : input->producerFence();
         const auto waitValue = backend.lease ? backend.completionValue : input->producerValue();
         data.drained = false;
+        // Native phase UI is consumed here after world-only NGX. Independently
+        // cover its producer copies even when the backend only fenced world.
+        if (source.nativeHudComposite && backend.lease &&
+            FAILED(hr = data.queue->Wait(input->producerFence(), input->producerValue()))) {
+            data.fail(FrameGenerationOutputFailure::Queue, hr); return ticket;
+        }
         if (FAILED(hr = data.queue->Wait(waitFence, waitValue))) {
             data.fail(FrameGenerationOutputFailure::Queue, hr); return ticket;
         }
@@ -628,7 +643,7 @@ FrameGenerationRecompositionTicket FrameGenerationOutput::prepareRecomposition(
     std::lock_guard<std::mutex> lock(data.mutex);
     try {
         if (!data.owning() || !data.status.initialized || !data.collect()) return ticket;
-        if (!input || input->sequence() != source.current.sequence || input->historyGeneration() != source.historyGeneration ||
+        if (source.nativeHudComposite || !input || input->sequence() != source.current.sequence || input->historyGeneration() != source.historyGeneration ||
             !pairValid(source, data.width, data.height, false) || !uiValid(ui[0]) || !uiValid(ui[1])) {
             data.fail(FrameGenerationOutputFailure::InvalidMetadata, E_INVALIDARG, false); return ticket;
         }

@@ -96,10 +96,13 @@ template<class Check> void runWorldScaleCases(Check&& check) {
   const std::vector<std::string> want={
     "src\\common\\native_temporal.h",          // (a) the temporal frame struct: the eye transforms as given to Elite
     "src\\d3d11\\concourse_vr_bake_core.h",    // (a) TEMPORARY, the concourse cull's VR bake: where Elite's eye cameras land for an aimed base (the pair as Elite is given it)
+    "src\\d3d11\\frame_generation_coordinator.cpp", // (a) transports the exact scaled temporal pair for game-HUD capture; physical publication poses stay in Source.views
+    "src\\d3d11\\native_hud_phase_math.h",      // (a) re-rasterizes game HUD with scaled game eyes; keeps the distinct located phase view for XR, without scaling head translation
     "src\\d3d11\\optimized_station.cpp",       // (a) TEMPORARY, ... its tick: the head and the eye pair of the frame, from nativeTemporalHeadPose
     "src\\d3d11\\native_temporal.cpp",         // (a) the temporal pass's eyes: motion, the ADS eye offsets, the history reset on a moved separation
     "src\\d3d11\\srv_turret.cpp",              // (a) the SRV turret HUD's anchored move: the eyes as Elite is given them (the head and the eye matrices of the frame)
     "src\\d3d11\\srv_turret_math.h",           // (a) ... its eye frame from them (eyeFrameFrom)
+    "src\\d3d11\\ui_layer.cpp",                // (a) matches temporal game-eye fields and passes them to HUD phase geometry; ED-UP's own overlays do not use this pair
     "src\\d3d11\\vr_camera_census.h",          // (a) the declaration of nativeTemporalHeadPose, which hands them over
     "src\\openxr\\canted_display.h",           // (a) gameHandedness: Elite's S*E*S of the snapshot's pair
     "src\\openxr\\geometry_snapshot.h",        // the one place the scale is applied

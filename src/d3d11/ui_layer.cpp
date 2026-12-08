@@ -14,6 +14,14 @@
 // lock, through nativeTemporalDrawJitter.
 #include "ui_layer.h"
 #include "ui_layer_fg_adapter.h"
+#include "native_hud_phase_bridge.h"
+#include "native_hud_phase_math.h"
+#include "native_hud_camera.h"
+#include "native_hud_projection_gpu.h"
+#include "native_hud_draw_inputs.h"
+#include "native_hud_placement.h"
+#include "dxbc_native_hud_phase.h"
+#include "srv_turret_math.h"
 #include "ui_fg_camera_probe.h"
 #include "flat_projection_recipes.h"
 #include "native_timing.h" // presentation counters: copying telemetry never promotes FG output
@@ -117,6 +125,7 @@ using Ptr = Microsoft::WRL::ComPtr<T>;
 
 constexpr uint64_t kTotalsMs = 30000;
 ui_layer_fg::CaptureCache g_fgCaptureCache[2];
+ui_layer_fg::CaptureCache g_phaseCaptureCache[2][2];
 UiLayerFgSceneSafety g_fgSceneSafety;
 constexpr uint32_t kWatchPerFrame = 64;
 // First-seen lines are one per (family, decision, vs, ps): Phase 3's eight
@@ -229,7 +238,11 @@ bool g_ripplePermanent = false;   // true only for a permanent device-capability
 constexpr uint32_t kHudLostLines = 24, kHudLostEpisodes = 4;
 uint32_t g_hudLostLines = 0, g_hudLostEpisodes = 1;
 
+bool g_nativeHudReplaying = false;
+uint32_t g_nativeHudFault = 0;
+
 void crispStandDown(const char* why) {
+    if (g_nativeHudReplaying) { g_nativeHudFault = 1; return; }
     if (g_crispStoodDown) return;
     g_crispStoodDown = true;
     refreshLive();
@@ -252,6 +265,7 @@ void crispStandDown(const char* why) {
 // The weapons layer's own failure: the layer, its source pass or its re-issue could not be trusted. The weapons fire, and the scope's gunsight mark that rides the layer,
 // go back to the scene exactly as stock; the HUD, the rest of the layer and every other family are unaffected. It backs off on the same ladder as the HDR HUD path.
 void weaponsStandDown(const char* why) {
+    if (g_nativeHudReplaying) { g_nativeHudFault = 1; return; }
     if (g_weaponsStoodDown) return;
     g_weaponsStoodDown = true;
     refreshLive();
@@ -314,6 +328,7 @@ void rippleStandDown(const char* why, bool permanent = false) {
 }
 
 void standDown(const char* why) {
+    if (g_nativeHudReplaying) { g_nativeHudFault = 1; return; }
     if (g_stoodDown) return;
     g_stoodDown = true;
     refreshLive();
@@ -613,6 +628,60 @@ struct Eye {
     UiLayerFxaa fxaa;
 };
 Eye g_eye[2];
+
+// Native phase planes retain their own draw order, HDR tone, transmittance and
+// AA targets. They never become the scene or the native endpoint's layer.
+struct NativeHudPhases {
+    Eye eyes[2];
+    native_hud_phase::Source source;
+    uint64_t sequence = 0;
+    uint32_t failure = 0;
+    uint64_t geometryRevision = 0;
+};
+NativeHudPhases g_nativeHudPhases[2];
+bool nativeHudLiveGeometry(ID3D11DeviceContext*,const native_hud_phase::Source&,
+    unsigned,uint64_t,uint64_t,const UiLayerNativeHudDrawArguments&,native_hud_phase::DrawGeometry&) noexcept;
+std::atomic<UiLayerNativeHudGeometryProvider> g_nativeHudGeometryProvider{&nativeHudLiveGeometry};
+std::atomic<uint64_t> g_nativeHudGeometryRevision{1};
+
+// Existing take/tone code has one Eye owner. Temporarily select another Eye
+// on that same render thread, then restore even when a capture refuses.
+struct NativeHudEyeScope {
+    unsigned phase, eye;
+    NativeHudEyeScope(unsigned p, unsigned e) : phase(p), eye(e) {
+        std::swap(g_eye[eye], g_nativeHudPhases[eye].eyes[phase - 1]);
+    }
+    ~NativeHudEyeScope() { std::swap(g_eye[eye], g_nativeHudPhases[eye].eyes[phase - 1]); }
+    NativeHudEyeScope(const NativeHudEyeScope&) = delete;
+    NativeHudEyeScope& operator=(const NativeHudEyeScope&) = delete;
+};
+
+bool nativeHudPairMatches(const native_hud_phase::Source& a, const native_hud_phase::Source& b) noexcept {
+    const auto same = [](const EdvrFgSource& l, const EdvrFgSource& r) {
+        return l.size == r.size && l.version == r.version && l.generation == r.generation && l.referenceGeneration == r.referenceGeneration &&
+            l.configGeneration == r.configGeneration && l.sequence == r.sequence &&
+            l.poseDisplayTime == r.poseDisplayTime && l.width == r.width && l.height == r.height &&
+            !std::memcmp(l.views, r.views, sizeof(l.views));
+    };
+    const auto sameTemporal = [](const EdvrNativeTemporalFrame& l, const EdvrNativeTemporalFrame& r) {
+        // Wire structures may have tail padding. Identity follows their fields,
+        // including optional dimensions/zoom, rather than unspecified bytes.
+        return l.size == r.size && l.version == r.version && l.generation == r.generation &&
+            l.referenceGeneration == r.referenceGeneration && l.sequence == r.sequence &&
+            l.recommendedWidth == r.recommendedWidth && l.recommendedHeight == r.recommendedHeight &&
+            l.askedWidth == r.askedWidth && l.askedHeight == r.askedHeight && l.zoomed == r.zoomed &&
+            !std::memcmp(&l.trueUp, &r.trueUp, sizeof(l.trueUp)) &&
+            !std::memcmp(&l.trueDown, &r.trueDown, sizeof(l.trueDown)) &&
+            !std::memcmp(l.head, r.head, sizeof(l.head)) &&
+            !std::memcmp(l.eyeToHead, r.eyeToHead, sizeof(l.eyeToHead)) &&
+            !std::memcmp(l.frusta, r.frusta, sizeof(l.frusta)) &&
+            !std::memcmp(l.preZoom, r.preZoom, sizeof(l.preZoom));
+    };
+    return a.multiplier == b.multiplier && a.historyGeneration == b.historyGeneration &&
+        same(a.previous, b.previous) && same(a.current, b.current) &&
+        sameTemporal(a.temporalPrevious, b.temporalPrevious) &&
+        sameTemporal(a.temporalCurrent, b.temporalCurrent);
+}
 
 // The scope's gunsight mark rides the weapons layer (A3) but fails alone, and only for the press of the sights it failed in: marks the layer took and no re-issue published for
 // kCrispHdrMissFrames frames in a row, or a layer, 8-bit layer or blend state the mark's take could not make, take the mark back to the scene, magnified with the world as before the
@@ -2104,6 +2173,11 @@ bool releaseLayers() {
         mapRunCount();
     }
     bool any = false;
+    for (auto& phases : g_nativeHudPhases) {
+        for (auto& eye : phases.eyes) any = any || eye.tex || eye.hdrTex || eye.mTex || eye.wTex;
+        phases = NativeHudPhases{};
+    }
+    for (auto& phase : g_phaseCaptureCache) for (auto& cache : phase) cache.resetOwned();
     for (Eye& e : g_eye) {
         any = any || e.tex || e.mTex || e.maskTex || e.mapDepthTex || e.ds.tex || e.dsCopy || e.dsDirect[0].depth || e.dsDirect[1].depth || e.out || e.copy || e.frameSrv || e.frameUav ||
               e.hdrTex || e.hdrDs.tex || e.wTex || e.gTex || e.gDs.tex || e.smaa.ready() || e.fxaa.ready();
@@ -3616,6 +3690,467 @@ bool beginGuarded(ID3D11DeviceContext* ctx, int which) {
     return ok;
 }
 
+// ------------------------------------------------ native HUD phase replay
+// Pair ownership is bounded and device-local. Keeping original COM objects with
+// their exact bytes prevents a recycled object address from naming another pair.
+struct NativeHudProgram {
+    Ptr<ID3D11VertexShader> originalVs, vs;
+    Ptr<ID3D11PixelShader> originalPs, ps;
+    Ptr<ID3D11Buffer> matrix, viewport;
+    uint64_t vsHash=0, psHash=0;
+    uint32_t vsSlot=0, psSlot=0, depthSlot=~0u;
+};
+struct NativeHudDepth {
+    Ptr<ID3D11Texture2D> texture;
+    Ptr<ID3D11ShaderResourceView> view;
+    uint32_t width=0,height=0;
+};
+NativeHudDepth g_nativeHudDepth[2];
+Ptr<ID3D11Device> g_nativeHudDevice;
+std::vector<NativeHudProgram> g_nativeHudPrograms;
+Ptr<ID3D11DepthStencilState> g_nativeHudNoDepth;
+uint64_t g_nativeHudRefusalMs=0;
+
+void nativeHudRefuse(unsigned eye, uint64_t sequence, uint32_t code, const char* why) {
+    if(eye>1)return;
+    auto& phases=g_nativeHudPhases[eye];
+    if(phases.sequence!=sequence){phases.sequence=sequence;phases.source={};phases.failure=0;}
+    if(!phases.failure)phases.failure=code;
+    const uint64_t now=GetTickCount64();
+    if(!g_nativeHudRefusalMs || now-g_nativeHudRefusalMs>=2000){
+        g_nativeHudRefusalMs=now;
+        Log::get().note("native HUD phases: refused sequence=%llu eye=%u reason=%u (%s); complete native presentation retained.",
+            static_cast<unsigned long long>(sequence),eye,code,why?why:"unproved capture");
+    }
+}
+
+bool nativeHudFrame(unsigned eye,uint64_t sequence,native_hud_phase::Source& pair) {
+    if(!native_hud_phase::source(sequence,pair) || pair.current.sequence!=sequence ||
+        (pair.multiplier!=2 && pair.multiplier!=3) || !pair.historyGeneration ||
+        !pair.current.configGeneration || pair.previous.configGeneration!=pair.current.configGeneration){
+        nativeHudRefuse(eye,sequence,1,"source pair metadata unavailable");return false;
+    }
+    auto& phases=g_nativeHudPhases[eye];
+    const auto geometryRevision=g_nativeHudGeometryRevision.load(std::memory_order_acquire);
+    if(phases.sequence==sequence){
+        if(phases.failure)return false;
+        if(phases.geometryRevision!=geometryRevision || !nativeHudPairMatches(phases.source,pair)){
+            nativeHudRefuse(eye,sequence,2,"source pair changed during HUD draws");return false;
+        }
+        return true;
+    }
+    phases.sequence=sequence;phases.source=pair;phases.failure=0;phases.geometryRevision=geometryRevision;
+    for(auto& e:phases.eyes){
+        // Keep allocation ownership; retire stale content before beginning a
+        // new source so phase loss never trips the native missed-tone ladder.
+        e.seq=e.hdrSeq=e.wSeq=e.mSeq=0;
+        e.compositedSeq=e.hdrToneSeq=e.hdrGlowSeq=e.wToneSeq=e.wPubSeq=0;
+        e.worldSeq=e.screenTakenSeq=e.gSeq=e.dSeq=0;
+        e.draws=e.hdrDraws=e.wDraws=0;
+        e.wFires=e.wMarks=e.wGlass=0;
+        e.hdrMissStreak=e.wMissStreak=e.wMarkMissStreak=0;
+        e.coveragePending=false;e.chainOpen=false;
+        e.door=g_eye[eye].door;
+    }
+    return true;
+}
+
+// These exact bytecode pairs select supported clip recipes. The read-only
+// geometry provider must separately prove units, attachment and the current
+// bound projection; a family label cannot establish those draw-time facts.
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+// The external module fixture supplies real compiled shaders with explicit
+// metric vertex data. This registration is absent from production DLLs.
+uint64_t g_nativeHudTestVs=0,g_nativeHudTestPs=0;
+bool g_nativeHudTestOriginalProjection=false;
+#endif
+struct NativeHudClipRecipe { UINT slot=0,row=0;bool columns=false; };
+bool nativeHudClipRecipe(uint64_t vs,uint64_t ps,NativeHudClipRecipe& out) {
+    // The three panel VSs finish with the same four DP4 clip rows. Their
+    // material PS variants do not change the position path.
+    if(ps && uiVsIsHoloPanel(vs)){out={0,4,false};return true;}
+    // The icon core's precise column sum ends at CB2[11]. Unlike VS94 it
+    // retains metric W; do not classify it as a normalized screen sprite.
+    if(ps && vs==kHoloIconCore){out={2,8,true};return true;}
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+    if(g_nativeHudTestOriginalProjection && vs==g_nativeHudTestVs && ps==g_nativeHudTestPs){out={0,4,false};return true;}
+#endif
+    const auto recipes=flatProjectionDrawRecipes(vs,ps);
+    bool found=false;
+    for(unsigned i=0;i<recipes.count;++i){
+        const auto& r=recipes.requests[i];
+        if(r.stage!=FlatProjectionStage::Vertex || r.patchCount!=1)continue;
+        const auto& p=r.patches[0];
+        if(p.layout!=FlatProjectionPatchLayout::ForwardDp4 && p.layout!=FlatProjectionPatchLayout::ForwardColumns)continue;
+        if(found || p.byteOffset%16)return false;
+        out={r.slot,p.byteOffset/16,p.layout==FlatProjectionPatchLayout::ForwardColumns};found=true;
+    }
+    return found;
+}
+bool nativeHudRecipePair(uint64_t vs,uint64_t ps) {
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+    if(vs && vs==g_nativeHudTestVs && ps==g_nativeHudTestPs)return true;
+#endif
+    // The exact B779/8DEF pair owns cb0[4..7] DP4 clip projection, including
+    // physical W; its material's TEXCOORD1 depth/ray calculations remain RAW.
+    if(vs==0xB7790CBFC6554097ull && ps==0x8DEF46452FA459F5ull)return true;
+    if(srv_turret::familyOf(vs,ps)>=0)return true;
+    if(vs==kHoloContactE)return true; // the saved-denominator and IA proofs remain mandatory
+    switch(g_draw.family){
+    case UiLayerFamily::kHolo:case UiLayerFamily::kFlightHud:case UiLayerFamily::kSprite:
+    case UiLayerFamily::kHoloGeneric:case UiLayerFamily::kOnFootHud:
+    case UiLayerFamily::kNormalSpaceDust:case UiLayerFamily::kSpaceDust:
+    case UiLayerFamily::kOrbitLines:case UiLayerFamily::kSupercruiseBars:
+        break;
+    default:return false;
+    }
+    NativeHudClipRecipe clip;return nativeHudClipRecipe(vs,ps,clip);
+}
+
+native_hud_projection::Reader g_nativeHudProjectionReader;
+std::unique_ptr<native_hud_inputs::Reader> g_nativeHudInputReader;
+Ptr<ID3D11DeviceContext> g_nativeHudInputContext;
+
+bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Source& pair,
+    unsigned eye,uint64_t vs,uint64_t ps,const UiLayerNativeHudDrawArguments& args,
+    native_hud_phase::DrawGeometry& out) noexcept {
+    if(!ctx || eye>1 || !args.valid() || !nativeHudRecipePair(vs,ps))return false;
+    try {
+        NativeHudClipRecipe clip;
+        if(!nativeHudClipRecipe(vs,ps,clip))return false;
+        native_hud_projection::Reader::Snapshot captured;
+        if(!g_nativeHudProjectionReader.read(ctx,clip.slot,clip.row,captured))return false;
+        native_hud_projection::Measured measured;
+        if(!native_hud_projection::measure(captured.scene,measured))return false;
+        D3D11_VIEWPORT viewport{};UINT viewports=1;ctx->RSGetViewports(&viewports,&viewport);
+        if(viewports!=1 || viewport.TopLeftX!=0 || viewport.TopLeftY!=0 ||
+           !(viewport.Width>0 && viewport.Height>0) || viewport.Width>UINT32_MAX || viewport.Height>UINT32_MAX)return false;
+        const auto& raw=pair.temporalCurrent.frusta[eye];float dx=0,dy=0;
+        temporalJitterToTangents(g_draw.jx,g_draw.jy,raw,UINT(viewport.Width),UINT(viewport.Height),&dx,&dy);
+        const openxr::RawFov expected{raw[0]+dx,raw[1]+dx,raw[2]+dy,raw[3]+dy};
+        if(!native_hud_projection::matches(measured,expected))return false;
+        const bool sceneProjection=native_hud_projection::sameSpatialProjection(captured.scene,captured.draw,clip.columns);
+        if(vs==0xE508648660A352B2ull){
+            // This exact dust VS sets input W=1, uses the scene's metric
+            // forward component, then forces clip Z=abs(W). Its unused Z
+            // row cannot prove depth. Require the complete spatial scene
+            // projection; a uniformly scaled lookalike is not sufficient.
+            if(!sceneProjection)return false;
+        }else if((!sceneProjection && !native_hud_projection::uniformProjection(captured.draw,clip.columns,measured)) ||
+                 !native_hud_projection::metricDepth(captured.draw,clip.columns,measured))return false;
+
+        native_hud_phase::Attachment attachment=native_hud_phase::Attachment::ReferenceSpace;
+        const bool normalized=vs==kHoloContactE;
+        const bool originalPositionW=vs==0xB7790CBFC6554097ull;
+        const bool pool=uiVsIsHoloPanel(vs) || vs==0x95D01BA609BF7500ull || vs==0x46546443FD3C3F88ull;
+        native_hud_inputs::Evidence inputs;
+        if(normalized || pool || originalPositionW){
+            if(!g_nativeHudInputReader || g_nativeHudInputContext.Get()!=ctx){
+                g_nativeHudInputContext=ctx;
+                g_nativeHudInputReader=std::make_unique<native_hud_inputs::Reader>(ctx,GetCurrentThreadId());
+            }
+            if(originalPositionW && !g_nativeHudInputReader->unitPositionW(ctx,args))return false;
+            if((normalized || pool) && !g_nativeHudInputReader->readInstances(ctx,vs,args,inputs))return false;
+        }
+        if(normalized && !inputs.vs94DenominatorConstantPerPrimitive)return false;
+        if(pool && nativeOnFootActive()){
+            const uint32_t copyFrame=native_hud_placement::currentFrame();
+            if(!copyFrame)return false;
+            Ptr<ID3D11ShaderResourceView> view;ctx->VSGetShaderResources(33,1,&view);
+            D3D11_SHADER_RESOURCE_VIEW_DESC desc{};if(!view)return false;view->GetDesc(&desc);
+            if(desc.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER || desc.Format!=DXGI_FORMAT_UNKNOWN)return false;
+            Ptr<ID3D11Resource> resource;Ptr<ID3D11Buffer> buffer;view->GetResource(&resource);
+            if(!resource || FAILED(resource.As(&buffer)))return false;
+            D3D11_BUFFER_DESC bd{};buffer->GetDesc(&bd);
+            if(bd.StructureByteStride!=336 || !(bd.MiscFlags&D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || inputs.recordIndices.empty())return false;
+            bool first=true;
+            for(uint32_t index:inputs.recordIndices){
+                if(index>=desc.Buffer.NumElements || uint64_t(desc.Buffer.FirstElement)+index>=bd.ByteWidth/336)return false;
+                native_hud_placement::NativeHudPlacementToken token{};uint64_t generation=0,mapSequence=0;
+                if(!native_hud_placement::lookupNativeHud(buffer.Get(),desc.Buffer.FirstElement+index,
+                    copyFrame,token,&generation,&mapSequence) || !generation || !mapSequence ||
+                   !token.instance || !token.submitSerial || !token.placementSerial ||
+                   token.sourceSequence!=pair.current.sequence || token.sourceGeneration!=pair.current.generation ||
+                   token.referenceGeneration!=pair.current.referenceGeneration)return false;
+                native_hud_phase::Attachment current=native_hud_phase::Attachment::Unknown;
+                if(token.attachment==native_hud_placement::Attachment::ReferenceSpace)current=native_hud_phase::Attachment::ReferenceSpace;
+                if(token.attachment==native_hud_placement::Attachment::HeadLocked)current=native_hud_phase::Attachment::HeadLocked;
+                if(current==native_hud_phase::Attachment::Unknown || (!first && current!=attachment))return false;
+                attachment=current;first=false;
+            }
+        }
+        native_hud_camera::Pair cameras;
+        XrPosef measuredEye{};
+        if(!native_hud_camera::readPair(eye,pair.previous.sequence,pair.current.sequence,cameras) ||
+           native_hud_camera::qualify(cameras,captured.scene.view,pair,eye,measuredEye)!=native_hud_camera::Refusal::None)return false;
+        native_hud_phase::Source stillCurrent;
+        if(!native_hud_phase::source(pair.current.sequence,stillCurrent) || !nativeHudPairMatches(pair,stillCurrent))return false;
+        native_hud_phase::DrawGeometry result;
+        result.eye=eye;result.generation=pair.current.generation;result.sequence=pair.current.sequence;
+        result.referenceGeneration=pair.current.referenceGeneration;result.gameEye=measuredEye;
+        result.tangents=measured.tangents;result.attachment=attachment;result.depth=native_hud_phase::Depth::PreserveNdc;
+        result.verifiedProjection=true;result.clipWIsMetres=true;result.verifiedGeometry=true;
+        result.constantWPerPrimitive=normalized && inputs.vs94DenominatorConstantPerPrimitive;
+        out=result;return true;
+    } catch(...) {return false;}
+}
+
+// A shader-free CB slot can still carry a D3D11.1 window used by the next
+// game shader. Keep that window with its buffer. Only an absent Context1
+// permits the legacy whole-buffer fallback; a failed capability query refuses.
+struct NativeHudConstantBuffer {
+    Ptr<ID3D11Buffer> buffer;
+    Ptr<ID3D11DeviceContext1> context1;
+    UINT first=0,count=0;
+    bool save(ID3D11DeviceContext* ctx,UINT slot,bool pixel) {
+        buffer.Reset();context1.Reset();first=count=0;
+        const HRESULT result=ctx->QueryInterface(IID_PPV_ARGS(&context1));
+        if(result==E_NOINTERFACE){
+            if(pixel)ctx->PSGetConstantBuffers(slot,1,&buffer);
+            else ctx->VSGetConstantBuffers(slot,1,&buffer);
+        }else{
+            if(FAILED(result) || !context1)return false;
+            if(pixel)context1->PSGetConstantBuffers1(slot,1,&buffer,&first,&count);
+            else context1->VSGetConstantBuffers1(slot,1,&buffer,&first,&count);
+        }
+        return true;
+    }
+    // Caller holds FlatComputeInternalScope outside its SEH guards. The
+    // vscreen Context1 VS hook then forwards through its existing private-call
+    // branch; no game CB epoch is recorded for restoring a private bracket.
+    void restore(ID3D11DeviceContext* ctx,UINT slot,bool pixel) const {
+        ID3D11Buffer* original=buffer.Get();
+        if(context1){
+            if(pixel)context1->PSSetConstantBuffers1(slot,1,&original,&first,&count);
+            else context1->VSSetConstantBuffers1(slot,1,&original,&first,&count);
+        }else if(pixel)vScreenPSSetConstantBuffersRaw(ctx,slot,1,&original);
+        else ctx->VSSetConstantBuffers(slot,1,&original);
+    }
+};
+
+struct NativeHudBinding {
+    Ptr<ID3D11VertexShader> vs;
+    Ptr<ID3D11PixelShader> ps;
+    NativeHudConstantBuffer vsCb,psCb;
+    Ptr<ID3D11DepthStencilState> ds;
+    Ptr<ID3D11ShaderResourceView> depthView;
+    std::array<Ptr<ID3D11ClassInstance>,D3D11_SHADER_MAX_INTERFACES> vsClasses,psClasses;
+    UINT vsCount=0,psCount=0,dsRef=0;
+    uint32_t vsSlot=0,psSlot=0,depthSlot=~0u;
+    bool saved=false;
+    bool save(ID3D11DeviceContext* ctx,uint32_t vertexSlot,uint32_t pixelSlot,uint32_t sourceDepthSlot){
+        vsSlot=vertexSlot;psSlot=pixelSlot;depthSlot=sourceDepthSlot;
+        ID3D11ClassInstance* v[D3D11_SHADER_MAX_INTERFACES]{},*p[D3D11_SHADER_MAX_INTERFACES]{};
+        vsCount=psCount=D3D11_SHADER_MAX_INTERFACES;
+        ctx->VSGetShader(&vs,v,&vsCount);ctx->PSGetShader(&ps,p,&psCount);
+        for(UINT i=0;i<vsCount;++i)vsClasses[i].Attach(v[i]);
+        for(UINT i=0;i<psCount;++i)psClasses[i].Attach(p[i]);
+        if(!vsCb.save(ctx,vsSlot,false) || !psCb.save(ctx,psSlot,true))return false;
+        ctx->OMGetDepthStencilState(&ds,&dsRef);
+        if(depthSlot<128)ctx->PSGetShaderResources(depthSlot,1,&depthView);
+        saved=true;return !vsCount && !psCount;
+    }
+    bool restore(ID3D11DeviceContext* ctx) noexcept {
+        if(!saved)return true;
+        FlatComputeInternalScope internal;
+        bool ok=true;
+        const auto put=[&](auto&& action){
+            if(!guarded("uiLayer.nativeHudRestore",action) && !guarded("uiLayer.nativeHudRestoreRetry",action))ok=false;
+        };
+        ID3D11ClassInstance* v[D3D11_SHADER_MAX_INTERFACES]{},*p[D3D11_SHADER_MAX_INTERFACES]{};
+        for(UINT i=0;i<vsCount;++i)v[i]=vsClasses[i].Get();
+        for(UINT i=0;i<psCount;++i)p[i]=psClasses[i].Get();
+        put([&]{vScreenVSSetShaderRaw(ctx,vs.Get(),v,vsCount);});
+        put([&]{vScreenPSSetShaderRaw(ctx,ps.Get(),p,psCount);});
+        put([&]{vsCb.restore(ctx,vsSlot,false);});
+        put([&]{psCb.restore(ctx,psSlot,true);});
+        put([&]{vScreenOMSetDepthStencilStateRaw(ctx,ds.Get(),dsRef);});
+        if(depthSlot<128){ID3D11ShaderResourceView* view=depthView.Get();
+            put([&]{vScreenPSSetShaderResourcesRaw(ctx,depthSlot,1,&view);});}
+        if(ok)saved=false;
+        return ok;
+    }
+};
+NativeHudBinding g_nativeHudBinding;
+
+// The ordinary End paths restore their own brackets. Retain an independent
+// original pipeline snapshot until the entire phase bracket finishes, so an
+// SEH fault in End cannot release the only references needed for recovery.
+struct NativeHudPipeline {
+    Ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    Ptr<ID3D11DepthStencilView> dsv;
+    Ptr<ID3D11DepthStencilState> depth;
+    Ptr<ID3D11BlendState> blend;
+    Ptr<ID3D11RasterizerState> raster;
+    Ptr<ID3D11ShaderResourceView> toneSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    NativeHudConstantBuffer toneB2;
+    D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    FLOAT factor[4]{};
+    UINT sampleMask=0,stencilRef=0,viewportCount=0,scissorCount=0;
+    bool saved=false,tone=false;
+    bool save(ID3D11DeviceContext* ctx,bool isTone) {
+        tone=isTone;
+        ID3D11RenderTargetView* raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ID3D11DepthStencilView* rawDepth=nullptr;
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,raw,&rawDepth);
+        for(unsigned i=0;i<D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;++i)rtvs[i].Attach(raw[i]);
+        dsv.Attach(rawDepth);
+        ctx->OMGetDepthStencilState(&depth,&stencilRef);
+        ctx->OMGetBlendState(&blend,factor,&sampleMask);ctx->RSGetState(&raster);
+        viewportCount=scissorCount=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetViewports(&viewportCount,viewports);ctx->RSGetScissorRects(&scissorCount,scissors);
+        if(tone){
+            ID3D11ShaderResourceView* views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+            ctx->PSGetShaderResources(0,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,views);
+            for(unsigned i=0;i<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;++i)toneSrvs[i].Attach(views[i]);
+            if(!toneB2.save(ctx,2,true))return false;
+        }
+        saved=true;return true;
+    }
+    bool restore(ID3D11DeviceContext* ctx) noexcept {
+        if(!saved)return true;
+        FlatComputeInternalScope internal;
+        bool ok=true;
+        const auto put=[&](auto&& action){
+            if(!guarded("uiLayer.nativeHudPipelineRestore",action) &&
+               !guarded("uiLayer.nativeHudPipelineRetry",action))ok=false;
+        };
+        ID3D11RenderTargetView* raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        for(unsigned i=0;i<D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;++i)raw[i]=rtvs[i].Get();
+        put([&]{vScreenSetRenderTargetsRaw(ctx,boundCount(raw),raw,dsv.Get());});
+        put([&]{vScreenOMSetDepthStencilStateRaw(ctx,depth.Get(),stencilRef);});
+        put([&]{vScreenOMSetBlendStateRaw(ctx,blend.Get(),factor,sampleMask);});
+        put([&]{ctx->RSSetState(raster.Get());});
+        put([&]{vScreenRSSetViewportsRaw(ctx,viewportCount,viewports);});
+        put([&]{ctx->RSSetScissorRects(scissorCount,scissors);});
+        if(tone){
+            ID3D11ShaderResourceView* views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+            for(unsigned i=0;i<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;++i)views[i]=toneSrvs[i].Get();
+            put([&]{vScreenPSSetShaderResourcesRaw(ctx,0,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,views);});
+            put([&]{toneB2.restore(ctx,2,true);});
+        }
+        if(ok)saved=false;
+        return ok;
+    }
+};
+NativeHudPipeline g_nativeHudPipeline;
+
+bool nativeHudUpload(ID3D11DeviceContext* ctx,ID3D11Buffer* buffer,const void* value,size_t bytes){
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if(FAILED(ctx->Map(buffer,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))return false;
+    if(!mapped.pData){ctx->Unmap(buffer,0);return false;}
+    std::memcpy(mapped.pData,value,bytes);ctx->Unmap(buffer,0);return true;
+}
+
+Ptr<ID3D11Device> nativeHudDeviceFor(ID3D11DeviceContext* ctx) {
+    Ptr<ID3D11Device> device;ctx->GetDevice(&device);
+    if(device && g_nativeHudDevice.Get()!=device.Get()){
+        g_nativeHudPrograms.clear();g_nativeHudNoDepth.Reset();
+        g_nativeHudProjectionReader.reset();g_nativeHudInputReader.reset();g_nativeHudInputContext.Reset();
+        for(auto& depth:g_nativeHudDepth)depth={};
+        g_nativeHudDevice=device;
+    }
+    return device;
+}
+
+NativeHudProgram* nativeHudProgram(ID3D11DeviceContext* ctx,uint64_t vsHash,uint64_t psHash,
+    const native_hud_phase::DrawContract& contract,std::string& why) {
+    auto device=nativeHudDeviceFor(ctx);
+    if(!device){why="device unavailable";return nullptr;}
+    Ptr<ID3D11VertexShader> vs;Ptr<ID3D11PixelShader> ps;
+    UINT vc=0,pc=0;ctx->VSGetShader(&vs,nullptr,&vc);ctx->PSGetShader(&ps,nullptr,&pc);
+    if(!vs || !ps || vc || pc || vs.Get()!=bindingGet(BindSlot::Vs) || ps.Get()!=bindingGet(BindSlot::Ps)){
+        why="original shader object or class linkage changed";return nullptr;
+    }
+    for(auto& entry:g_nativeHudPrograms)if(entry.originalVs==vs && entry.originalPs==ps &&
+        entry.vsHash==vsHash && entry.psHash==psHash)return &entry;
+    if(g_nativeHudPrograms.size()>=384){why="bounded shader pair cache full";return nullptr;}
+    const uint8_t* vb=nullptr;const uint8_t* pb=nullptr;size_t vn=0,pn=0;
+    if(!flatProbeShaderLookup('v',vsHash,&vb,&vn) || !flatProbeShaderLookup('p',psHash,&pb,&pn) ||
+        !vb || !pb || ui_holo_remap::hash(vb,vn)!=vsHash || ui_holo_remap::hash(pb,pn)!=psHash){
+        why="exact original shader creation bytes unavailable";return nullptr;
+    }
+    native_hud_phase::Pair patched;
+    if(!native_hud_phase::patchPair(vb,vn,pb,pn,contract,patched,why))return nullptr;
+    NativeHudProgram entry;entry.originalVs=vs;entry.originalPs=ps;entry.vsHash=vsHash;entry.psHash=psHash;
+    entry.vsSlot=patched.vsCb;entry.psSlot=patched.psCb;entry.depthSlot=patched.psDepthSrv;
+    if(entry.depthSlot>=128 || patched.psCbRows!=3){why="manual source-pixel guard unavailable";return nullptr;}
+    if(FAILED(device->CreateVertexShader(patched.vs.data(),patched.vs.size(),nullptr,&entry.vs)) ||
+       FAILED(device->CreatePixelShader(patched.ps.data(),patched.ps.size(),nullptr,&entry.ps))){why="patched shader creation failed";return nullptr;}
+    D3D11_BUFFER_DESC b{};b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.Usage=D3D11_USAGE_DYNAMIC;b.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+    b.ByteWidth=sizeof(native_hud_phase::MatrixConstants);
+    if(FAILED(device->CreateBuffer(&b,nullptr,&entry.matrix))){why="phase matrix allocation failed";return nullptr;}
+    b.ByteWidth=sizeof(native_hud_phase::ViewportConstants);
+    if(FAILED(device->CreateBuffer(&b,nullptr,&entry.viewport))){why="source viewport allocation failed";return nullptr;}
+    if(!g_nativeHudNoDepth){
+        D3D11_DEPTH_STENCIL_DESC d{};d.DepthEnable=FALSE;d.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;
+        d.DepthFunc=D3D11_COMPARISON_ALWAYS;
+        if(FAILED(device->CreateDepthStencilState(&d,&g_nativeHudNoDepth))){why="phase depth state allocation failed";return nullptr;}
+    }
+    g_nativeHudPrograms.push_back(std::move(entry));return &g_nativeHudPrograms.back();
+}
+
+// Snapshot original-B depth BEFORE the native writeback, while bindings are
+// live. D32/R32 without stencil is the only proved source family. The phase
+// suffix reads this snapshot and never writes source depth. Original writers
+// remain ordered by the native writeback after this bracket. A neutral R32
+// plane with ALWAYS supplies the same source
+// viewport bounds for depthless draws without inventing a scene depth test.
+bool nativeHudDepthSource(ID3D11DeviceContext* ctx,unsigned eye,ID3D11DepthStencilView* source,
+    const D3D11_DEPTH_STENCIL_DESC& state,uint32_t width,uint32_t height,ID3D11ShaderResourceView** out,std::string& why){
+    auto device=nativeHudDeviceFor(ctx);
+    if(!device){why="source depth device unavailable";return false;}
+    Ptr<ID3D11Texture2D> input;
+    if(source && state.DepthEnable){
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{};source->GetDesc(&vd);
+        if(state.StencilEnable ||
+           vd.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice!=0 || vd.Format!=DXGI_FORMAT_D32_FLOAT){
+            why="only source D32 depth without stencil is proved";return false;
+        }
+        Ptr<ID3D11Resource> resource;source->GetResource(&resource);
+        if(!resource || FAILED(resource.As(&input))){why="source depth resource unavailable";return false;}
+        D3D11_TEXTURE2D_DESC td{};input->GetDesc(&td);
+        if(td.Width!=width || td.Height!=height || td.SampleDesc.Count!=1 || td.ArraySize!=1 || td.MipLevels!=1 ||
+           (td.Format!=DXGI_FORMAT_R32_TYPELESS && td.Format!=DXGI_FORMAT_D32_FLOAT)){
+            why="source depth format or extent unsupported";return false;
+        }
+    }
+    auto& retained=g_nativeHudDepth[eye];
+    if(!retained.texture || retained.width!=width || retained.height!=height){
+        D3D11_TEXTURE2D_DESC td{};td.Width=width;td.Height=height;td.MipLevels=td.ArraySize=1;
+        td.Format=DXGI_FORMAT_R32_TYPELESS;td.SampleDesc.Count=1;
+        td.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        NativeHudDepth candidate;
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};view.Format=DXGI_FORMAT_R32_FLOAT;
+        view.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;view.Texture2D.MipLevels=1;
+        Ptr<ID3D11RenderTargetView> clear;
+        D3D11_RENDER_TARGET_VIEW_DESC rtv{};rtv.Format=DXGI_FORMAT_R32_FLOAT;rtv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+        if(!device || FAILED(device->CreateTexture2D(&td,nullptr,&candidate.texture)) ||
+           FAILED(device->CreateShaderResourceView(candidate.texture.Get(),&view,&candidate.view)) ||
+           FAILED(device->CreateRenderTargetView(candidate.texture.Get(),&rtv,&clear))){why="source depth snapshot allocation failed";return false;}
+        const float zero[4]{};vScreenClearRenderTargetViewRaw(ctx,clear.Get(),zero);
+        candidate.width=width;candidate.height=height;retained=std::move(candidate);
+    }
+    if(input)vScreenCopyResourceRaw(ctx,retained.texture.Get(),input.Get());
+    *out=retained.view.Get();return true;
+}
+
+// Scope contains CPU bookkeeping only. D3D restoration is explicit because the
+// surrounding SEH guard does not promise C++ unwinding on a driver fault.
+struct NativeHudBookkeeping {
+    Draw draw;
+    Window window;
+    bool watching,redirecting,glowPending,replaying,computeInternal;
+    uint64_t lastRedirect;
+    NativeHudBookkeeping():draw(g_draw),window(g_win),watching(detail::g_uiLayerWatching),
+        redirecting(detail::g_uiLayerRedirecting),glowPending(detail::g_uiLayerHudGlowPending),
+        replaying(g_nativeHudReplaying),computeInternal(g_flatComputeInternal),lastRedirect(g_lastRedirectSeq){g_nativeHudReplaying=true;g_nativeHudFault=0;}
+    ~NativeHudBookkeeping(){g_draw=draw;g_win=window;detail::g_uiLayerWatching=watching;
+        detail::g_uiLayerRedirecting=redirecting;detail::g_uiLayerHudGlowPending=glowPending;
+        g_lastRedirectSeq=lastRedirect;g_nativeHudReplaying=replaying;g_flatComputeInternal=computeInternal;}
+};
+
 // ------------------------------------------------------------ the composite
 
 ID3D11ComputeShader* g_cs = nullptr;
@@ -5001,6 +5536,7 @@ void uiLayerConfigure(Config& cfg) {
     }
     g_keyText = text;
     g_target = target;
+    native_hud_phase::configure(target);
     g_temporal = temporal;
     refreshLive();
     // The shield-strike ripple's own note, once per session: it is on whenever a temporal mode is.
@@ -5728,6 +6264,219 @@ bool uiLayerMultiplyBegin(ID3D11DeviceContext* ctx) {
     return beginGuarded(ctx, 1);
 }
 
+// Native already issued the primary and multiply takes before this callback;
+// its source depth writeback has not yet run.
+// The original shader objects/resources are still live; no later replay list or
+// geometry-depth reconstruction is substituted for the original material draw.
+void uiLayerSetNativeHudGeometryProvider(UiLayerNativeHudGeometryProvider provider) noexcept {
+    if(g_nativeHudGeometryProvider.exchange(provider,std::memory_order_acq_rel)!=provider)
+        g_nativeHudGeometryRevision.fetch_add(1,std::memory_order_acq_rel);
+}
+
+void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,void* cookie,
+    const UiLayerNativeHudDrawArguments& arguments) noexcept {
+    if(!ctx || !draw || g_nativeHudReplaying || detail::g_uiLayerIssueBlocked || !native_hud_phase::enabled.load(std::memory_order_acquire) ||
+       !detail::g_uiQualityLive || runtimeFlatProfile() || g_target<1.f || !g_draw.decided ||
+       !g_draw.counted || g_draw.active || g_draw.saved || g_draw.eye<0 || g_draw.eye>1)return;
+    const unsigned eye=static_cast<unsigned>(g_draw.eye);
+    const uint64_t sequence=g_draw.seq;
+    native_hud_phase::Source pair;
+    if(!nativeHudFrame(eye,sequence,pair))return;
+    if(!arguments.valid()){
+        nativeHudRefuse(eye,sequence,17,"exact draw arguments unavailable");return;
+    }
+    const uint64_t vsHash=bindingShaderHash(BindSlot::Vs),psHash=bindingShaderHash(BindSlot::Ps);
+    if(!nativeHudRecipePair(vsHash,psHash) || g_draw.ripple || g_draw.glassHalf ||
+       g_draw.reissue || g_draw.family==UiLayerFamily::kAfterUi || mapui::vrOpen()){
+        nativeHudRefuse(eye,sequence,3,"geometry attachment, units or dependent draw route unproved");return;
+    }
+    bool complete=false;
+    unsigned selectedPhase=0;
+    NativeHudBookkeeping preserve;
+    bool ran=false;
+    try { ran=guarded("uiLayer.nativeHudPhases",[&]{
+        Ptr<ID3D11GeometryShader> gs;Ptr<ID3D11HullShader> hs;Ptr<ID3D11DomainShader> ds;
+        ctx->GSGetShader(&gs,nullptr,nullptr);ctx->HSGetShader(&hs,nullptr,nullptr);ctx->DSGetShader(&ds,nullptr,nullptr);
+        D3D11_PRIMITIVE_TOPOLOGY topology{};ctx->IAGetPrimitiveTopology(&topology);
+        Ptr<ID3D11RasterizerState> raster;ctx->RSGetState(&raster);
+        D3D11_RASTERIZER_DESC rd{};
+        if(raster)raster->GetDesc(&rd);else{rd.DepthClipEnable=TRUE;rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_BACK;}
+        Ptr<ID3D11RenderTargetView> rtv;Ptr<ID3D11DepthStencilView> dsv;
+        ctx->OMGetRenderTargets(1,&rtv,&dsv);
+        Ptr<ID3D11Resource> resource;Ptr<ID3D11Texture2D> texture;
+        if(rtv)rtv->GetResource(&resource);if(resource)resource.As(&texture);
+        D3D11_TEXTURE2D_DESC td{};if(texture)texture->GetDesc(&td);
+        Ptr<ID3D11DepthStencilState> depthState;UINT stencilRef=0;
+        ctx->OMGetDepthStencilState(&depthState,&stencilRef);
+        D3D11_DEPTH_STENCIL_DESC dd{};
+        if(depthState)depthState->GetDesc(&dd);else{dd.DepthEnable=TRUE;dd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ALL;dd.DepthFunc=D3D11_COMPARISON_LESS;}
+        if(gs || hs || ds || (topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ||
+           !texture || td.SampleDesc.Count!=1 || rd.DepthBias || rd.SlopeScaledDepthBias!=0 || rd.DepthBiasClamp!=0 ||
+           !rd.DepthClipEnable || rd.FillMode!=D3D11_FILL_SOLID || rd.MultisampleEnable || rd.AntialiasedLineEnable ||
+           (dsv && dd.StencilEnable)){
+            nativeHudRefuse(eye,sequence,4,"unsupported stage, raster or original depth/stencil contract");return;
+        }
+        D3D11_VIEWPORT viewport{};UINT count=1;ctx->RSGetViewports(&count,&viewport);
+        if(rd.ScissorEnable){
+            D3D11_RECT scissor{};UINT n=1;ctx->RSGetScissorRects(&n,&scissor);
+            if(n!=1 || scissor.left>0 || scissor.top>0 || scissor.right<static_cast<LONG>(td.Width) ||
+               scissor.bottom<static_cast<LONG>(td.Height)){
+                nativeHudRefuse(eye,sequence,4,"partial source scissor unproved");return;
+            }
+        }
+        native_hud_phase::DrawRaster sourceRaster;
+        sourceRaster.targetWidth=td.Width;sourceRaster.targetHeight=td.Height;sourceRaster.viewportCount=count;
+        sourceRaster.viewportX=viewport.TopLeftX;sourceRaster.viewportY=viewport.TopLeftY;
+        sourceRaster.viewportWidth=viewport.Width;sourceRaster.viewportHeight=viewport.Height;
+        sourceRaster.jitterX=g_draw.jx;sourceRaster.jitterY=g_draw.jy;
+        native_hud_phase::ViewportConstants originalViewport{};
+        if(!native_hud_phase::viewportConstants(viewport.TopLeftX,viewport.TopLeftY,viewport.Width,viewport.Height,
+            viewport.MinDepth,viewport.MaxDepth,originalViewport)){
+            nativeHudRefuse(eye,sequence,4,"original source viewport unavailable");return;
+        }
+        native_hud_phase::DrawGeometry geometry;
+        const auto provider=g_nativeHudGeometryProvider.load(std::memory_order_acquire);
+        if(!provider || !provider(ctx,pair,eye,vsHash,psHash,arguments,geometry) ||
+           !geometry.verifiedGeometry || !geometry.clipWIsMetres || !geometry.verifiedProjection ||
+           geometry.eye!=eye || geometry.generation!=pair.current.generation || geometry.sequence!=sequence ||
+           geometry.referenceGeneration!=pair.current.referenceGeneration ||
+           (geometry.attachment!=native_hud_phase::Attachment::ReferenceSpace &&
+            geometry.attachment!=native_hud_phase::Attachment::HeadLocked) ||
+           geometry.depth!=native_hud_phase::Depth::PreserveNdc){
+            nativeHudRefuse(eye,sequence,16,"current draw projection, metric units or attachment evidence unavailable");return;
+        }
+        // The adapter uses temporal B as its source eye. Check that the
+        // provider's effective draw eye/frustum is that eye, not another CB
+        // camera that happened to share a shader recipe.
+        native_hud_phase::Mapping currentMapping;
+        if(native_hud_phase::preparePhaseSource(pair,geometry,sourceRaster,0,currentMapping)!=native_hud_phase::Refusal::None ||
+           !native_hud_phase::poseValid(geometry.gameEye)){
+            nativeHudRefuse(eye,sequence,16,"draw evidence cannot identify temporal B");return;
+        }
+        const auto& expected=currentMapping.phaseView.pose;
+        const auto& actual=geometry.gameEye;
+        const double dot=double(actual.orientation.x)*expected.orientation.x+double(actual.orientation.y)*expected.orientation.y+
+            double(actual.orientation.z)*expected.orientation.z+double(actual.orientation.w)*expected.orientation.w;
+        const auto& t=currentMapping.constants.sourceTangents;
+        const double sign=dot<0?-1.:1.;
+        if(std::fabs(double(actual.orientation.x)-sign*expected.orientation.x)>native_hud_camera::kQuaternionTolerance ||
+           std::fabs(double(actual.orientation.y)-sign*expected.orientation.y)>native_hud_camera::kQuaternionTolerance ||
+           std::fabs(double(actual.orientation.z)-sign*expected.orientation.z)>native_hud_camera::kQuaternionTolerance ||
+           std::fabs(double(actual.orientation.w)-sign*expected.orientation.w)>native_hud_camera::kQuaternionTolerance ||
+           std::fabs(double(actual.position.x)-expected.position.x)>native_hud_camera::kPositionTolerance ||
+           std::fabs(double(actual.position.y)-expected.position.y)>native_hud_camera::kPositionTolerance ||
+           std::fabs(double(actual.position.z)-expected.position.z)>native_hud_camera::kPositionTolerance ||
+           !native_hud_phase::usableTangents(geometry.tangents) ||
+           std::fabs(double(geometry.tangents.left)-t[0])>1.e-5 || std::fabs(double(geometry.tangents.right)-t[1])>1.e-5 ||
+           std::fabs(double(geometry.tangents.top)-t[2])>1.e-5 || std::fabs(double(geometry.tangents.bottom)-t[3])>1.e-5){
+            nativeHudRefuse(eye,sequence,16,"bound draw projection differs from temporal B");return;
+        }
+        std::string why;
+        ID3D11ShaderResourceView* sourceDepth=nullptr;
+        if(!nativeHudDepthSource(ctx,eye,dsv.Get(),dd,td.Width,td.Height,&sourceDepth,why) ||
+           !native_hud_phase::manualDepthConstants(dsv && dd.DepthEnable?dd.DepthFunc:D3D11_COMPARISON_ALWAYS,
+                true,td.Width,td.Height,originalViewport)){
+            nativeHudRefuse(eye,sequence,15,why.empty()?"source depth constants unavailable":why.c_str());return;
+        }
+        native_hud_phase::DrawContract contract;
+        contract.verifiedVsHash=vsHash;
+        contract.directVsPsSingleSampleTriangles=true;
+        contract.clipWConventionConfirmed=true;contract.rawGameShadersAndOriginalViewport=true;
+        contract.originalDepthStencilTestsDisabled=!dsv || (!dd.DepthEnable && !dd.StencilEnable);
+        contract.affineRasterNoDepth=true;contract.discardInvalidSourceClip=true;
+        contract.manualDepth=true;contract.originalStencilDisabled=!dsv || !dd.StencilEnable;
+        contract.readOnlySingleSampleDepthNoBias=true;contract.depthSrvFormat=DXGI_FORMAT_R32_FLOAT;
+        if(vsHash==kHoloContactE){
+            if(!geometry.constantWPerPrimitive){nativeHudRefuse(eye,sequence,16,"normalized HUD input layout unproved");return;}
+            contract.knownVs94SavedDenominator=true;
+            contract.vs94DenominatorConstantPerPrimitive=true;
+            contract.verifiedVsHash=vsHash;
+        }
+        // This requires the affine patcher's source-clip guard. The previous
+        // non-affine prototype cannot certify newly exposed B-edge fragments.
+        contract.sourceDepthUnbiasedInsideClip=true;
+        auto* program=nativeHudProgram(ctx,vsHash,psHash,contract,why);
+        if(!program){nativeHudRefuse(eye,sequence,5,why.c_str());return;}
+        if(!g_nativeHudPipeline.save(ctx,false)){nativeHudRefuse(eye,sequence,8,"original pipeline state unavailable");return;}
+        for(unsigned phase=1;phase<pair.multiplier;++phase){
+            native_hud_phase::Mapping map;
+            if(native_hud_phase::preparePhaseSource(pair,geometry,sourceRaster,phase,map)!=native_hud_phase::Refusal::None){
+                nativeHudRefuse(eye,sequence,6,"phase geometry metadata refused");return;
+            }
+            native_hud_phase::MatrixConstants matrix{};
+            if(!native_hud_phase::affineRasterMatrix(map,matrix.row) ||
+               !nativeHudUpload(ctx,program->matrix.Get(),&matrix,sizeof(matrix)) ||
+               !nativeHudUpload(ctx,program->viewport.Get(),&originalViewport,sizeof(originalViewport))){
+                nativeHudRefuse(eye,sequence,6,"phase constants unavailable");return;
+            }
+            std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[phase-1]);selectedPhase=phase;
+            Eye& target=g_eye[eye];
+            // The swapped-out native Eye carries the authoritative door size.
+            target.door=g_nativeHudPhases[eye].eyes[phase-1].door;
+            const bool allocated=ensureLayerFor(ctx,eye) && (!preserve.draw.hdr ||
+                (preserve.draw.weapons?ensureWeaponsLayerFor(ctx,static_cast<int>(eye),"native phase light"):ensureHdrLayerFor(ctx,static_cast<int>(eye)))) &&
+                (preserve.draw.shape!=UiBlendShape::kMultiply || ensureMult(ctx,target,eye));
+            if(!allocated){nativeHudRefuse(eye,sequence,7,"private phase layer allocation failed");return;}
+            for(int which=0;which<(preserve.draw.shape==UiBlendShape::kMultiply?2:1);++which){
+                g_draw=preserve.draw;g_draw.counted=true;g_draw.ds={};
+                g_draw.rawDepthWritePotential=g_draw.rawStencilWritePotential=false;
+                g_draw.stencilRead=0;g_draw.jx=g_draw.jy=0;
+                g_draw.holoPsHash=0;g_draw.holoOriginal=g_draw.holoPatched=nullptr;
+                g_draw.hdr=preserve.draw.hdr;g_draw.active=false;g_draw.saved=false;
+                bool begun=false;
+                const bool bound=guarded("uiLayer.nativeHudBegin",[&]{begun=beginInner(ctx,which);});
+                if(!bound || !begun){
+                    if(g_draw.saved)guarded("uiLayer.nativeHudAbort",[&]{restore(ctx);});
+                    releaseSaved();g_draw.active=false;
+                    nativeHudRefuse(eye,sequence,8,"phase layer bind failed");return;
+                }
+                bool issued=false;
+                bool landed=false;
+                {
+                // The VS legacy setter is also observed by vscreen. Private
+                // binds and their ranged restores must leave its game shadow
+                // and CB epoch describing the original draw throughout.
+                FlatComputeInternalScope internal;
+                landed=guarded("uiLayer.nativeHudIssue",[&]{
+                    if(!g_nativeHudBinding.save(ctx,program->vsSlot,program->psSlot,program->depthSlot))return;
+                    vScreenVSSetShaderRaw(ctx,program->vs.Get(),nullptr,0);
+                    vScreenPSSetShaderRaw(ctx,program->ps.Get(),nullptr,0);
+                    ID3D11Buffer* vb=program->matrix.Get();ID3D11Buffer* pb=program->viewport.Get();
+                    ctx->VSSetConstantBuffers(program->vsSlot,1,&vb);
+                    vScreenPSSetConstantBuffersRaw(ctx,program->psSlot,1,&pb);
+                    vScreenOMSetDepthStencilStateRaw(ctx,g_nativeHudNoDepth.Get(),0);
+                    vScreenPSSetShaderResourcesRaw(ctx,program->depthSlot,1,&sourceDepth);
+                    draw(cookie);issued=true;
+                });
+                }
+                const bool restored=g_nativeHudBinding.restore(ctx);
+                uiLayerEnd(ctx);
+                if(!landed || !issued || !restored || g_nativeHudFault){
+                    nativeHudRefuse(eye,sequence,9,"phase issue or exact binding restoration failed");return;
+                }
+                g_nativeHudBinding={};
+                if(which==0){
+                    if(preserve.draw.weapons){++target.wDraws;++target.wFires;}
+                    else if(preserve.draw.hdr)++target.hdrDraws;
+                    else ++target.draws;
+                }
+            }
+            std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[phase-1]);selectedPhase=0;
+        }
+        complete=true;
+    }); } catch(...) { ran=false; }
+    if(!ran || !complete){
+        if(!g_nativeHudBinding.restore(ctx))detail::g_uiLayerIssueBlocked=true;
+        if(g_draw.saved){guarded("uiLayer.nativeHudFaultRestore",[&]{restore(ctx);});releaseSaved();g_draw.active=false;}
+        nativeHudRefuse(eye,sequence,10,"phase replay did not complete");
+    }
+    if(!complete || !ran){
+        if(!g_nativeHudPipeline.restore(ctx))detail::g_uiLayerIssueBlocked=true;
+    } else g_nativeHudPipeline.saved=false;
+    if(!g_nativeHudPipeline.saved)g_nativeHudPipeline={};
+    if(selectedPhase)std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[selectedPhase-1]);
+}
+
 bool uiLayerWriteBackBegin(ID3D11DeviceContext* ctx) {
     if (!g_draw.holoRestoreOk) return false;
     if (!g_draw.decided || !g_draw.counted || !g_draw.ds.writes() || g_draw.active || !ctx)
@@ -5923,6 +6672,7 @@ struct CrispToneSave {
 };
 CrispToneSave g_crispSave;
 FaultBudget g_crispToneBudget("uiLayer.crispTone", 4);
+FaultBudget g_nativeHudToneBudget("uiLayer.nativeHudTone", 4);
 
 // The coverage pass's own machinery: two shaders (ui_layer_shaders.h) and a
 // deferred context, both warmed at the frame boundary (the sharpen's reason:
@@ -7192,7 +7942,7 @@ bool uiLayerCrispToneBegin(ID3D11DeviceContext* ctx) {
     g_crispPending = CrispTonePending{};
     Eye& e = g_eye[p.eye];
     bool ok = false;
-    const bool ran = guardedBudget(g_crispToneBudget, [&] {
+    const bool ran = guardedBudget(g_nativeHudReplaying ? g_nativeHudToneBudget : g_crispToneBudget, [&] {
         // The bindings must still be the admitted draw's own: nothing ran
         // between its admission and here but its verdict's Begin (kNone for
         // the tonemap) and the draw itself, which changes no state.
@@ -7420,7 +8170,7 @@ bool uiLayerCrispToneNext(ID3D11DeviceContext* ctx) {
     if (!g_crispSave.active || !ctx) return false;
     if (static_cast<unsigned>(g_crispSave.step) + 1u >= g_crispSave.plan.count) return false;
     ++g_crispSave.step;
-    const bool ran = guardedBudget(g_crispToneBudget, [&] { crispBindStep(ctx, g_crispSave.plan.steps[g_crispSave.step]); });
+    const bool ran = guardedBudget(g_nativeHudReplaying ? g_nativeHudToneBudget : g_crispToneBudget, [&] { crispBindStep(ctx, g_crispSave.plan.steps[g_crispSave.step]); });
     if (!ran) {
         g_crispSave.faulted = true;
         return false;
@@ -7616,6 +8366,56 @@ void uiLayerCrispToneEnd(ID3D11DeviceContext* ctx) {
 }
 
 // ------------------------------- the VR world route's re-issue: Begin, End, the door's preflight (ui_layer.h)
+
+// Run before the normal tone Begin consumes the pending native record. The
+// same original fullscreen shader and step plan tonemap each phase's HDR light;
+// this is not a second flattening/reprojection of the native RGBA layer.
+void uiLayerNativeHudTonePhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,void* cookie) noexcept {
+    if(!ctx || !draw || g_nativeHudReplaying || detail::g_uiLayerIssueBlocked || !native_hud_phase::enabled.load(std::memory_order_acquire) ||
+       !detail::g_uiQualityLive || runtimeFlatProfile() || g_target<1.f || !g_crispPending.pending ||
+       g_crispPending.eye<0 || g_crispPending.eye>1 || g_crispSave.active)return;
+    const auto pending=g_crispPending;
+    const unsigned eye=static_cast<unsigned>(pending.eye);
+    native_hud_phase::Source pair;
+    if(!nativeHudFrame(eye,pending.seq,pair))return;
+    auto nativeSave=std::move(g_crispSave);
+    const bool wasPending=detail::g_uiLayerCrispPending;
+    NativeHudBookkeeping preserve;
+    unsigned selectedPhase=0;
+    bool ran=false;
+    try { ran=guarded("uiLayer.nativeHudTonePhases",[&]{
+        if(!g_nativeHudPipeline.save(ctx,true)){nativeHudRefuse(eye,pending.seq,12,"original tone state unavailable");return;}
+        for(unsigned phase=1;phase<pair.multiplier;++phase){
+            std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[phase-1]);selectedPhase=phase;
+            auto& layer=g_eye[eye];
+            layer.door=g_nativeHudPhases[eye].eyes[phase-1].door;
+            if((layer.hdrSeq!=pending.seq || !layer.hdrDraws) && (layer.wSeq!=pending.seq || !layer.wDraws)){
+                nativeHudRefuse(eye,pending.seq,11,"native HDR draw missing from private phase");return;
+            }
+            g_crispPending=pending;g_crispSave={};
+            if(!uiLayerCrispToneBegin(ctx)){
+                nativeHudRefuse(eye,pending.seq,12,"private phase tonemap refused");return;
+            }
+            draw(cookie);
+            while(uiLayerCrispToneNext(ctx))draw(cookie);
+            uiLayerCrispToneEnd(ctx);
+            if(g_nativeHudFault || layer.hdrToneSeq!=pending.seq || layer.coveragePending){
+                nativeHudRefuse(eye,pending.seq,13,"private phase tonemap incomplete");return;
+            }
+            std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[phase-1]);selectedPhase=0;
+        }
+    });
+    } catch(...) { ran=false; }
+    // End restores a partially active bracket even after an issue faults. The
+    // Eye selection and native pending record live outside SEH unwinding.
+    if(g_crispSave.active)guarded("uiLayer.nativeHudToneAbort",[&]{uiLayerCrispToneEnd(ctx);});
+    if(!g_nativeHudPipeline.restore(ctx))detail::g_uiLayerIssueBlocked=true;
+    if(!g_nativeHudPipeline.saved)g_nativeHudPipeline={};
+    if(selectedPhase)std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[selectedPhase-1]);
+    g_crispSave=std::move(nativeSave);g_crispPending=pending;
+    detail::g_uiLayerCrispPending=wasPending;
+    if(!ran)nativeHudRefuse(eye,pending.seq,14,"private phase tonemap issue fault");
+}
 
 UiLayerWorldStats uiLayerWorldStats() {
     UiLayerWorldStats s;
@@ -8271,7 +9071,13 @@ bool uiLayerFgRetireStorage(ID3D11DeviceContext* context) noexcept {
     if (!context) return false;
     Ptr<ID3D11Device> device; context->GetDevice(&device);
     if (!fgOwner(context, device.Get())) return false;
-    return ui_layer_fg::retireStorage(g_fgCaptureCache, context, device.Get());
+    // Preflight every cache before detaching any leased storage.
+    for (auto& phase : g_phaseCaptureCache) for (unsigned eye = 0; eye < 2; ++eye)
+        if (!phase[eye].canRetireStorage(context, device.Get(), eye)) return false;
+    if (!ui_layer_fg::retireStorage(g_fgCaptureCache, context, device.Get())) return false;
+    for (auto& phase : g_phaseCaptureCache)
+        if (!ui_layer_fg::retireStorage(phase, context, device.Get())) return false;
+    return true;
 }
 
 static bool uiLayerFgSource(
@@ -8410,6 +9216,36 @@ bool uiLayerFgCaptureTo(ID3D11DeviceContext* context, uint64_t sequence, uint32_
     ui_layer_fg::Source source;
     if (!uiLayerFgSource(context, sequence, eye, frame, region, layerUv, source.facts, &source, info)) return false;
     return ui_layer_fg::captureTo(context, frame, source, g_fgCaptureCache[eye], sink, cookie, info);
+}
+
+bool uiLayerFgCapturePhaseTo(ID3D11DeviceContext* context, uint64_t sequence, uint32_t eye,
+    ID3D11Texture2D* frame, const uint32_t region[4], const float layerUv[4], unsigned phase,
+    const native_hud_phase::Source& pair, UiLayerFgCaptureSink sink, void* cookie,
+    UiLayerFgInfo* info) noexcept {
+    ui_layer_fg::Source native;
+    if (!phase || phase > 2 || phase >= pair.multiplier || pair.current.sequence != sequence ||
+        !uiLayerFgSource(context, sequence, eye, frame, region, layerUv, native.facts, &native, info)) return false;
+    // An explicitly empty native source needs no draw replay. It still emits
+    // an explicit neutral pair through the same validated capture owner.
+    if (!native.facts.hasUi)
+        return ui_layer_fg::captureTo(context, frame, native, g_phaseCaptureCache[phase - 1][eye], sink, cookie, info);
+    auto& captured = g_nativeHudPhases[eye];
+    if (captured.sequence != sequence || captured.failure ||
+        captured.geometryRevision != g_nativeHudGeometryRevision.load(std::memory_order_acquire) || !nativeHudPairMatches(captured.source, pair)) {
+        if (info) { *info = native.info; info->fullSupported = false; info->refusal = UiLayerFgRefusal::IncompletePublication; }
+        return false;
+    }
+    auto& replay = captured.eyes[phase - 1];
+    const auto& original = g_eye[eye];
+    replay.door = original.door;
+    replay.temporalOut = original.temporalOut; replay.temporalOutSeq = original.temporalOutSeq;
+    replay.submitted = original.submitted; replay.submittedSeq = original.submittedSeq;
+    replay.copiedTo = original.copiedTo; replay.copiedSeq = original.copiedSeq;
+    replay.doorFromPass = original.doorFromPass;
+    NativeHudEyeScope selected(phase, eye);
+    ui_layer_fg::Source source;
+    if (!uiLayerFgSource(context, sequence, eye, frame, region, layerUv, source.facts, &source, info) || source.info.empty) return false;
+    return ui_layer_fg::captureTo(context, frame, source, g_phaseCaptureCache[phase - 1][eye], sink, cookie, info);
 }
 
 ID3D11Texture2D* uiLayerComposite(uint64_t sequence, uint32_t eye, ID3D11Texture2D* frame,
@@ -8575,6 +9411,14 @@ namespace {
 // ui_holo_test rig covers it; this only logs and flips the flag.
 unsigned g_holoSettleFailed = 0;
 void settleIssueFence(ID3D11DeviceContext* ctx) {
+    if(g_nativeHudPipeline.saved){
+        if(!g_nativeHudPipeline.restore(ctx))return;
+        g_nativeHudPipeline={};
+    }
+    if(g_nativeHudBinding.saved){
+        if(!g_nativeHudBinding.restore(ctx))return;
+        g_nativeHudBinding={};
+    }
     if (!detail::g_uiLayerIssueBlocked) return;
     const unsigned failedBefore = g_holoSettleFailed;
     switch (ui_holo_remap::settleAtBoundary(g_holoBinding, ctx, vScreenPSSetShaderRaw, g_holoSettleFailed)) {
@@ -8599,6 +9443,10 @@ void settleIssueFence(ID3D11DeviceContext* ctx) {
 
 void uiLayerFrameBoundary(ID3D11DeviceContext* ctx) {
     fgCameraProbeTick();
+    if (!native_hud_phase::enabled.load(std::memory_order_acquire) || runtimeFlatProfile()) {
+        for (auto& phase : g_phaseCaptureCache) for (auto& cache : phase) cache.resetOwned();
+        for (auto& phases : g_nativeHudPhases) phases = NativeHudPhases{};
+    }
     g_fgSceneSafety.finishDraw(false, false, false, true);
     // A run of map sprites never outlives a frame: its references are let go and the game's targets are on the context for everything the boundary and the next frame do.
     uiLayerMapRunEnd(ctx);
@@ -8916,6 +9764,10 @@ namespace {
 // -- released, and every creation attempt and format-support answer forgotten, so the next use builds them on the
 // device it is handed. uiLayerShutdown's, and uiLayerDeviceReset's (the flat profile's actual device change).
 void releaseDeviceObjects() {
+    g_nativeHudPrograms.clear();g_nativeHudNoDepth.Reset();g_nativeHudDevice.Reset();
+    g_nativeHudProjectionReader.reset();g_nativeHudInputReader.reset();g_nativeHudInputContext.Reset();
+    for(auto& depth:g_nativeHudDepth)depth={};
+    g_nativeHudBinding={};g_nativeHudPipeline={};g_nativeHudReplaying=false;g_nativeHudFault=0;
     g_fgCameraWrites.reset(); // resource identities expire; device reset cannot buy a new sample allowance
     g_fgSceneSafety.reset();
     for (auto& cache : g_fgCaptureCache) cache.resetOwned();

@@ -115,6 +115,21 @@ void caseTokens() {
               "K1.h an instruction splits into the operands the walker expects, a negated one included");
     }
     {
+        const OperandParseOptions allow{true, 8};
+        const std::vector<uint32_t> relative = {0x04208e46u,1,0x0010000au,5};
+        const std::vector<uint32_t> offset = {0x06208e46u,1,302,0x0010003au,6};
+        check(operandLength(relative,0,relative.size(),allow)==4 &&
+              operandLength(offset,0,offset.size(),allow)==5,
+              "K1.relative-opt-in only measures direct TEMP CB rows");
+        bool strict = false;
+        try { operandLength(offset,0,offset.size()); } catch (const std::exception&) { strict = true; }
+        check(strict,"K1.relative-default stays strict despite opt-in form");
+        auto unsafe = offset; unsafe.back()=8;
+        bool refused = false;
+        try { operandLength(unsafe,0,unsafe.size(),allow); } catch (const std::exception&) { refused = true; }
+        check(refused,"K1.relative-opt-in rejects undeclared TEMP");
+    }
+    {
         check(shapeOf(kLdStructured) && shapeOf(kLdStructured)->operands == 4 && shapeOf(kMovc) && shapeOf(kMovc)->operands == 4 && !shapeOf(75), "K1.i the opcodes the clone accepts, and sqrt (75) not among them");
         unsigned known = 0;
         for (const auto& s : kShapes) known += s.opcode < 256 ? 1u : 0u;

@@ -11,10 +11,12 @@ namespace edvr {
 namespace {
 using Lookup = uintptr_t (__fastcall*)(uintptr_t,uintptr_t);
 alignas(8) std::atomic<ObjectRecordWriterProbe*> observer{nullptr};
+std::atomic<const NativeHudWriterObserver*> nativeObserver{nullptr};
+alignas(8) std::atomic<uintptr_t> observerGate{0};
 std::atomic<Lookup> original{nullptr};
 std::atomic<uint32_t> observersInFlight{0};
-static_assert(sizeof(observer)==8 && decltype(observer)::is_always_lock_free,
-              "The x64 relay reads the aligned atomic pointer directly.");
+static_assert(sizeof(observerGate)==8 && decltype(observerGate)::is_always_lock_free,
+              "The x64 relay reads the aligned atomic gate directly.");
 
 struct Observing {
     Observing(){observersInFlight.fetch_add(1,std::memory_order_seq_cst);}
@@ -28,14 +30,20 @@ struct Observing {
 __declspec(noinline) uintptr_t __fastcall lookupObserved(uintptr_t dictionary,uintptr_t key) {
     ObjectRecordWriterProbe::Pending pending{};
     ObjectRecordWriterProbe* started=nullptr;
+    const NativeHudWriterObserver* nativeStarted=nullptr;
+    uint64_t nativeSerial=0;
     {
         Observing guard;
         started=observer.load(std::memory_order_seq_cst);
-        if(started) {
+        nativeStarted=nativeObserver.load(std::memory_order_seq_cst);
+        if(started || nativeStarted) {
             const uintptr_t caller=reinterpret_cast<uintptr_t>(_ReturnAddress());
             CONTEXT context{};
             RtlCaptureContext(&context);
-            pending=started->beginLookup(caller,dictionary,key,context);
+            if(started) pending=started->beginLookup(caller,dictionary,key,context);
+            uintptr_t record=0;
+            if(nativeStarted && ObjectRecordWriterProbe::nativeHudLookupRecord(caller,context,record))
+                nativeSerial=nativeStarted->begin(dictionary,key,record);
         }
     }
     const auto forward=original.load(std::memory_order_acquire);
@@ -44,6 +52,11 @@ __declspec(noinline) uintptr_t __fastcall lookupObserved(uintptr_t dictionary,ui
         Observing guard;
         auto* current=observer.load(std::memory_order_seq_cst);
         if(current==started)current->completeLookup(pending,entry);
+    }
+    if(nativeSerial) {
+        Observing guard;
+        if(nativeObserver.load(std::memory_order_seq_cst)==nativeStarted)
+            nativeStarted->complete(nativeSerial,entry);
     }
     return entry;
 }
@@ -136,21 +149,18 @@ bool objectRecordWriterHookMatches(uintptr_t target) noexcept {
     return state && state->target==target && matchesBytes(state);
 }
 
-const char* attachObjectRecordWriterHook(ObjectRecordWriterProbe* probe) noexcept {
-    if(!probe)return "install_failed";
+namespace {
+const char* ensureHook(uintptr_t target) noexcept {
     try {
-        std::lock_guard<std::mutex> lock(installMutex);
-        auto* active=observer.load(std::memory_order_seq_cst);
-        if(active && active!=probe)return "observer_busy";
         auto* state=publishedState.load(std::memory_order_acquire);
         if(!state) {
             state=new HookState;
-            state->target=reinterpret_cast<uintptr_t>(probe->targetAddress());
+            state->target=target;
             if(!state->target){delete state;return "identity_mismatch";}
             state->relay.bytes=allocateRelay(state->target);
             state->relay.forward=&original;
             if(!state->relay.bytes){delete state;return "relay_allocation_failed";}
-            buildRelay(state->relay.bytes,&observer,reinterpret_cast<void*>(&lookupObserved));
+            buildRelay(state->relay.bytes,&observerGate,reinterpret_cast<void*>(&lookupObserved));
             if(!state->hook.install(reinterpret_cast<void*>(state->target),state->relay.bytes,nullptr,
                                     "record-writer-lookup",&prepareRelay,&state->relay)) {
                 original.store(nullptr,std::memory_order_release);
@@ -161,15 +171,52 @@ const char* attachObjectRecordWriterHook(ObjectRecordWriterProbe* probe) noexcep
             // Process lifetime storage: do not free a trampoline which an
             // inactive call may already be executing. Captures only gate it.
         }
-        if(!matchesBytes(state))return "opcode_mismatch";
-        observer.store(probe,std::memory_order_seq_cst);
+        if(state->target!=target || !matchesBytes(state))return "opcode_mismatch";
         return "installed";
     } catch(...) {return "install_failed";}
 }
 
+} // namespace
+
+const char* attachObjectRecordWriterHook(ObjectRecordWriterProbe* probe) noexcept {
+    if(!probe)return "install_failed";
+    std::lock_guard<std::mutex> lock(installMutex);
+    auto* active=observer.load(std::memory_order_seq_cst);
+    if(active && active!=probe)return "observer_busy";
+    const char* result=ensureHook(reinterpret_cast<uintptr_t>(probe->targetAddress()));
+    if(std::strcmp(result,"installed")==0) {
+        observer.store(probe,std::memory_order_seq_cst);
+        observerGate.store(1,std::memory_order_seq_cst);
+    }
+    return result;
+}
+
+const char* attachNativeHudWriterObserver(const NativeHudWriterObserver* candidate) noexcept {
+    if(!candidate || !candidate->begin || !candidate->complete)return "install_failed";
+    std::lock_guard<std::mutex> lock(installMutex);
+    auto* active=nativeObserver.load(std::memory_order_seq_cst);
+    if(active && active!=candidate)return "observer_busy";
+    const char* result=ensureHook(reinterpret_cast<uintptr_t>(ObjectRecordWriterProbe::nativeHudTargetAddress()));
+    if(std::strcmp(result,"installed")==0) {
+        nativeObserver.store(candidate,std::memory_order_seq_cst);
+        observerGate.store(1,std::memory_order_seq_cst);
+    }
+    return result;
+}
+
+void detachNativeHudWriterObserver(const NativeHudWriterObserver* candidate) noexcept {
+    std::lock_guard<std::mutex> lock(installMutex);
+    auto* expected=candidate;
+    if(!nativeObserver.compare_exchange_strong(expected,nullptr,std::memory_order_seq_cst))return;
+    observerGate.store(observer.load(std::memory_order_seq_cst)?1:0,std::memory_order_seq_cst);
+    while(observersInFlight.load(std::memory_order_seq_cst))SwitchToThread();
+}
+
 void detachObjectRecordWriterHook(ObjectRecordWriterProbe* probe) noexcept {
+    std::lock_guard<std::mutex> lock(installMutex);
     auto* expected=probe;
     if(!observer.compare_exchange_strong(expected,nullptr,std::memory_order_seq_cst))return;
+    observerGate.store(nativeObserver.load(std::memory_order_seq_cst)?1:0,std::memory_order_seq_cst);
     while(observersInFlight.load(std::memory_order_seq_cst))SwitchToThread();
 }
 

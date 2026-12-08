@@ -13,6 +13,18 @@ void check(bool condition, const char* label) {
 int main() {
     using namespace edvr;
     using namespace edvr::fg_interop;
+    check(unsigned(FrameGenerationPlane::Color) == 0 && unsigned(FrameGenerationPlane::UiMultiply) == 4 &&
+        frameGenerationRequiredPlanes == 7 && allPlanes == 511,
+        "optional phase roles preserve original role values and core required mask");
+    check(frameGenerationNativeHudPlanes(2) == 127 && frameGenerationNativeHudPlanes(3) == 511 &&
+        !frameGenerationNativeHudPlanes(1) && !frameGenerationNativeHudPlanes(4),
+        "native HUD masks require explicit paired phases only at 2x and 3x");
+    for (auto role : {FrameGenerationPlane::UiPhase1ColorTransmittance, FrameGenerationPlane::UiPhase1Multiply,
+            FrameGenerationPlane::UiPhase2ColorTransmittance, FrameGenerationPlane::UiPhase2Multiply}) {
+        check(format(role, DXGI_FORMAT_R8G8B8A8_UNORM) && format(role, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+            !format(role, DXGI_FORMAT_R8G8B8A8_TYPELESS),
+            "native phase HUD roles accept stored UI formats and reject typeless");
+    }
     FrameGenerationInterop off;
     FrameGenerationInteropInit disabled;
     // Poison values prove OFF returns before querying any COM interface.
@@ -107,6 +119,17 @@ int main() {
         !tx.paired(100, 5, frameGenerationRequiredPlanes), "one-eye UI is neither complete nor implicitly empty");
     tx.captured[1] |= ui;
     check(tx.paired(100, 5, frameGenerationRequiredPlanes | ui), "explicit paired final UI plane is immutable with same batch");
+    for (unsigned multiplier : {2u, 3u}) {
+        const auto mask = frameGenerationNativeHudPlanes(multiplier);
+        tx.captured[0] = tx.captured[1] = mask;
+        check(tx.paired(100, 5, mask), "all native phase pairs publish under exact explicit mask");
+        tx.captured[1] &= ~frameGenerationPlaneBit(FrameGenerationPlane::UiPhase1Multiply);
+        check(!tx.paired(100, 5, mask) && !tx.paired(100, 5, 31),
+            "missing neutral phase multiply is not implicitly empty or legacy");
+        check(!tx.accepts(100, 5, 0, FrameGenerationPlane::UiPhase1ColorTransmittance) &&
+            !tx.accepts(101, 5, 1, FrameGenerationPlane::UiPhase1Multiply),
+            "native phase snapshots reject duplicate and stale transaction captures");
+    }
     std::printf("%s FG interop CPU policy checks=%u failures=%u live_gpu_calls=0 driver_loads=0\n",
         failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

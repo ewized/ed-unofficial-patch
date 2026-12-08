@@ -123,6 +123,22 @@ bool ObjectRecordWriterProbe::validateExecutableLocked() noexcept {
     return validateExecutableBaseLocked(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
 }
 
+void* ObjectRecordWriterProbe::nativeHudTargetAddress() noexcept {
+    ObjectRecordWriterProbe validation;
+    if (!validation.validateExecutableLocked()) return nullptr;
+    return validation.targetAddress();
+}
+
+bool ObjectRecordWriterProbe::nativeHudLookupRecord(uintptr_t returnAddress,
+    const CONTEXT& captured, uintptr_t& record) noexcept {
+    const uintptr_t rva = gameRva(0x434FDA9u);
+    if (!rva || returnAddress != reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + rva) return false;
+    CONTEXT caller{};
+    if (!unwindCaller(returnAddress, captured, caller) || !caller.Rbx) return false;
+    record = uintptr_t(caller.Rbx);
+    return true;
+}
+
 bool ObjectRecordWriterProbe::arm(uint32_t meshFrame) noexcept {
     active_.store(false,std::memory_order_release);detachObjectRecordWriterHook(this);
     {

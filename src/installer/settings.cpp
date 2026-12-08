@@ -24,7 +24,7 @@ namespace {
 
 // The installer edits a profile. Only the game can confirm its driver mode.
 bool profileRequiresReflex(bool flat, const std::string& text) {
-    return !flat && nativeFgSelection(iniValue(text, "fix.frame_generation", "off")).enabled();
+    return !flat && nativeFgSelection(iniValue(text, "fix.nvidia_frame_generation", "off")).enabled();
 }
 
 constexpr wchar_t kPresetPrefix[] = L"preset-";

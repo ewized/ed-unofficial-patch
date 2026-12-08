@@ -598,13 +598,29 @@ std::string squeeze(const std::string& s) {
     }
     return t;
 }
-// The squeezed text of the function whose definition starts at `head` (first occurrence), up to its closing brace at column 0.
+// The squeezed definition at `head`, bounded by matching braces even for indented methods.
 std::string functionBody(const std::string& src, const char* head) {
-    const size_t at = src.find(head);
+    const std::string text = squeeze(src);
+    const size_t at = text.find(squeeze(head));
     if (at == std::string::npos) return {};
-    size_t end = src.find("\n}\n", at);
-    if (end == std::string::npos) end = src.size();
-    return squeeze(src.substr(at, end - at + 2));
+    const size_t open = text.find('{', at), declaration = text.find(';', at);
+    if (open == std::string::npos || (declaration != std::string::npos && declaration < open)) return {};
+    size_t depth = 0;
+    char quote = 0;
+    for (size_t i = open; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < text.size()) ++i;
+            else if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}' && --depth == 0) {
+            return text.substr(at, i - at + 1);
+        }
+    }
+    return {};
 }
 bool has(const std::string& s, const char* piece) { return s.find(squeeze(piece)) != std::string::npos; }
 size_t countOf(const std::string& s, const std::string& needle) {
@@ -819,10 +835,55 @@ void pins() {
 
     // P6: the eye-run diagnostic records the new pair too: its watch list and its surface capture name the Disable-GUI-effects vertex shader beside the stock one
     // (a run on such a rig otherwise misses the panels and the shader bytes). Behaviour is held by tools\eye_draw_snapshot_test; this keeps the two names together.
-    const std::string snap = squeeze(readFile("src\\d3d11\\eye_draw_snapshot.h"));
-    check(has(snap, "case kHolo: case kHoloGuiFxOff: case kHud:") && has(snap, "if (vs==kHolo || vs==kHoloGuiFxOff || vs==kSprite") &&
-              has(snap, "(vs==kHolo || vs==kHoloGuiFxOff)?holoSurfaceSlot(ps)"),
+    const std::string snap = readFile("src\\d3d11\\eye_draw_snapshot.h");
+    const std::string watchedHud = functionBody(snap, "static bool watchedHud(uint64_t vs) {");
+    const std::string watches = functionBody(snap, "static bool watches(uint64_t vs) {");
+    const std::string capture = functionBody(snap, "void capture(ID3D11DeviceContext* ctx, uint32_t frame, uint32_t ordinal,");
+    const auto snapshotPlaces = [](const std::string& hud, const std::string& dispatch, const std::string& body) {
+        const auto member = [&hud](const char* name) {
+            const std::string comparison = std::string("vs==") + name;
+            return has(hud, (comparison + "||").c_str()) || has(hud, (comparison + ";").c_str());
+        };
+        return member("kHolo") && member("kHoloGuiFxOff") && member("kHud") &&
+               has(dispatch, "if (watchedHud(vs)) return true;") &&
+               has(body, "if (vs==kHolo || vs==kHoloGuiFxOff || vs==kSprite || vs==kPanel || vs==kScreen || vs==kVscreen) {") &&
+               has(body, "d.texture=captureSurface(ctx,dev.Get(),frame,") &&
+               has(body, "(vs==kHolo || vs==kHoloGuiFxOff)?holoSurfaceSlot(ps):vs==kPanel?1:0,"
+                         "vs==kVscreen,spriteSource?kSpriteTextureBytes:0);");
+    };
+    check(snapshotPlaces(watchedHud, watches, capture),
           "P6: the eye-run snapshot watches and captures the Disable-GUI-effects holo vertex shader beside the stock one");
+    {
+        for (const char* membership : {"vs==kHolo ||", "vs==kHoloGuiFxOff ||", "vs==kHud ||"}) {
+            check(!snapshotPlaces(edited(watchedHud, membership, ""), watches, capture),
+                  (std::string("P6 membership control: deleting ") + membership + " from watchedHud fails the pin").c_str());
+        }
+        check(!snapshotPlaces(watchedHud, edited(watches, "if (watchedHud(vs)) return true;", ""), capture),
+              "P6 dispatch control: deleting watches' delegation to watchedHud fails the pin");
+        for (const char* membership : {"vs==kHolo ||", "vs==kHoloGuiFxOff ||"}) {
+            check(!snapshotPlaces(watchedHud, watches, edited(capture, membership, "")),
+                  (std::string("P6 surface gate control: deleting ") + membership + " from the capture branch fails the pin").c_str());
+        }
+        for (const char* selector : {"(vs==kHolo || vs==kHoloGuiFxOff)?", "holoSurfaceSlot(ps)",
+                                     "vs==kPanel?1:0", "vs==kVscreen,spriteSource?kSpriteTextureBytes:0"}) {
+            check(!snapshotPlaces(watchedHud, watches, edited(capture, selector, "")),
+                  (std::string("P6 surface mode control: deleting ") + selector + " fails the pin").c_str());
+        }
+        check(!snapshotPlaces(watchedHud, watches, edited(capture, "d.texture=captureSurface(ctx,dev.Get(),frame,", "")),
+              "P6 surface call control: deleting the surface capture call fails the pin");
+        const std::string scoped = R"(
+    static bool watchedHud(uint64_t vs) {
+        if (vs) { const char* braces = "} \" {"; const char brace = '}'; /* } */ }
+        return vs==kHolo;
+    }
+    static bool watches(uint64_t vs) { return vs==kHoloGuiFxOff || vs==kHud; }
+)";
+        const std::string isolated = functionBody(scoped, "static bool watchedHud(uint64_t vs) {");
+        check(has(isolated, "return vs==kHolo;") && !has(isolated, "vs==kHoloGuiFxOff") && !has(isolated, "vs==kHud") &&
+                  functionBody("static bool watchedHud(uint64_t vs);\nvoid next() {}", "static bool watchedHud(").empty() &&
+                  functionBody("static bool watchedHud(uint64_t vs) {", "static bool watchedHud(").empty(),
+              "P6 scope control: nested braces and quoted braces stay inside the method; adjacent methods, declarations and unterminated bodies cannot supply evidence");
+    }
 
     // P7: the kept pair is a pair the layer can never take. Its vertex shader is the one ui depth's BUILT-IN exclusion list holds (kNullPsMesh, the list's first entry whenever it
     // is configured), the layer's family code asks that list for every post-tonemap draw, and the census's kept table names that same vertex shader with the dumped pixel shader.

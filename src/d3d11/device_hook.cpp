@@ -92,6 +92,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "scheduler_stack_probe.h"
 #include "temporal_pass.h"   // temporalPassArmEyeDump: the eye dump key's job
 #include "flat_runtime.h"
+#include "native_hud_constants.h"
 #include "flat_hdr_crumbs.h"   // the flat HDR route's crash-safe breadcrumbs: the real Present's pair
 #include "format_support_log.h"   // the device capability log: the two hooks' reports and its closing tick
 #include "flat_temporal.h"   // flat profile discovery at owned Present
@@ -345,8 +346,8 @@ struct State {
     std::wstring shaderDumpDir;
     std::atomic<bool> shaderDumpDirMade{false};
     std::atomic<uint32_t> flatShaderCaptureAttempted{0};
-    // Experimental flat producer probe: shader creation precedes the manual
-    // capture. Keep bounded bytes, then write only the measured writer hashes.
+    // Shared original bytecode for the flat probe and native VR HUD. Creation
+    // precedes capture or live FG enable; retain at most 2048 blobs / 16 MiB.
     std::mutex flatProbeShaderMutex;
     std::map<std::pair<char, uint64_t>, std::vector<uint8_t>> flatProbeShaders;
     size_t flatProbeShaderBytes = 0;
@@ -711,7 +712,7 @@ void captureFlatShader(char stage, uint64_t hash, const void* bytecode, SIZE_T l
                     unsigned(result.error));
 }
 void rememberFlatProbeShader(char stage, uint64_t hash, const void* bytecode, SIZE_T len) {
-    if (!runtimeScopeIncludesFlat() || !bytecode || !len) return;
+    if (!flatProbeShaderRetain(runtimeScopeIncludesFlat(),runtimeScopeIncludesVr(),stage) || !bytecode || !len) return;
     auto& s = *g_state;
     std::lock_guard<std::mutex> lock(s.flatProbeShaderMutex);
     const auto key = std::make_pair(stage, hash);
@@ -1158,6 +1159,11 @@ HRESULT STDMETHODCALLTYPE hookedDevCreate(ID3D11Device* self, const void* first,
             noteDeviceCreateFailure(Slot, hr, first, second, FirstIsResource);
         } else if constexpr (Slot == kDevCreateBuffer) {
             const auto* desc=static_cast<const D3D11_BUFFER_DESC*>(first);
+            if(out && *out && native_hud_constants::observing()) {
+                const auto* initial=static_cast<const D3D11_SUBRESOURCE_DATA*>(second);
+                native_hud_constants::observeCreateBuffer(static_cast<ID3D11Buffer*>(*out),desc,
+                    initial?initial->pSysMem:nullptr,!g_flatComputeInternal);
+            }
             if(out && *out)engineVelocityBufferCreated(static_cast<ID3D11Buffer*>(*out),desc);
             // A destroyed buffer's address can be reused by a fresh one; a watched planet-patch buffer would otherwise
             // inherit that buffer's stale shadow. Guarded like the Map/Unmap tees (celestial_motion.h): with nothing
@@ -1892,7 +1898,7 @@ void updateNativeFrameGeneration(ID3D11Device* device, ID3D11DeviceContext* cont
     if (appliedStamp.load(std::memory_order_acquire) == stamp && !nativeFgAutoRequested()) return;
     if (!renderBoundaryValidateOwner(device, context, true)) return;
     if (appliedStamp.load(std::memory_order_relaxed) != stamp) {
-        const auto choice = vr ? nativeFgSelection(cfg.getString("fix.frame_generation", "off")) : NativeFgSelection{};
+        const auto choice = vr ? nativeFgSelection(cfg.getString("fix.nvidia_frame_generation", "off")) : NativeFgSelection{};
         if (stamp != ((uint64_t(cfg.generation()) << 1) | uint64_t(runtimeVrProfile()))) return;
         if (choice.automatic) nativeFgSetAutoMode();
         else nativeFgSetRequestedMultiplier(choice.multiplier);
