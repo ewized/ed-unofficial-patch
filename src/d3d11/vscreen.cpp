@@ -38,6 +38,7 @@
 #include "billboard_fix.h"
 #include "binding_shadow.h"
 #include "flat_issue_epoch.h"
+#include "flat_query_cut.h"
 #include "panel_curve.h"
 #include "screen_motion.h"
 #include "weapon_motion.h"
@@ -3379,11 +3380,16 @@ void STDMETHODCALLTYPE hookedSetPredication(ID3D11DeviceContext* self, ID3D11Pre
 void STDMETHODCALLTYPE hookedOMSetDepthStencilState(ID3D11DeviceContext* self, ID3D11DepthStencilState* state, UINT ref) {
     if (g_flatComputeInternal) {
         g_state->realOMSetDepthStencilState(self, state, ref);
-        if (!foreignContext(self)) flatOmNoteDepthState(state);
+        // The shadow does not move during internal work; forget the cached depth state rather than stamping the game's generation.
+        if (!foreignContext(self)) flatOmForgetDepthState();
         return;
     }
     if (!foreignContext(self)) {
         if (flatIssueEpochNoteDepthState(state)) flatIssueEpochBumpDepth();
+        if (bindShadowsSkipped(g_aaOffDraw.load(std::memory_order_relaxed), engineVelocityLiveNow()))
+            g_shadowsSkipped.store(true, std::memory_order_relaxed);
+        else
+            bindingSet(BindSlot::DepthStencil, state);
         flatOmNoteDepthState(state);
     }
     g_state->realOMSetDepthStencilState(self, state, ref);
@@ -4247,6 +4253,20 @@ __declspec(noinline) void blendProbeOfferDraw(ID3D11DeviceContext* self, DrawVer
     info.engineSubstituted = engineVelocityDrawSubstituted();
     BlendReplayArgs a{self, kind, count, instances, &args};
     blendProbeDraw(self, info, &blendReplay, &a);
+}
+// The blend probe in the flat profile (blend_probe.h; TEMPORARY): one owner-context draw of a collecting flat capture, from the flat
+// branch of a direct thunk, before the flat runtime's scope binds anything, so in every anti-aliasing mode. The re-issue is the VR
+// probe's (blendReplay). ED-UP's own draws (g_flatComputeInternal) are not the game's and are not offered. NOINLINE: the flat branch
+// pays only its one relaxed load for it.
+__declspec(noinline) void flatBlendProbeOffer(ID3D11DeviceContext* self, char kind, UINT count, UINT instances, const DrawArgs& args) {
+    if (g_flatComputeInternal) return;
+    BlendDrawInfo info;
+    info.kind = kind;
+    info.count = count;
+    info.instances = instances;
+    info.gameFrame = g_state->frameNo;
+    BlendReplayArgs a{self, kind, count, instances, &args};
+    blendProbeFlatDraw(self, info, &blendReplay, &a);
 }
 
 // the crisp-HUD half of fix.ui_quality's tonemap re-issue (ui_layer.h): the game's admitted tonemap
@@ -5230,6 +5250,7 @@ void STDMETHODCALLTYPE hookedDrawIndexedInstancedIndirect(
     ID3D11DeviceContext* self, ID3D11Buffer* args, UINT off) {
     mapRunBeforeIndirectDraw(self);
     if (runtimeFlatProfile()) {
+        if (self == g_state->ownerCtx && !g_flatComputeInternal && blendProbeWantsDraws()) blendProbeNoteIndirect();   // TEMPORARY (blend_probe.h): the game's, counted, not re-issuable
         if (self == g_state->ownerCtx && flatTemporalCapturing()) flatTemporalDraw(self, 0, 0);
         FlatRuntimeDrawScope flatDraw(self, 0, 'Z');
         if (flatDraw.needsActualDraw()) flatDraw.beginActualDraw(args, off);
@@ -5272,6 +5293,7 @@ void STDMETHODCALLTYPE hookedDrawInstancedIndirect(ID3D11DeviceContext* self,
                                                    ID3D11Buffer* args, UINT off) {
     mapRunBeforeIndirectDraw(self);
     if (runtimeFlatProfile()) {
+        if (self == g_state->ownerCtx && !g_flatComputeInternal && blendProbeWantsDraws()) blendProbeNoteIndirect();   // TEMPORARY (blend_probe.h): the game's, counted, not re-issuable
         if (self == g_state->ownerCtx && flatTemporalCapturing()) flatTemporalDraw(self, 0, 0);
         FlatRuntimeDrawScope flatDraw(self, 0, 'Y');
         if (flatDraw.needsActualDraw()) flatDraw.beginActualDraw(args, off);
@@ -5683,6 +5705,7 @@ void STDMETHODCALLTYPE hookedDraw(ID3D11DeviceContext* self, UINT count, UINT st
     if (runtimeFlatProfile()) {
         const bool stationSkip = flatStationSkipsDraw(self);
         bool hideSkip = false;
+        const bool blendProbing = self == g_state->ownerCtx && blendProbeWantsDraws();   // TEMPORARY (blend_probe.h): one relaxed load per draw
         // Planet patch motion (celestial_motion.h): the flat profile's capture of a colour-pass patch draw, before the game's own issue.
         if (self == g_state->ownerCtx && celestialMotionLive() && bindingShaderHash(BindSlot::Vs) == kCelestialPatchVs) celestialMotionNoteDraw(self);
         // TEMPORARY (cockpit_glass_probe.h): the canopy draw's state, before anything substitutes a binding; one load while off.
@@ -5696,8 +5719,10 @@ void STDMETHODCALLTYPE hookedDraw(ID3D11DeviceContext* self, UINT count, UINT st
             args.base = static_cast<int32_t>(start);
             flatCensusDraw(self, 'D', count, 1, args);
             hideSkip = flatCensusSkipsDraw(self, 'D', count);
+            if (blendProbing) flatBlendProbeOffer(self, 'D', count, 1, args);   // TEMPORARY: before the flat runtime's scope, every AA mode
         }
         FlatRuntimeDrawScope flatDraw(self, 1, 'D', count, 0, static_cast<int32_t>(start));
+        flatDraw.fgHudlessDraw = g_state->realDraw;   // XeSS-FG's HUD-less picture is issued through the real Draw (flat_runtime.h)
         if (flatDraw.needsActualDraw()) flatDraw.beginActualDraw();
         FlatStationSunGate sun(self, flatDraw, stationSkip, hideSkip);   // built 2026-10-21: only a skipped sun draw is changed (no real call, or a masked one)
         bool drew = false;
@@ -5709,6 +5734,7 @@ void STDMETHODCALLTYPE hookedDraw(ID3D11DeviceContext* self, UINT count, UINT st
                 drew = true;
             }
         }
+        if (blendProbing) blendProbeFlatAfterDraw(self);   // TEMPORARY (blend_probe.h): the centre pixel after the game's issue
         sun.restore();
         if (flatDraw.needsActualDraw()) flatDraw.endActualDraw();
         // visual.cockpit_glass = legacy (cockpit_glass.h): over the game's ice or condensation canopy draw, the legacy dirt, drawn again with EDVR's overlay; one relaxed load otherwise
@@ -5805,6 +5831,7 @@ void STDMETHODCALLTYPE hookedDrawIndexed(ID3D11DeviceContext* self, UINT count,
     if (runtimeFlatProfile()) {
         const bool stationSkip = flatStationSkipsDraw(self);
         bool hideSkip = false;
+        const bool blendProbing = self == g_state->ownerCtx && blendProbeWantsDraws();   // TEMPORARY (blend_probe.h): one relaxed load per draw
         if (self == g_state->ownerCtx && celestialMotionLive() && bindingShaderHash(BindSlot::Vs) == kCelestialPatchVs) celestialMotionNoteDraw(self);
         if (cockpitGlassLegacyLive() && self == g_state->ownerCtx) cockpitGlassBeforeDraw(self); if (cockpitGlassProbeLive() && self == g_state->ownerCtx) cockpitGlassProbeDraw(self, 'I', count, 1);   // TEMPORARY (cockpit_glass_probe.h)
         ++g_state->thunkHits[kHitDrawIndexed];
@@ -5815,6 +5842,7 @@ void STDMETHODCALLTYPE hookedDrawIndexed(ID3D11DeviceContext* self, UINT count,
             args.base = baseVertex;
             flatCensusDraw(self, 'I', count, 1, args);
             hideSkip = flatCensusSkipsDraw(self, 'I', count);
+            if (blendProbing) flatBlendProbeOffer(self, 'I', count, 1, args);   // TEMPORARY: before the flat runtime's scope, every AA mode
         }
         FlatRuntimeDrawScope flatDraw(self, 1, 'I', count, startIndex, baseVertex);
         if (flatDraw.needsActualDraw()) flatDraw.beginActualDraw();
@@ -5829,6 +5857,7 @@ void STDMETHODCALLTYPE hookedDrawIndexed(ID3D11DeviceContext* self, UINT count,
                 drew = true;
             }
         }
+        if (blendProbing) blendProbeFlatAfterDraw(self);   // TEMPORARY (blend_probe.h): the centre pixel after the game's issue
         sun.restore();
         if (flatDraw.needsActualDraw()) flatDraw.endActualDraw();
         if (!stationSkip && !hideSkip && cockpitGlassLegacyLive() && self == g_state->ownerCtx && cockpitGlassOverlayBegin(self, drew)) { g_state->realDrawIndexed(self, count, startIndex, baseVertex); cockpitGlassOverlayEnd(self); }
@@ -5916,6 +5945,7 @@ void STDMETHODCALLTYPE hookedDrawInstanced(ID3D11DeviceContext* self, UINT perIn
     if (runtimeFlatProfile()) {
         const bool stationSkip = flatStationSkipsDraw(self);
         bool hideSkip = false;
+        const bool blendProbing = self == g_state->ownerCtx && blendProbeWantsDraws();   // TEMPORARY (blend_probe.h): one relaxed load per draw
         if (self == g_state->ownerCtx && celestialMotionLive() && bindingShaderHash(BindSlot::Vs) == kCelestialPatchVs) celestialMotionNoteDraw(self);
         if (cockpitGlassLegacyLive() && self == g_state->ownerCtx) cockpitGlassBeforeDraw(self); if (cockpitGlassProbeLive() && self == g_state->ownerCtx) cockpitGlassProbeDraw(self, 'N', perInstance, instances);   // TEMPORARY (cockpit_glass_probe.h)
         if (self == g_state->ownerCtx && flatTemporalCapturing())
@@ -5926,9 +5956,11 @@ void STDMETHODCALLTYPE hookedDrawInstanced(ID3D11DeviceContext* self, UINT perIn
             args.startInstance = startInstance;
             flatCensusDraw(self, 'N', perInstance, instances, args);
             hideSkip = flatCensusSkipsDraw(self, 'N', perInstance);
+            if (blendProbing) flatBlendProbeOffer(self, 'N', perInstance, instances, args);   // TEMPORARY: before the flat runtime's scope, every AA mode
         }
         FlatRuntimeDrawScope flatDraw(self, instances, 'N', perInstance, 0,
                                       static_cast<int32_t>(startVertex), startInstance);
+        flatDraw.fgHudlessDraw = g_state->realDraw;   // as in hookedDraw: for one instance from instance 0, a Draw is the same draw
         if (flatDraw.needsActualDraw()) flatDraw.beginActualDraw();
         FlatStationSunGate sun(self, flatDraw, stationSkip, hideSkip);
         bool drew = false;
@@ -5940,6 +5972,7 @@ void STDMETHODCALLTYPE hookedDrawInstanced(ID3D11DeviceContext* self, UINT perIn
                 drew = true;
             }
         }
+        if (blendProbing) blendProbeFlatAfterDraw(self);   // TEMPORARY (blend_probe.h): the centre pixel after the game's issue
         sun.restore();
         if (flatDraw.needsActualDraw()) flatDraw.endActualDraw(drew && !stationSkip && !hideSkip);
         if (!stationSkip && !hideSkip && cockpitGlassLegacyLive() && self == g_state->ownerCtx && cockpitGlassOverlayBegin(self, drew)) { g_state->realDrawInstanced(self, perInstance, instances, startVertex, startInstance); cockpitGlassOverlayEnd(self); }
@@ -6019,6 +6052,7 @@ void STDMETHODCALLTYPE hookedDrawIndexedInstanced(ID3D11DeviceContext* self,
     if (runtimeFlatProfile()) {
         const bool stationSkip = flatStationSkipsDraw(self);
         bool hideSkip = false;
+        const bool blendProbing = self == g_state->ownerCtx && blendProbeWantsDraws();   // TEMPORARY (blend_probe.h): one relaxed load per draw
         if (self == g_state->ownerCtx && celestialMotionLive() && bindingShaderHash(BindSlot::Vs) == kCelestialPatchVs) celestialMotionNoteDraw(self);
         if (cockpitGlassLegacyLive() && self == g_state->ownerCtx) cockpitGlassBeforeDraw(self); if (cockpitGlassProbeLive() && self == g_state->ownerCtx) cockpitGlassProbeDraw(self, 'X', perInstance, instances);   // TEMPORARY (cockpit_glass_probe.h)
         if (self == g_state->ownerCtx && flatTemporalCapturing())
@@ -6030,6 +6064,7 @@ void STDMETHODCALLTYPE hookedDrawIndexedInstanced(ID3D11DeviceContext* self,
             args.startInstance = startInstance;
             flatCensusDraw(self, 'X', perInstance, instances, args);
             hideSkip = flatCensusSkipsDraw(self, 'X', perInstance);
+            if (blendProbing) flatBlendProbeOffer(self, 'X', perInstance, instances, args);   // TEMPORARY: before the flat runtime's scope, every AA mode
         }
         FlatRuntimeDrawScope flatDraw(self, instances, 'X', perInstance, startIndex,
                                       baseVertex, startInstance);
@@ -6045,6 +6080,7 @@ void STDMETHODCALLTYPE hookedDrawIndexedInstanced(ID3D11DeviceContext* self,
                 drew = true;
             }
         }
+        if (blendProbing) blendProbeFlatAfterDraw(self);   // TEMPORARY (blend_probe.h): the centre pixel after the game's issue
         sun.restore();
         if (flatDraw.needsActualDraw()) flatDraw.endActualDraw();
         if (!stationSkip && !hideSkip && cockpitGlassLegacyLive() && self == g_state->ownerCtx && cockpitGlassOverlayBegin(self, drew)) { g_state->realDrawIndexedInstanced(self, perInstance, instances, startIndex, baseVertex, startInstance); cockpitGlassOverlayEnd(self); }
@@ -7082,6 +7118,7 @@ void vScreenFrameBoundary() {
         !bindShadowsSkipped(g_aaOffDraw.load(std::memory_order_relaxed), engineVelocityLiveNow())) {
         bindingInvalidate(BindSlot::VsSrv33);
         bindingInvalidate(BindSlot::Blend);
+        bindingInvalidate(BindSlot::DepthStencil);
         g_shadowsSkipped.store(false, std::memory_order_relaxed);
     }
     // The quad probe's readback: a capture taken a few frames ago is decoded
@@ -7126,7 +7163,9 @@ void vScreenFrameBoundary() {
             vscreenFootprintFrameBoundary(g_state->ownerCtx, onFoot);
         });
         tkScreenMotion.run([&] { screenMotionFrameBoundary(g_state->ownerCtx); });
-        tkEngineVelocity.run([&] { engineVelocityFrameBoundary(g_state->ownerCtx); });
+        // presentFrameBoundary() already called engineVelocityNotePresentFrame() with the upcoming frame, so pass
+        // clockAlreadyAdvanced=true so flat marker-plane eviction evaluates against the frame whose draws just ran.
+        tkEngineVelocity.run([&] { engineVelocityFrameBoundary(g_state->ownerCtx, /*clockAlreadyAdvanced=*/true); });
         // Planet patch motion's stamp and 5 s census line (celestial_motion.h): the stamp pairs each eye's frames, and the pass's
         // consumer for a frame has run by the time this does, as every consumer of the frame's draws has.
         tkCelestialMotion.run([&] { celestialMotionFrameBoundary(); });
@@ -8155,6 +8194,7 @@ void installVScreenFixes(ID3D11Device* device, HookMode mode) {
     const bool issueHooks = depthHook && gsHook && hsHook && dsHook && predicateHook && cb1Hook &&
         copy1Hook && update1Hook && discardResourceHook && discardViewHook && swapHook;
     if (!issueHooks) flatIssueEpochFreeze();
+    if (!depthHook) flatQueryCut().fallBack(FlatQuery::DepthState);
     Log::get().note("flat geometry issue reuse hooks: prefix=%zu depth=%u gs=%u hs=%u ds=%u predicate=%u vs-cb1=%u copy1=%u update1=%u discard-resource=%u discard-view=%u swap=%u frozen=%u",
                     s.hook.executablePrefix(), depthHook ? 1u : 0u, gsHook ? 1u : 0u, hsHook ? 1u : 0u, dsHook ? 1u : 0u,
                     predicateHook ? 1u : 0u, cb1Hook ? 1u : 0u, copy1Hook ? 1u : 0u, update1Hook ? 1u : 0u,

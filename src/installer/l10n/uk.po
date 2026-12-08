@@ -13,7 +13,7 @@ msgstr ""
 "X-Crowdin-File: /src/installer/l10n/launcher.pot\n"
 "X-Crowdin-File-ID: 8\n"
 "Language-Team: Ukrainian\n"
-"PO-Revision-Date: 2026-12-02 23:07\n"
+"PO-Revision-Date: 2026-12-07 17:59\n"
 
 msgid "Setup"
 msgstr ""
@@ -758,5 +758,11 @@ msgid "%s is running on the host. This Wine/Proton session could not verify Open
 msgstr ""
 
 msgid "The Wine/Proton OpenXR bridge is configured. Access to its Linux runtime could not be verified."
+msgstr ""
+
+msgid "Open settings folder"
+msgstr ""
+
+msgid "Could not open the settings folder. You can open this path in your file manager:"
 msgstr ""
 

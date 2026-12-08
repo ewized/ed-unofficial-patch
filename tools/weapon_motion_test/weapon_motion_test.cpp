@@ -411,10 +411,10 @@ int main(int argc,char** argv){
   check(matched>2000,"refused-frame warming supplies real matched GPU history");
  }
  {
-  ComPtr<ID3D11PixelShader> gpuMarkers[3][2];
+  ComPtr<ID3D11PixelShader> gpuMarkers[3][6];
   auto rangedCb=buffer(nullptr,1024,D3D11_BIND_CONSTANT_BUFFER);
   ComPtr<ID3D11DeviceContext1> rangedContext;ctx.As(&rangedContext);
-  for(unsigned slot=0;slot<3;++slot)for(unsigned writer=1;writer<=2;++writer) {
+  for(unsigned slot=0;slot<3;++slot)for(unsigned writer=1;writer<=6;++writer) {
    const std::string source="float4 main(float4 p:SV_Position,uint primitive:SV_PrimitiveID):SV_Target{return float4(-"+
        std::to_string(slot*2+3)+",p.z,float(primitive),"+std::to_string(writer)+");}";
    auto code=compile(source.c_str(),"ps_5_0");hr(dev->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gpuMarkers[slot][writer-1]));

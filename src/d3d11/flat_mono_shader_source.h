@@ -544,11 +544,11 @@ void prep(uint3 id:SV_DispatchThreadID) {
             valid=all(isfinite(motion)) && all(abs(motion)<=65504) &&
                   all(prev>=0) && all(prev<=1) && isfinite(expected) && expected>=0 && expected<=1;
             if(!valid)cls=kClassRange;
-            // Only where nothing else would have checked the vector: a stale slot (kind 3) and a kind-0 pixel inside the
-            // vehicle volume have their camera term confirmed against last frame's depth below, which an off-screen
-            // previous position cannot be, so theirs is never kept (a cockpit surface riding the ship has a camera vector
-            // hundreds of pixels long that easily points off the screen).
-            offscreenOnly=!valid && sane && kind!=3 && !(kind==0 && vehicleState!=0);
+            // The strip a turn brings into view keeps its camera vector for frame generation. A pixel inside the vehicle volume is left
+            // out: a cockpit surface riding the vehicle has a camera vector hundreds of pixels long that easily points off the screen. A
+            // stale slot (static geometry: its camera term is its true motion) keeps it only under debug.w bit 7 (128), set where a
+            // cockpit surface is ruled out: the vehicle frame is in play, or the player is on foot.
+            offscreenOnly=!valid && sane && vehicleState==0 && (kind!=3 || (debug.w&128)!=0);
             // A stale slot under the steady-detail rule (kind 3): the camera term stands only if last frame's depth confirms it. A pixel
             // the check refuses stays a stale-slot pixel (cls kClassStale, refused): the census counts it as stale-refused.
             if((debug.w&2)!=0)expected*=foregroundDepth.x;

@@ -2865,6 +2865,7 @@ int main(int argc, char** argv) {
         for (int t = 0; t < 8; ++t) {
             threads.emplace_back([&, t] {
                 uint64_t x = 88172645463325252ull + static_cast<uint64_t>(t);
+                uint32_t iter = 0;
                 while (!stop.load(std::memory_order_relaxed)) {
                     x ^= x << 13;
                     x ^= x >> 7;
@@ -2876,17 +2877,29 @@ int main(int argc, char** argv) {
                     uint32_t flags = 0;
                     char got[64];
                     if (cache.find(node, 3, &cls, &flags, got)) {
-                        hits.fetch_add(1);
-                        if (std::strcmp(got, want) != 0) bad.fetch_add(1);
+                        hits.fetch_add(1, std::memory_order_relaxed);
+                        if (std::strcmp(got, want) != 0) bad.fetch_add(1, std::memory_order_relaxed);
                     } else {
                         cache.put(node, 3, se::NameClass::kOther, 0, want);
                     }
+                    if ((++iter & 255u) == 0u) std::this_thread::yield();
                 }
             });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        stop.store(true);
+        const auto start = std::chrono::steady_clock::now();
+        const auto minRun = start + std::chrono::milliseconds(150);
+        const auto maxRun = start + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < maxRun &&
+               (std::chrono::steady_clock::now() < minRun || hits.load(std::memory_order_relaxed) < 64)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        stop.store(true, std::memory_order_relaxed);
         for (auto& th : threads) th.join();
+        if (bad.load() != 0 || hits.load() == 0) {
+            std::printf("  node cache threads counters: bad=%llu hits=%llu\n",
+                        static_cast<unsigned long long>(bad.load()),
+                        static_cast<unsigned long long>(hits.load()));
+        }
         check(bad.load() == 0 && hits.load() > 0, "v14.31 node cache, threads: eight threads inserting and reading never see a torn or foreign name");
     }
     {
@@ -2906,8 +2919,11 @@ int main(int argc, char** argv) {
         for (int t = 0; t < 2; ++t) {
             threads.emplace_back([&, t] {
                 const char* mine = t == 0 ? nameA : nameB;
+                uint32_t iter = 0;
                 while (!stop.load(std::memory_order_relaxed)) {
                     if (cache.put(node, 3, se::NameClass::kOther, 0, mine)) puts.fetch_add(1, std::memory_order_relaxed);
+                    // Yield periodically so oversubscribed CI runners do not starve readers behind two writers holding kBusy.
+                    if ((++iter & 63u) == 0u) std::this_thread::yield();
                 }
             });
         }
@@ -2930,10 +2946,26 @@ int main(int argc, char** argv) {
                 }
             });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(600));
-        stop.store(true);
+        const auto start = std::chrono::steady_clock::now();
+        const auto minRun = start + std::chrono::milliseconds(150);
+        const auto maxRun = start + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < maxRun &&
+               (std::chrono::steady_clock::now() < minRun ||
+                hits.load(std::memory_order_relaxed) < 64 ||
+                puts.load(std::memory_order_relaxed) < 64)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        stop.store(true, std::memory_order_relaxed);
         for (auto& th : threads) th.join();
-        check(torn.load() == 0 && hits.load() > 0 && puts.load() > 0, "node cache seqlock, threads: two writers rewriting one node and four readers never see a name that mixes the two");
+        if (torn.load() != 0 || hits.load() == 0 || puts.load() == 0) {
+            std::printf("  node cache seqlock counters: torn=%llu hits=%llu misses=%llu puts=%llu\n",
+                        static_cast<unsigned long long>(torn.load()),
+                        static_cast<unsigned long long>(hits.load()),
+                        static_cast<unsigned long long>(misses.load()),
+                        static_cast<unsigned long long>(puts.load()));
+        }
+        check(torn.load() == 0, "node cache seqlock, threads: two writers rewriting one node and four readers never see a name that mixes the two");
+        check(hits.load() > 0 && puts.load() > 0, "node cache seqlock, threads: concurrent readers and writers both make progress");
         // after the writers stop the entry is whole and readable
         se::NameClass cls = se::NameClass::kNone;
         uint32_t flags = 0;

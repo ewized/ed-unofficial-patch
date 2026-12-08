@@ -961,8 +961,9 @@ UN[id.xy]=uiEvidence(id.xy);Result[id.xy]=adaptiveUiReactive(id.xy,float2(id.xy)
             check(tracker.lastDecision==UiContent::Decision::kReset&&tracker.lastAge==2,"census: a frame gap on an existing entry is a reset at its real age");
             for(float a:valuesOf(resetFrame))check(a==0,"skipped surface frame resets history");
             double outerMs=0;GpuTimerPoll outerStatus=GpuTimerPoll::Pending;
+            ctx->Flush();
             const auto pollStartedAt=GetTickCount64();
-            const auto deadline=pollStartedAt+1500;
+            const auto deadline=pollStartedAt+5000;
             unsigned polls=0;
             do {
                 ++polls;

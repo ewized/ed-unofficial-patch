@@ -855,7 +855,9 @@ python tools\compile_cache.py --prune --keep thunks.obj --keep weapon_ui_getter_
     "src\d3d11\gpu_census.cpp" "src\d3d11\gpu_pass_profile.cpp" "src\d3d11\blend_probe.cpp" ^
     "src\d3d11\d3d11_proxy.cpp" "src\d3d11\device_hook.cpp" ^
     "src\d3d11\format_support_log.cpp" ^
+    "src\d3d11\dxgi_vendor_fix_hook.cpp" ^
     "src\d3d11\game_vram_hook.cpp" ^
+    "src\d3d11\native_resolution.cpp" ^
     "src\d3d11\graphics_bridge.cpp" ^
     "src\d3d11\render_boundary.cpp" ^
     "src\d3d11\exposure_fix.cpp" "src\d3d11\vscreen.cpp" ^
@@ -1907,6 +1909,42 @@ if not exist "%OBJ%\gamevram" mkdir "%OBJ%\gamevram"
 if errorlevel 1 ( echo [edup] ERROR: game_vram_test build failed & exit /b 1 )
 "%OBJ%\gamevram\game_vram_test.exe" --dry-run || exit /b 1
 "%OBJ%\gamevram\game_vram_test.exe" --self-test "%ROOT%" || exit /b 1
+exit /b 0
+
+:rig_native_resolution_test
+echo [edup] === native_resolution_test.exe ===
+REM Build gate for the flat game's native resolution (src\common\native_resolution.h): the decision for each profile
+REM and awareness Windows reports. It links nothing of the DLLs.
+if not exist "%OBJ%\nativeres" mkdir "%OBJ%\nativeres"
+%CC% /nologo /O2 /MT /std:c++17 /EHsc /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+    /D_CRT_SECURE_NO_WARNINGS /I"src\common" ^
+    /Fo"%OBJ%\nativeres"\ /Fe"%OBJ%\nativeres\native_resolution_test.exe" ^
+    "tools\native_resolution_test\native_resolution_test.cpp" ^
+    /link /INCREMENTAL:NO
+if errorlevel 1 ( echo [edup] ERROR: native_resolution_test build failed & exit /b 1 )
+"%OBJ%\nativeres\native_resolution_test.exe" --self-test "%ROOT%" || exit /b 1
+exit /b 0
+
+:rig_dxgi_vendor_fix_test
+echo [edup] === dxgi_vendor_fix_test.exe ===
+REM Build gate for the Wine/Proton DXVK AMD vendor unspoof workaround (src\common\dxgi_vendor_fix.h,
+REM src\d3d11\dxgi_vendor_fix_hook.cpp, advanced.amd_vendor_fix): pure spoof detection and unspoof
+REM helpers, real COM vtable patching of IDXGIAdapter/1/2/4 GetDesc/GetDesc1/GetDesc2/GetDesc3 with
+REM shared-vtable AMD vs NVIDIA discrimination, partial-interface and tear-off QI safety, slot-8
+REM stacking order under game_vram_hook preserving _ReturnAddress(), and host/profile/config gates.
+if not exist "%OBJ%\dxgivendor" mkdir "%OBJ%\dxgivendor"
+%CC% /nologo /O2 /MT /std:c++17 /EHsc /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+    /D_CRT_SECURE_NO_WARNINGS /I"src\common" ^
+    /Fo"%OBJ%\dxgivendor"\ /Fe"%OBJ%\dxgivendor\dxgi_vendor_fix_test.exe" ^
+    "tools\dxgi_vendor_fix_test\dxgi_vendor_fix_test.cpp" ^
+    "src\d3d11\dxgi_vendor_fix_hook.cpp" ^
+    "src\common\vtable_hook.cpp" "src\common\guard.cpp" ^
+    "src\common\log.cpp" "src\common\config.cpp" ^
+    "src\common\proxy.cpp" ^
+    /link /INCREMENTAL:NO kernel32.lib user32.lib version.lib
+if errorlevel 1 ( echo [edup] ERROR: dxgi_vendor_fix_test build failed & exit /b 1 )
+"%OBJ%\dxgivendor\dxgi_vendor_fix_test.exe" --dry-run || exit /b 1
+"%OBJ%\dxgivendor\dxgi_vendor_fix_test.exe" --self-test || exit /b 1
 exit /b 0
 
 :rig_skin_ledger_test
@@ -3302,6 +3340,31 @@ if not exist "%OBJ%\blendprobe" mkdir "%OBJ%\blendprobe"
     /link /INCREMENTAL:NO
 if errorlevel 1 ( echo [edup] ERROR: blend probe test build failed & exit /b 1 )
 "%OBJ%\blendprobe\blend_probe_test.exe" --self-test || exit /b 1
+exit /b 0
+
+:rig_xess_fg_debug_test
+REM XeSS-FG debug view (2026-11-28, advanced.xess_fg_debug_view): the pure logic of src\d3d11\xess_fg_debug_view.h -- the values, the
+REM three debug features each turns on, what a Present sends across a context made again, a fallback and off, the log line -- and a scan of its
+REM wiring in xess_fg.cpp and device_hook.cpp. No D3D12, no SDK here.
+if not exist "%OBJ%\xessfgdebug" mkdir "%OBJ%\xessfgdebug"
+%CC% /nologo /O2 /MT /std:c++17 /EHsc /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+    /D_CRT_SECURE_NO_WARNINGS /Fo"%OBJ%\xessfgdebug\\" ^
+    /Fe"%OBJ%\xessfgdebug\xess_fg_debug_test.exe" "tools\xess_fg_debug_test\xess_fg_debug_test.cpp" ^
+    /link /INCREMENTAL:NO
+if errorlevel 1 ( echo [edup] ERROR: XeSS-FG debug view test build failed & exit /b 1 )
+"%OBJ%\xessfgdebug\xess_fg_debug_test.exe" --self-test || exit /b 1
+exit /b 0
+
+:rig_xess_fg_hud_motion_test
+REM XeSS-FG's cockpit HUD, held or followed (src\d3d11\xess_fg_hud_motion.h): the camera's and the ship's basis, the view turn in the ship,
+REM and the HOLD or FOLLOW tracker. No D3D, no SDK here.
+if not exist "%OBJ%\xessfghudmotion" mkdir "%OBJ%\xessfghudmotion"
+%CC% /nologo /O2 /MT /std:c++17 /EHsc /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+    /D_CRT_SECURE_NO_WARNINGS /Fo"%OBJ%\xessfghudmotion\\" ^
+    /Fe"%OBJ%\xessfghudmotion\xess_fg_hud_motion_test.exe" "tools\xess_fg_hud_motion_test\xess_fg_hud_motion_test.cpp" ^
+    /link /INCREMENTAL:NO
+if errorlevel 1 ( echo [edup] ERROR: XeSS-FG HUD motion test build failed & exit /b 1 )
+"%OBJ%\xessfghudmotion\xess_fg_hud_motion_test.exe" --self-test || exit /b 1
 exit /b 0
 
 :rig_onfoot_recorder

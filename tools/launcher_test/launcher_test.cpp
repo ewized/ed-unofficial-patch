@@ -2226,6 +2226,46 @@ std::wstring copyOfSystemDll(const std::wstring& dest) {
     return dest;
 }
 
+void testSettingsFolder() {
+    section("Settings folder for the selected install");
+    const std::wstring base = P(g_scratch, L"settings-folder");
+    GameInstall game;
+    game.dir = P(base, L"Elite");
+    game.source = L"Steam";
+    const std::wstring mirror = P(base, L"EDUP\\Elite-steam");
+    const std::wstring legacy = P(base, L"EDVR\\Elite-steam");
+    check(createDirectories(game.dir), "the fixture has a game directory");
+
+    check(settingsFolderFor(game.dir, mirror, "flat", true).empty() && !exists(mirror),
+          "an install without settings has no folder to open and no folder is created");
+    check(writeAll(P(legacy, L"edvr.ini"), "[upscaling]\nmethod = off\n"),
+          "the fixture has unmigrated VR settings");
+    check(settingsFolderFor(game.dir, mirror, "flat", true) == legacy,
+          "flat can open the old mirror holding its inherited VR settings");
+    check(writeAll(P(game.dir, L"edvr-flat.ini"), "[upscaling]\nmethod = off\n"),
+          "the fixture has unmigrated flat settings");
+    check(settingsFolderFor(game.dir, mirror, "flat", true) == game.dir,
+          "flat opens the game directory when it holds the settings flat reads first");
+
+    check(createDirectories(mirror), "the fixture has the current mirror");
+    check(settingsFolderFor(game.dir, mirror, "flat", true) == mirror,
+          "the current mirror takes precedence over both legacy locations");
+    check(settingsFolderFor(L"", mirror, "flat", true).empty(),
+          "there is no folder to open without a selected install");
+
+    AppArgs isolated;
+    isolated.dataRoot = P(base, L"custom\\EDUP");
+    const std::wstring isolatedMirror = P(base, L"custom\\EDUP\\Elite-steam");
+    check(writeAll(P(base, L"custom\\EDVR\\Elite-steam\\edvr-flat.ini"), "[upscaling]\nmethod = off\n"),
+          "the custom root has a sibling legacy mirror");
+    const std::wstring resolvedMirror = mirrorDirFor(game, launcherMirrorRoot(isolated));
+    check(settingsFolderFor(game.dir, resolvedMirror, "flat", false).empty() && !exists(isolatedMirror),
+          "a missing custom mirror does not open a legacy location or create a folder");
+    check(createDirectories(isolatedMirror), "the fixture has an isolated mirror");
+    check(settingsFolderFor(game.dir, resolvedMirror, "flat", false) == isolatedMirror,
+          "the selected install opens its own mirror inside the custom data root");
+}
+
 void testCore() {
     section("core");
     const LauncherRoots real = launcherRoots(L"");
@@ -3503,11 +3543,19 @@ void testSession() {
     const Rel a = loadRel("relA"), b = loadRel("relB"), schema3 = loadRel("relSchema4", false);
 
     // Wine accepting an address does not establish that Steam handled it.
+    // Inject a deterministic NeverStarted watcher so session handoff checks do not race
+    // real CreateToolhelp32Snapshot process enumeration under parallel CI rigs (#320).
+    const auto neverStartedWatch = [](const WatchNames&, const WatchTiming&, const std::atomic<bool>*,
+                                      const std::function<void(WatchEvent)>&) {
+        return WatchOutcome{WatchOutcome::Kind::NeverStarted, false};
+    };
     for (bool accepted : {true, false}) {
         const std::wstring base = fresh(accepted ? "sess-steam-proton-handoff" : "sess-steam-proton-failed");
         ScriptedHttp http;
         Ui ui;
-        LauncherSession session(envFor(&ui, &http, base, true, P(base, L"self.exe")));
+        SessionEnv env = envFor(&ui, &http, base, true, P(base, L"self.exe"));
+        env.watchGame = neverStartedWatch;
+        LauncherSession session(std::move(env));
         session.setCloseAfterStart(true);
         const std::wstring live = settingsPathFor(base, "vr");
         const char* selected = "[fix]\nsun_glare = vivid\n";
@@ -3535,12 +3583,14 @@ void testSession() {
               "Steam receives the VR request with the chosen preset applied while ED-UP is still open");
         if (accepted) {
             check(contains(session.playLine(), "Proton is waiting") &&
-                      ui.pump([&]() { return !session.playing(); }, 2000) &&
+                      ui.pump([&]() { return !session.playing(); }) &&
                       ui.closed == 0 && !session.gameStarted() && contains(session.playLine(), "Steam did not start Elite"),
-                  "a request accepted by the shell without a game leaves ED-UP open and explains the fallback");
+                  "a request accepted by the shell without a game leaves ED-UP open and explains the fallback: " + session.playLine());
             const std::wstring flat = settingsPathFor(base, "flat");
             Ui headless;
-            LauncherSession flatSession(envFor(&headless, &http, base, true, P(base, L"self.exe")));
+            SessionEnv flatEnv = envFor(&headless, &http, base, true, P(base, L"self.exe"));
+            flatEnv.watchGame = neverStartedWatch;
+            LauncherSession flatSession(std::move(flatEnv));
             GameInstall game;
             game.dir = base;
             game.source = L"Steam";
@@ -3553,7 +3603,7 @@ void testSession() {
             beginHeadlessPlay(flatSession, game, false, ops, missing, timing);
             check(flatAtHandoff,
                   "headless Flat uses Default when it would otherwise inherit the active VR preset");
-            check(headless.pump([&]() { return !flatSession.playing(); }, 2000) &&
+            check(headless.pump([&]() { return !flatSession.playing(); }) &&
                       headless.closed == 0 && !flatSession.gameStarted(),
                   "an accepted headless Steam request still waits for Elite to start");
         } else {
@@ -3578,7 +3628,9 @@ void testSession() {
               "seed VR INI with a stale default.ini and no active preset");
         ScriptedHttp http;
         Ui headless;
-        LauncherSession flatSession(envFor(&headless, &http, base, true, P(base, L"self.exe")));
+        SessionEnv flatEnv = envFor(&headless, &http, base, true, P(base, L"self.exe"));
+        flatEnv.watchGame = neverStartedWatch;
+        LauncherSession flatSession(std::move(flatEnv));
         GameInstall game;
         game.dir = base;
         game.source = L"Steam";
@@ -3594,7 +3646,7 @@ void testSession() {
         beginHeadlessPlay(flatSession, game, false, ops, missing, timing);
         check(flatAtHandoff && !fileExists(flat),
               "headless Flat leaves edup-flat.ini absent when no named VR preset is active");
-        check(headless.pump([&]() { return !flatSession.playing(); }, 2000),
+        check(headless.pump([&]() { return !flatSession.playing(); }),
               "headless Flat test completes cleanly");
     }
 
@@ -3705,7 +3757,7 @@ void testSession() {
         observed = &session;
         session.start();
         session.setIncludeReleaseCandidates(true);
-        check(ui.pump([&]() { return session.checkState() == CheckState::Available; }, 2000) &&
+        check(ui.pump([&]() { return session.checkState() == CheckState::Available; }) &&
                   session.check().tag == "v1.1.0" && !stableOfferOnRc,
               "a stable check still in flight cannot offer a release on the RC channel");
         resetPayloadFiles();
@@ -3767,7 +3819,7 @@ void testSession() {
             std::lock_guard<std::mutex> lock(startupMutex);
             if (startupPayload) ui.post(std::move(startupPayload));
         }
-        check(ui.pump([&]() { return session.payloadState() == PayloadState::None; }, 2000),
+        check(ui.pump([&]() { return session.payloadState() == PayloadState::None; }),
               "abandoning the download still lets the startup scan finish");
         resetPayloadFiles();
     }
@@ -9280,6 +9332,7 @@ int main(int argc, char** argv) {
     testPayload();
     testHttp();
     testCore();
+    testSettingsFolder();
     testInstanceHandoff();
     testRegister();
     testSelfUpdate();
