@@ -262,7 +262,7 @@ inline unsigned runCpu() {
     contract = depthFacts(); contract.knownVs94SavedDenominator = true;
     refuses(check,vs,ps,contract,"per-instance constant denominator");
     contract.vs94DenominatorConstantPerPrimitive = true;
-    contract.verifiedVsHash = 0x94d5c556dfd6d705ull;
+    contract.verifiedVsHash = edvr::kHoloContactE;
     refuses(check,vs,ps,contract,"identity mismatch"); // never infer a recipe from W1 or a label
     const auto depthPs = compile(check,"float main(float4 p:SV_Position):SV_Depth{return p.z;}","ps_5_0");
     refuses(check,vs,depthPs,depthFacts(),"PS-authored depth");
@@ -416,7 +416,7 @@ inline unsigned runCpu() {
     bool sawTrig=false;
     for(size_t at=2;at<trigProgram.size();at+=dc::instructionLength(trigProgram,at))sawTrig=sawTrig || (trigProgram[at]&2047u)==77;
     check(sawTrig,"native HUD cases: compiled trigonometric toy contains actual SINCOS");
-    auto spoofed=facts();spoofed.verifiedVsHash=0xF8D8A92E96419901ull;
+    auto spoofed=facts();spoofed.verifiedVsHash=edvr::kHoloIconCore;
     refuses(check,trigVs,ps,spoofed,"unsupported opcode 77");
     check(!hud::detail::exactIconCore(trigVs.data(),trigVs.size(),spoofed.verifiedVsHash),
           "native HUD cases: a claimed icon hash cannot admit another shader");

@@ -1,4 +1,5 @@
 #pragma once
+#include "holo_families.h"
 
 // Restricted VS/PS SM5 pair for re-rasterizing the
 // original HUD material in a phase projection. No runtime hook or Off route.
@@ -76,7 +77,7 @@ struct Pair {
     uint32_t vsCb = ~0u, psCb = ~0u, varying = ~0u;
     uint32_t psDepthSrv = ~0u, psCbRows = 0;
     uint32_t psStencilSrv = ~0u;
-    uint64_t metricRecipeHash = 0; // 94D5... only when the pinned recipe is applied
+    uint64_t metricRecipeHash = 0; // original vertex shader hash when the pinned recipe is applied
 };
 
 namespace detail {
@@ -447,19 +448,18 @@ inline void returns(const Shader& s) {
 // Identity metadata only: no game bytecode or decompiled program is embedded.
 // Caller supplies its existing shader-cache/fnv1a64 result. Full retail checksum
 // validation stays in parseContainer; no second hash implementation lives here.
-constexpr uint64_t kVs94RecipeHash = 0x94d5c556dfd6d705ull;
 inline bool exactVs94(const void* data, size_t size, uint64_t verifiedHash) {
-    if (!data || size != 8424 || verifiedHash != kVs94RecipeHash) return false;
-    const BYTE retail[16] = {0x7c,0x6c,0x43,0x55,0x6d,0x1d,0xa6,0xe0,0xbd,0xd6,0x2c,0xc2,0x37,0x36,0x2f,0xed};
+    if (!data || size != 8424 || verifiedHash != kHoloContactE) return false;
+    const BYTE retail[16] = {0x85,0x43,0x5f,0xdb,0x7f,0x33,0xc0,0x68,0x2c,0xba,0x15,0x21,0xa6,0x41,0x01,0x52};
     return std::memcmp(static_cast<const BYTE*>(data) + 4, retail, sizeof(retail)) == 0;
 }
 inline bool exactIconCore(const void* data,size_t size,uint64_t verifiedHash) {
-    if(!data || size!=1760 || verifiedHash!=0xF8D8A92E96419901ull)return false;
+    if(!data || size!=1760 || verifiedHash!=kHoloIconCore)return false;
     const BYTE retail[16]={0x6b,0x9b,0xa1,0x1f,0x63,0x6d,0x51,0xe9,0xb4,0x66,0xbd,0xce,0x0f,0x3a,0x69,0xab};
     return std::memcmp(static_cast<const BYTE*>(data)+4,retail,sizeof(retail))==0;
 }
 inline bool exactRadarRange(const void* data,size_t size,uint64_t verifiedHash) {
-    if(!data || size!=1240 || verifiedHash!=0xB932058F26B76691ull)return false;
+    if(!data || size!=1240 || verifiedHash!=kHoloContactD)return false;
     const BYTE retail[16]={0x70,0x50,0x4b,0x05,0xc5,0x34,0x8a,0xa7,0x48,0x7f,0x79,0xba,0xea,0xc6,0x21,0xd6};
     return std::memcmp(static_cast<const BYTE*>(data)+4,retail,sizeof(retail))==0;
 }
@@ -785,7 +785,7 @@ inline bool patchPair(const void* vs, size_t vsSize, const void* ps, size_t psSi
         Pair candidate;
         candidate.vsCb = detail::freeCb(v); candidate.psCb = detail::freeCb(p); candidate.varying = varying;
         candidate.psCbRows = contract.manualStencil ? 4u : contract.manualDepth ? 3u : 2u;
-        candidate.metricRecipeHash = contract.knownVs94SavedDenominator ? detail::kVs94RecipeHash : 0;
+        candidate.metricRecipeHash = contract.knownVs94SavedDenominator ? kHoloContactE : 0;
         if (contract.manualDepth) candidate.psDepthSrv = detail::freeSrv(p);
         if (contract.manualStencil) candidate.psStencilSrv = detail::freeSrv(p, candidate.psDepthSrv);
         candidate.vs = detail::rebuild(v, candidate.vsCb, varying, contract, candidate.psDepthSrv, candidate.psStencilSrv);

@@ -1878,7 +1878,7 @@ void benchMaps(Rig& r) {
 
 static void testFgCameraProbeCpu() {
     using namespace edvr::ui_fg_camera_probe;
-    static_assert(kViewByteOffset == 3728 && kClipByteOffset == 4320, "owner float/constant units");
+    static_assert(kViewByteOffset == 3712 && kClipByteOffset == 4304, "337337 owner float/constant units");
     float scene[1096]{};
     auto* view = scene + kViewFloatOffset;
     auto* clip = scene + kClipConstantOffset * 4;
@@ -1901,9 +1901,9 @@ static void testFgCameraProbeCpu() {
     check(cache.read(a, 11).view == Rows::WrongSequence && cache.read(a, 0).view == Rows::WrongSequence,
           "FG camera: stale or unavailable draw sequence does not borrow same-looking rows");
     check(cache.read({a.identity, 256, 4096}, 10).view == Rows::OffsetUnsupported &&
-          cache.read({a.identity, 0, 235}, 10).view == Rows::RangeTooShort &&
-          cache.read({a.identity, 0, 236}, 10).view == Rows::Known &&
-          cache.read({a.identity, 0, 236}, 10).clip == Rows::RangeTooShort,
+          cache.read({a.identity, 0, 234}, 10).view == Rows::RangeTooShort &&
+          cache.read({a.identity, 0, 235}, 10).view == Rows::Known &&
+          cache.read({a.identity, 0, 235}, 10).clip == Rows::RangeTooShort,
           "FG camera: first/count are float4 constants, independent of byte offsets");
     view[0] = 2.f; cache.note(a.identity, scene, sizeof(scene), 10);
     check(cache.read(a, 10).view == Rows::InvalidRows && cache.read(a, 10).clip == Rows::Known,

@@ -132,7 +132,7 @@ int main(int argc,char** argv){
  D3D11_RASTERIZER_DESC rs{};rs.FillMode=D3D11_FILL_SOLID;rs.CullMode=D3D11_CULL_NONE;rs.DepthClipEnable=TRUE;ComPtr<ID3D11RasterizerState> raster;hr(dev->CreateRasterizerState(&rs,&raster));ctx->RSSetState(raster.Get());
  const char* source="cbuffer P:register(b1){float mouse,projection,a,b;float clip;float3 pad;} StructuredBuffer<float4> Bones:register(t38);struct O{float4 p:SV_Position;uint2 extra:DATA0;float4 normal:DATA1;};O main(float4 p:POSITION){O o;o.extra=0;o.normal=1;o.p=float4((p.x+mouse+lerp(Bones[0].x,Bones[1].x,p.w))*projection,p.y,clip,p.z);return o;}";
  auto code=compile(source,"vs_5_0"),pc=compile("float4 main():SV_Target{return 1;}","ps_5_0");ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> ps;hr(dev->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&vs));hr(dev->CreatePixelShader(pc->GetBufferPointer(),pc->GetBufferSize(),nullptr,&ps));
- weaponMotionRememberShader(vs.Get(),0x7B0DC42D383F694Cull,code->GetBufferPointer(),code->GetBufferSize());
+ weaponMotionRememberShader(vs.Get(),0xB959D660CFF69FDFull,code->GetBufferPointer(),code->GetBufferSize());
  D3D11_INPUT_ELEMENT_DESC el{"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,1,0,D3D11_INPUT_PER_VERTEX_DATA,0};ComPtr<ID3D11InputLayout> layout;hr(dev->CreateInputLayout(&el,1,code->GetBufferPointer(),code->GetBufferSize(),&layout));
  float vertices[]={-.6f,-.6f,1,0,.6f,-.6f,1,0,.6f,.6f,1.25f,1,-.6f,.6f,1.25f,1};UINT indices[]={0,1,2,0,2,3,0,0,0};
  auto vb=buffer(vertices,sizeof(vertices),D3D11_BIND_VERTEX_BUFFER),ib=buffer(indices,sizeof(indices),D3D11_BIND_INDEX_BUFFER),cb=buffer(nullptr,32,D3D11_BIND_CONSTANT_BUFFER),bones=buffer(nullptr,32,D3D11_BIND_SHADER_RESOURCE,16);

@@ -2,13 +2,13 @@
 
 ## Status
 
-Native VR Reflex supports game build 334925. The engine checks the executable
+Native VR Reflex supports game build 337337. The engine checks the executable
 identity, hook entries, callsites and scheduler protocol before using its frame
 hooks. An unrecognized build leaves Reflex unavailable. The [settings
 menu](settings-menu.md#nvidia-low-latency) documents mode selection and driver
 status. [PR
 271](https://github.com/characterecho-sean/ed-unofficial-patch/pull/271)
-records the Reflex validation and historical software latency measurements.
+records the Reflex headset validation and historical software latency measurements.
 
 ## Reflex frame timing
 

@@ -6,7 +6,11 @@
 #include <cmath>
 
 namespace edvr {
-enum class SceneProjectionSource : uint32_t { None, Legacy198, Clip270 };
+inline constexpr uint32_t kSceneProjectionLegacyRow = 198;
+inline constexpr uint32_t kSceneProjectionClipRow = 269;
+inline constexpr uint32_t kSceneProjectionClipRows = 4;
+
+enum class SceneProjectionSource : uint32_t { None, Legacy198, Clip269 };
 struct SceneProjectionCapture {
     float legacyA = 0, legacyB = 0;
     float clipA = 0, clipB = 0;
@@ -16,17 +20,19 @@ struct SceneProjectionCapture {
 // buffer is being decoded supplies its near plane later at the SR boundary.
 inline SceneProjectionCapture captureSceneProjection(const void* data, uint32_t bytes) noexcept {
     SceneProjectionCapture result;
-    if (!data || bytes < 796u * sizeof(float)) return result;
+    constexpr uint32_t rowBytes = 4 * sizeof(float);
+    if (!data || bytes < (kSceneProjectionLegacyRow + 1) * rowBytes) return result;
     const auto* source = static_cast<const unsigned char*>(data);
-    std::memcpy(&result.legacyA, source + 794u * sizeof(float), sizeof(float));
-    std::memcpy(&result.legacyB, source + 795u * sizeof(float), sizeof(float));
-    if (bytes < 274u * 16u) return result;
+    const auto* legacy = source + kSceneProjectionLegacyRow * rowBytes;
+    std::memcpy(&result.legacyA, legacy + 2 * sizeof(float), sizeof(float));
+    std::memcpy(&result.legacyB, legacy + 3 * sizeof(float), sizeof(float));
+    if (bytes < (kSceneProjectionClipRow + kSceneProjectionClipRows) * rowBytes) return result;
     // Existing draw_record_tag::worldClip and flatJitterForwardColumns own
-    // this layout: clip = x*r270 + y*r271 + z*r272 + r273. Therefore
+    // this layout: clip = x*r269 + y*r270 + z*r271 + r272. Therefore
     // z_clip=A*w_clip+B iff the spatial z column is A times the w column,
     // and B=z.w-A*w.w. This uses this exact write, never a near constant.
     float rows[16];
-    std::memcpy(rows,source+270u*16u,sizeof(rows));
+    std::memcpy(rows,source+kSceneProjectionClipRow*rowBytes,sizeof(rows));
     for (float value:rows) if (!std::isfinite(value)) return result;
     const double x[3]={rows[0],rows[4],rows[8]},y[3]={rows[1],rows[5],rows[9]};
     const double z[3]={rows[2],rows[6],rows[10]},w[3]={rows[3],rows[7],rows[11]};
@@ -52,13 +58,13 @@ inline SceneProjectionSource resolveSceneProjection(const SceneProjectionCapture
     if (temporalSceneProjection(captured.legacyA, captured.legacyB, nearZ, a, b))
         return SceneProjectionSource::Legacy198;
     if (temporalSceneProjection(captured.clipA, captured.clipB, nearZ, a, b))
-        return SceneProjectionSource::Clip270;
+        return SceneProjectionSource::Clip269;
     return SceneProjectionSource::None;
 }
 inline const char* sceneProjectionSourceName(SceneProjectionSource source) noexcept {
     switch (source) {
     case SceneProjectionSource::Legacy198: return "legacy-row-198";
-    case SceneProjectionSource::Clip270: return "clip-rows-270";
+    case SceneProjectionSource::Clip269: return "clip-rows-269";
     default: return "unmeasured";
     }
 }

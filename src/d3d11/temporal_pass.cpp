@@ -6425,14 +6425,14 @@ void temporalPassTick(ID3D11DeviceContext* ctx) {
 }
 
 void temporalPassNoteSceneWrite(const void* res, const void* data, uint32_t bytes) {
-    // The true view matrix lives at float offset 932 of the big scene
+    // The true view matrix lives at float offset 928 (row 232; 932 on build 334925) of the big scene
     // block (measured by the sun-glare fix's two-shot dump: three 3x4
     // rows, rotation plus translation). Every write of every block of
     // that size goes into the ring, stamped with the frame and the order;
     // chooseCameraRows picks the frame's at its first treat. Kept only
     // when the rows are a rotation.
-    if (!detail::g_temporalPassWantedFssChrome || !data || bytes < 944 * 4) return;
-    const float* f = static_cast<const float*>(data) + 932;
+    if (!detail::g_temporalPassWantedFssChrome || !data || bytes < 940 * 4) return;
+    const float* f = static_cast<const float*>(data) + 928;
     const bool rowsValid = temporalRowsAreRotation(f);
     SceneProjectionCapture projection{};
     if (rowsValid) {
@@ -6441,9 +6441,9 @@ void temporalPassNoteSceneWrite(const void* res, const void* data, uint32_t byte
         if (nativeFgRequested()) {
             projection = captureSceneProjection(data, bytes);
         } else {
-            const float* legacy = static_cast<const float*>(data) + 794;
-            projection.legacyA = legacy[0];
-            projection.legacyB = legacy[1];
+            const float* legacy = static_cast<const float*>(data) + 4 * kSceneProjectionLegacyRow;
+            projection.legacyA = legacy[2];
+            projection.legacyB = legacy[3];
         }
     }
     ++g_rowsObservedWrites;
@@ -6596,8 +6596,8 @@ void nativeHudWorldCandidateProbe(unsigned eye,uint64_t vertexShader,
     rows("captured_clip",captured.scene.clip,16);
     rows("expected_fov",tangents,4);
     if(captured.hasRebase) {
-        rows("cb1_241_position",captured.scenePosition,4);
-        rows("cb1_275_rebase",captured.rebase,4);
+        rows("cb1_240_position",captured.scenePosition,4);
+        rows("cb1_274_rebase",captured.rebase,4);
     }
 }
 } // namespace
@@ -6678,8 +6678,9 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
             if(!captured.sceneBuffer || captured.sceneBuffer.Get()!=resource)return;
             D3D11_BUFFER_DESC desc{};captured.sceneBuffer->GetDesc(&desc);
             if(!context1)captured.sceneCount=desc.ByteWidth/16;
+            constexpr UINT clipEnd=kSceneProjectionClipRow+kSceneProjectionClipRows;
             if(!(desc.BindFlags&D3D11_BIND_CONSTANT_BUFFER) || desc.ByteWidth%16 ||
-               captured.sceneCount<274 || uint64_t(captured.sceneFirst)+274>desc.ByteWidth/16)return;
+               captured.sceneCount<clipEnd || uint64_t(captured.sceneFirst)+clipEnd>desc.ByteWidth/16)return;
             native_hud_constants::Revision revision{};
             const bool revisionKnown=native_hud_constants::revision(ctx,captured.sceneBuffer.Get(),revision);
             const uint32_t rtvGeneration=bindingGeneration(BindSlot::Rtv0);
@@ -6702,8 +6703,10 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
             attempt.configGeneration=source.current.configGeneration;attempt.historyGeneration=source.historyGeneration;
             attempt.rtvGeneration=rtvGeneration;attempt.dsvGeneration=dsvGeneration;attempt.vertexShader=vertexShaderHash;
             attempt.revision=revision;attempt.expected=expected;attempt.viewport=viewport;
-            const bool includeRebase=captured.sceneCount>=276 && uint64_t(captured.sceneFirst)+276<=desc.ByteWidth/16;
-            if(!g_nativeHudCameraReader.read(ctx,1,270,captured,includeRebase) || captured.sceneBuffer!=attempt.buffer ||
+            constexpr UINT rebaseEnd=native_hud_projection::kRebaseRow+1;
+            const bool includeRebase=captured.sceneCount>=rebaseEnd &&
+                uint64_t(captured.sceneFirst)+rebaseEnd<=desc.ByteWidth/16;
+            if(!g_nativeHudCameraReader.read(ctx,1,kSceneProjectionClipRow,captured,includeRebase) || captured.sceneBuffer!=attempt.buffer ||
                captured.sceneFirst!=attempt.first || captured.sceneCount!=attempt.count)return;
             native_hud_constants::Revision after{};
             if(revisionKnown && (!native_hud_constants::revision(ctx,captured.sceneBuffer.Get(),after) ||
@@ -6991,7 +6994,7 @@ void temporalPassFrameBoundary() {
             g_camNoted = true;
             Log::get().note(
                 "temporal aa: the game's camera is being read -- the view "
-                "rows at float 932 of the scene block, the write of the frame that "
+                "rows at float 928 of the scene block, the write of the frame that "
                 "follows last frame's (the block bound at the scene's first draw is "
                 "at VS b%d / PS b%d, -1 = not seen); they are the full view with the "
                 "headset in it, read view->world for the world path.",

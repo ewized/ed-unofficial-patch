@@ -4,11 +4,14 @@
 namespace edvr {
 // Verified from the original material bytecode. Both sample TEXCOORD8
 // through s1, but the unlit variant has one fewer preceding texture.
-constexpr uint64_t kHoloLitPs = 0xA2965EC2931A39C8ull;
+// The 337337 effects archive matches the 334925 lit PS with the b1
+// declaration and shadow-cascade row operands shifted down one row.
+constexpr uint64_t kHoloLitPs = 0x2A24AB58F7A95816ull;
+constexpr uint64_t kHoloLitPs334925 = 0xA2965EC2931A39C8ull;
 constexpr uint64_t kHoloUnlitPs = 0xB4786E0A0B199285ull;
 
 // THE SAME PANELS WITH ELITE'S "DISABLE GUI EFFECTS" ON. The cockpit's side and
-// centre panels are drawn with this pair instead of vs 81216C77F90DEDD6 and
+// centre panels are drawn with this pair instead of vs 9A80F437CC6C9D3C and
 // the two materials above (docs/ui-layer-2026-09-23.md, "2026-10-01: Disable
 // GUI effects"). Disassembled from the dump of 2026-10-01 (D3DDisassemble,
 // tools/dxbc_disasm.py):
@@ -26,8 +29,14 @@ constexpr uint64_t kHoloUnlitPs = 0xB4786E0A0B199285ull;
 // The pair's draw state is the stock pair's (ds=17wZ st=14 bm=7 bl=12,6,1/2,6,1).
 // Nothing here is a depth stand-in: ui_depth's kHoloDepthHlsl reads TEXCOORD4,
 // TEXCOORD7 and TEXCOORD8, which this vertex shader does not write.
-constexpr uint64_t kHoloGuiFxOffVs = 0x1989E6D3B405FDE0ull;
-constexpr uint64_t kHoloGuiFxOffPs = 0xEAB8A1C95A13FFBEull;
+constexpr uint64_t kHoloGuiFxOffVs = 0x85CA0AD783DA26B9ull;
+constexpr uint64_t kHoloGuiFxOffPs = 0x4BFF67D4B566EE0Cull;
+constexpr uint64_t kHoloGuiFxOffVs334925 = 0x1989E6D3B405FDE0ull;
+constexpr uint64_t kHoloGuiFxOffPs334925 = 0xEAB8A1C95A13FFBEull;
+
+constexpr bool holoIsGuiFxOffVs(uint64_t vs) {
+    return vs == kHoloGuiFxOffVs || vs == kHoloGuiFxOffVs334925;
+}
 
 // THE SAME PANELS AT A PLANET'S SURFACE, WITHOUT THE SHADOW STAGE. Field logs
 // show the game drawing the cockpit panels with this pair close to a planet's
@@ -46,7 +55,10 @@ constexpr uint64_t kHoloGuiFxOffPs = 0xEAB8A1C95A13FFBEull;
 //     (holoSurfaceSlot's 1). The shadow atlas is not bound to it at all.
 // What makes the game choose it is not known (a guess: no shadow atlas to bind).
 // No depth stand-in reads its vertex shader's output (no TEXCOORD4/7/8).
-constexpr uint64_t kHoloNoShadowVs = 0x925ACEDA0153AA5Bull;
+// Both 337337 variant VSs match the archive after b1[275] moves to
+// b1[274] and the b1 declaration shrinks. Their cb0 clip rows stay at 4..7.
+constexpr uint64_t kHoloNoShadowVs = 0xF021E50C34D03EA8ull;
+constexpr uint64_t kHoloNoShadowVs334925 = 0x925ACEDA0153AA5Bull;
 constexpr uint64_t kHoloNoShadowPs = 0x738A98ED038E58B7ull;
 
 constexpr unsigned holoSurfaceSlot(uint64_t ps) {

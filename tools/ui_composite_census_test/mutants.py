@@ -73,7 +73,12 @@ def drop(old):
 
 # ---- the anchors: text of the production headers, verbatim (the self-test finds each exactly once) -------------------------
 # ui_layer_math.h
-PRED = "constexpr bool uiVsIsHoloPanel(uint64_t vs) { return vs == kUiVsHolo || vs == kUiVsHoloGuiFxOff || vs == kUiVsHoloNoShadow; }\n"
+PRED = (
+    "constexpr bool uiVsIsHoloPanel(uint64_t vs) {\n"
+    "    return vs == kUiVsHolo || vs == kUiVsHoloGuiFxOff || vs == kUiVsHoloNoShadow ||\n"
+    "           vs == kHoloGuiFxOffVs334925 || vs == kHoloNoShadowVs334925;\n"
+    "}\n"
+)
 HDR_USE = "        out = uiVsIsHoloPanel(f.vs)    ? UiLayerFamily::kHolo\n"
 LDR_USE = "              : uiVsIsHoloPanel(f.vs)  ? UiLayerFamily::kHolo\n"
 KUI = "constexpr uint64_t kUiVsHoloGuiFxOff = kHoloGuiFxOffVs;\n"
@@ -82,11 +87,11 @@ FAMILY_NAME = '        case UiLayerFamily::kHolo: return "cockpit holo panels";\
 HDR_SPRITE = "              : f.vs == kUiVsFlightHud ? UiLayerFamily::kFlightHud\n              : f.vs == kUiVsSprite    ? UiLayerFamily::kSprite\n"
 LDR_LOADER = "              : f.vs == kUiVsLoader    ? UiLayerFamily::kLoader\n"
 NO_SURFACE = "    } else if (f.vs == kUiVsPanel || f.vs == kUiVsLoader) {\n        w = UiFamilyWhy::kNoSurface;\n    }\n"
-SPHERE_PS = "                  (f.ps == 0xEA02FAC2BD6C643Cull || f.ps == 0xE95634B0F61D218Full)))\n"
+SPHERE_PS = "                  (f.ps == 0xF98A4172A82672DDull || f.ps == 0xE6E29EE4A860F7BEull)))\n"
 # holo_material.h
-MAT_VS = "constexpr uint64_t kHoloGuiFxOffVs = 0x1989E6D3B405FDE0ull;\n"
-MAT_PS = "constexpr uint64_t kHoloGuiFxOffPs = 0xEAB8A1C95A13FFBEull;\n"
-MAT_NS_VS = "constexpr uint64_t kHoloNoShadowVs = 0x925ACEDA0153AA5Bull;\n"
+MAT_VS = "constexpr uint64_t kHoloGuiFxOffVs = 0x85CA0AD783DA26B9ull;\n"
+MAT_PS = "constexpr uint64_t kHoloGuiFxOffPs = 0x4BFF67D4B566EE0Cull;\n"
+MAT_NS_VS = "constexpr uint64_t kHoloNoShadowVs = 0xF021E50C34D03EA8ull;\n"
 MAT_NS_PS = "constexpr uint64_t kHoloNoShadowPs = 0x738A98ED038E58B7ull;\n"
 MAT_SLOT = "    return ps == kHoloUnlitPs || ps == kHoloNoShadowPs ? 1u : 2u;\n"
 # ui_scene_composites.h
@@ -112,7 +117,7 @@ PAIR_FMT = '"vs %016llX ps %016llX (%s) %.2f a frame",\n'
 JOIN_SEP = '        if (!first) out += "; ";\n'
 PAIR_RATE = "                      static_cast<double>(p.draws) * perFrame);\n"
 # the kept pair (R9)
-KEPT_ENTRY = '    {0xB018D143700AB803ull, 0x258B95AC99520C1Full, "null-output quad"},\n'
+KEPT_ENTRY = '    {0x96E5335E27592314ull, 0x258B95AC99520C1Full, "null-output quad"},\n'
 KEPT_MATCH = "        if (kUiSceneKeptPairs[i].vs == vs && kUiSceneKeptPairs[i].ps == ps) return static_cast<int>(i);\n"
 KEPT_GATE = "        ++seen;\n        if (family == 0) {\n"
 KEPT_COUNT = "                ++kept;\n                ++keptDraws[k];\n                return;\n"
@@ -150,19 +155,19 @@ MUTANTS = [
       "the HDR branch names the holo panels as the flight HUD", MATH),
     M("hdr-sprite-lost", "R1i", [(HDR_SPRITE, "              : f.vs == kUiVsFlightHud ? UiLayerFamily::kFlightHud\n              : f.vs == kUiVsSprite    ? UiLayerFamily::kHolo\n")],
       "the target sprite is named as a holo panel on the HDR target", MATH),
-    M("layer-constant-off-by-one", "R1b", [(KUI, "constexpr uint64_t kUiVsHoloGuiFxOff = 0x1989E6D3B405FDE1ull;\n")],
+    M("layer-constant-off-by-one", "R1b", [(KUI, "constexpr uint64_t kUiVsHoloGuiFxOff = 0x85CA0AD783DA26B8ull;\n")],
       "the layer's constant is not the disassembled hash", MATH),
     M("family-name-changed", "R1h", [(FAMILY_NAME, '        case UiLayerFamily::kHolo: return "holo panels";\n')],
       "the family is census-named something the reader and the lines do not say", MATH),
-    M("material-vs-typo", "R1b", [(MAT_VS, "constexpr uint64_t kHoloGuiFxOffVs = 0x1989E6D3B405FDE1ull;\n")],
+    M("material-vs-typo", "R1b", [(MAT_VS, "constexpr uint64_t kHoloGuiFxOffVs = 0x85CA0AD783DA26B8ull;\n")],
       "the vertex shader hash in holo_material.h is one bit off: the disassembled shader is not named", MAT),
-    M("material-ps-typo", "R1f", [(MAT_PS, "constexpr uint64_t kHoloGuiFxOffPs = 0xEAB8A1C95A13FFBFull;\n")],
+    M("material-ps-typo", "R1f", [(MAT_PS, "constexpr uint64_t kHoloGuiFxOffPs = 0x4BFF67D4B566EE0Dull;\n")],
       "the pixel shader hash is one bit off: the pair is not the one the dump named", MAT),
     M("holo-vs-noshadow-dropped", "R1j", [(PRED, "constexpr bool uiVsIsHoloPanel(uint64_t vs) { return vs == kUiVsHolo || vs == kUiVsHoloGuiFxOff; }\n")],
       "the predicate names the stock and Disable-GUI-effects vertex shaders but not the planet-surface one: those panels stay in the scene (the 2026-10-31 field defect)", MATH),
-    M("layer-noshadow-constant-off-by-one", "R1j", [(KUI_NS, "constexpr uint64_t kUiVsHoloNoShadow = 0x925ACEDA0153AA5Cull;\n")],
+    M("layer-noshadow-constant-off-by-one", "R1j", [(KUI_NS, "constexpr uint64_t kUiVsHoloNoShadow = 0xF021E50C34D03EA9ull;\n")],
       "the layer's constant for the planet-surface panels is not the disassembled hash", MATH),
-    M("material-noshadow-vs-typo", "R1j", [(MAT_NS_VS, "constexpr uint64_t kHoloNoShadowVs = 0x925ACEDA0153AA5Cull;\n")],
+    M("material-noshadow-vs-typo", "R1j", [(MAT_NS_VS, "constexpr uint64_t kHoloNoShadowVs = 0xF021E50C34D03EA9ull;\n")],
       "the planet-surface vertex shader hash in holo_material.h is one bit off: the disassembled shader is not named", MAT),
     M("material-noshadow-ps-typo", "R1k", [(MAT_NS_PS, "constexpr uint64_t kHoloNoShadowPs = 0x738A98ED038E58B8ull;\n")],
       "the planet-surface pixel shader hash is one bit off: the pair is not the one the dump named", MAT),
@@ -173,7 +178,7 @@ MUTANTS = [
       "the loading screen's composite over a learned surface is named a generic surface: a draw that has nothing to do with the new shader changes", MATH),
     M("no-surface-reason-lost", "R8a", [(NO_SURFACE, "    } else if (f.vs == kUiVsPanel || f.vs == kUiVsLoader) {\n        w = UiFamilyWhy::kOther;\n    }\n")],
       "a composite shader with no learned surface and an unknown pair loses its reason", MATH),
-    M("sphere-second-ps-dropped", "R8a", [(SPHERE_PS, "                  (f.ps == 0xEA02FAC2BD6C643Cull)))\n")],
+    M("sphere-second-ps-dropped", "R8a", [(SPHERE_PS, "                  (f.ps == 0xF98A4172A82672DDull)))\n")],
       "the target sphere's second pixel shader is no longer a hologram of the take", MATH),
     M("effects-off-answers-as-sprite", "R8a", [(HDR_USE, "        out = uiVsIsHoloPanel(f.vs)    ? (f.vs == kUiVsHoloGuiFxOff ? UiLayerFamily::kSprite : UiLayerFamily::kHolo)\n")],
       "the new shader is named, but not as the stock one is", MATH),
@@ -223,9 +228,9 @@ MUTANTS = [
     # ---- R9: the pair the scene keeps on purpose ------------------------------------------------------------------------------------
     M("kept-vs-off-by-one", "R9a", [(KEPT_ENTRY, '    {0xB018D143700AB804ull, 0x258B95AC99520C1Full, "null-output quad"},\n')],
       "the kept table's vertex shader is one bit off: the dumped null-output quad is left, and the reader STOPs on every loading screen again"),
-    M("kept-ps-off-by-one", "R9a", [(KEPT_ENTRY, '    {0xB018D143700AB803ull, 0x258B95AC99520C20ull, "null-output quad"},\n')],
+    M("kept-ps-off-by-one", "R9a", [(KEPT_ENTRY, '    {0x96E5335E27592314ull, 0x258B95AC99520C20ull, "null-output quad"},\n')],
       "the kept table's pixel shader is not the dumped one"),
-    M("kept-name-changed", "R9a", [(KEPT_ENTRY, '    {0xB018D143700AB803ull, 0x258B95AC99520C1Full, "quad"},\n')],
+    M("kept-name-changed", "R9a", [(KEPT_ENTRY, '    {0x96E5335E27592314ull, 0x258B95AC99520C1Full, "quad"},\n')],
       "the kept pair is named something the reader and the doc do not say"),
     M("kept-key-ignores-ps", "R9d", [(KEPT_MATCH, "        if (kUiSceneKeptPairs[i].vs == vs) return static_cast<int>(i);\n")],
       "the vertex shader alone is kept: a real composite drawn with that vertex shader would be hidden"),

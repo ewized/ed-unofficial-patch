@@ -13,7 +13,7 @@ msgstr ""
 "X-Crowdin-File: /src/installer/l10n/launcher.pot\n"
 "X-Crowdin-File-ID: 8\n"
 "Language-Team: German\n"
-"PO-Revision-Date: 2026-12-07 17:59\n"
+"PO-Revision-Date: 2026-12-09 19:46\n"
 
 msgid "Setup"
 msgstr "Einrichtung"
@@ -772,5 +772,14 @@ msgid "Open settings folder"
 msgstr ""
 
 msgid "Could not open the settings folder. You can open this path in your file manager:"
+msgstr ""
+
+msgid "Other product"
+msgstr ""
+
+msgid "looks newer; check which folder your launcher starts"
+msgstr ""
+
+msgid "also sits in Products\\"
 msgstr ""
 

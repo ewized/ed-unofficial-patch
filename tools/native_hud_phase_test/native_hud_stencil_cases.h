@@ -124,8 +124,8 @@ void nativeHudStencilCases(Rig& rig) {
             rows[4]={float(2/(r-l)),0,float(-(r+l)/(r-l)),0};
             rows[5]={0,float(2/(bottom-top)),float(-(bottom+top)/(bottom-top)),0};
             rows[6]={0,0,0,.025f};rows[7]={0,0,1,0};
-            sceneRows[233][0]=sceneRows[234][1]=sceneRows[235][2]=1;
-            for(unsigned row=0;row<4;++row)for(unsigned col=0;col<4;++col)sceneRows[270+row][col]=rows[4+col][row];
+            sceneRows[232][0]=sceneRows[233][1]=sceneRows[234][2]=1;
+            for(unsigned row=0;row<4;++row)for(unsigned col=0;col<4;++col)sceneRows[269+row][col]=rows[4+col][row];
             rig.ctx->UpdateSubresource(projection.Get(),0,nullptr,rows.data(),0,0);
             rig.ctx->UpdateSubresource(scene.Get(),0,nullptr,sceneRows.data(),0,0);
             const V points[6]={{-.32,-.25,-1.1},{-.32,.25,-1.1},{.32,.25,-1.1},

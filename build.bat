@@ -907,6 +907,7 @@ python tools\compile_cache.py --prune --keep thunks.obj --keep weapon_ui_getter_
     "src\d3d11\luma_probe.cpp" ^
     "src\d3d11\sky_ring.cpp" ^
     "src\d3d11\terrain_cull_cover_hook.cpp" ^
+    "src\d3d11\carrier_door_occlusion_hook.cpp" ^
     "src\d3d11\dlaa.cpp" ^
     "src\d3d11\frame_generation_ngx.cpp" ^
     "src\d3d11\frame_generation_qualification_runner.cpp" ^
@@ -2712,6 +2713,20 @@ if not exist "%OBJ%\terraincover" mkdir "%OBJ%\terraincover"
 if errorlevel 1 ( echo [edup] ERROR: terrain_cover_test build failed & exit /b 1 )
 "%OBJ%\terraincover\terrain_cover_test.exe" --dry-run || exit /b 1
 "%OBJ%\terraincover\terrain_cover_test.exe" --self-test "%ROOT%" || exit /b 1
+exit /b 0
+
+:rig_carrier_door_occlusion_test
+echo [edup] === Fleet Carrier bulkhead doorway occlusion exemption: identity, matcher, activation, rule, live CodeHook ===
+if not exist "%OBJ%\carrierdoorocc" mkdir "%OBJ%\carrierdoorocc"
+%CC% /nologo /O2 /MT /std:c++17 /EHsc /W4 ^
+    /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /DEDVR_CARRIER_DOOR_OCCLUSION_TEST /I"src\d3d11" /I"src\common" ^
+    /Fo"%OBJ%\carrierdoorocc"\ /Fe"%OBJ%\carrierdoorocc\carrier_door_occlusion_test.exe" ^
+    "tools\carrier_door_occlusion_test\carrier_door_occlusion_test.cpp" "src\d3d11\carrier_door_occlusion_hook.cpp" ^
+    "src\common\code_hook.cpp" "src\common\guard.cpp" "src\common\log.cpp" "src\common\config.cpp" ^
+    /link /INCREMENTAL:NO kernel32.lib user32.lib
+if errorlevel 1 ( echo [edup] ERROR: carrier_door_occlusion_test build failed & exit /b 1 )
+"%OBJ%\carrierdoorocc\carrier_door_occlusion_test.exe" --dry-run || exit /b 1
+"%OBJ%\carrierdoorocc\carrier_door_occlusion_test.exe" --self-test "%ROOT%" || exit /b 1
 exit /b 0
 
 :rig_luma_probe_test

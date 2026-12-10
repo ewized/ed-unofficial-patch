@@ -381,9 +381,26 @@ namespace {
 void nativeHudPanelProbeCases(Rig& rig){
     using namespace edvr;
     const auto checksBefore=g_checks,failuresBefore=g_fails;
+    const auto savedFamily=g_draw.family;
+    g_draw.family=UiLayerFamily::kHolo;
+    constexpr uint64_t panelVs337337[] = {0x9A80F437CC6C9D3Cull,0x85CA0AD783DA26B9ull,0xF021E50C34D03EA8ull};
+    constexpr uint64_t panelPs337337[] = {0x2A24AB58F7A95816ull,0x4BFF67D4B566EE0Cull,0x738A98ED038E58B7ull};
+    for(unsigned i=0;i<3;++i){
+        NativeHudClipRecipe clip;
+        phaseCheck(nativeHudRecipePair(panelVs337337[i],panelPs337337[i]) &&
+            nativeHudClipRecipe(panelVs337337[i],panelPs337337[i],clip) &&
+            clip.slot==0 && clip.row==4 && !clip.columns,
+            "337337 cockpit panel uses the native HUD cb0 DP4 recipe");
+    }
+    NativeHudClipRecipe mismatched;
+    phaseCheck(!nativeHudClipRecipe(panelVs337337[1],kHoloGuiFxOffPs334925,mismatched) &&
+        !nativeHudClipRecipe(panelVs337337[2],panelPs337337[0],mismatched) &&
+        !nativeHudClipRecipe(panelVs337337[2],panelPs337337[2]^1ull,mismatched),
+        "new cockpit variant recipes require their archive PS companions");
+    g_draw.family=savedFamily;
     constexpr uint64_t panelPs=0x015EF9349EC097E8ull;
     std::array<std::array<float,4>,8> draw{};
-    std::array<std::array<float,4>,276> scene{};
+    std::array<std::array<float,4>,275> scene{};
     for(unsigned i=0;i<draw.size();++i)for(unsigned j=0;j<4;++j)draw[i][j]=float(i*4+j)/8;
     for(unsigned i=0;i<scene.size();++i)for(unsigned j=0;j<4;++j)scene[i][j]=float(i*4+j)/16;
     const auto buffer=[&](const void* data,UINT bytes){
@@ -434,8 +451,8 @@ void nativeHudPanelProbeCases(Rig& rig){
     native_hud_projection::Reader::Snapshot held;
     held.sceneBuffer=sceneBuffer;held.drawBuffer=drawBuffer;
     held.sceneCount=UINT(scene.size());held.drawCount=UINT(draw.size());
-    std::memcpy(held.scene.view,scene.data()+233,sizeof(held.scene.view));
-    std::memcpy(held.scene.clip,scene.data()+270,sizeof(held.scene.clip));
+    std::memcpy(held.scene.view,scene.data()+232,sizeof(held.scene.view));
+    std::memcpy(held.scene.clip,scene.data()+269,sizeof(held.scene.clip));
     std::memcpy(held.draw,draw.data()+4,sizeof(held.draw));
     native_hud_camera::Pair cameras;
     cameras.previous.sequence=900;cameras.current.sequence=901;
@@ -613,7 +630,7 @@ int runPhaseProof(bool redWriteback){
       const uint64_t sequence=40+negative;sourcePair(3,sequence);g_draw=savedDraw;g_draw.seq=sequence;
       sourceAvailable=negative!=0;uiLayerSetNativeHudGeometryProvider(negative==5?nullptr:&geometryProvider);badProjection=negative==6;native_hud_phase::enabled.store(negative!=1);
       const auto savedVs=detail::g_bindingSlots[static_cast<size_t>(BindSlot::Vs)];
-      if(negative==2)detail::g_bindingSlots[static_cast<size_t>(BindSlot::Vs)].hash=0x94D5C556DFD6D705ull;
+      if(negative==2)detail::g_bindingSlots[static_cast<size_t>(BindSlot::Vs)].hash=kHoloContactE;
       if(negative==3)detail::g_bindingSlots[static_cast<size_t>(BindSlot::Vs)].hash=0x123456789;
       D3D11_VIEWPORT originalVp{};UINT one=1;rig.ctx->RSGetViewports(&one,&originalVp);
       if(negative==4){auto partial=originalVp;partial.Width-=1;rig.ctx->RSSetViewports(1,&partial);}

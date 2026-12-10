@@ -53,12 +53,12 @@ void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* co
     cb::reset();edvr::native_hud_phase::enabled.store(true);
     const UINT first=context1?16u:0u;
     std::array<float,2048> scene{};std::array<float,256> draw{};
-    for(unsigned i=0;i<12;++i)scene[4*(first+233)+i]=float(i+1);
-    for(unsigned i=0;i<16;++i){scene[4*(first+270)+i]=float(100+i);draw[4*(first+4)+i]=float(200+i);}
+    for(unsigned i=0;i<12;++i)scene[4*(first+232)+i]=float(i+1);
+    for(unsigned i=0;i<16;++i){scene[4*(first+269)+i]=float(100+i);draw[4*(first+4)+i]=float(200+i);}
     const float rebase[]={1234.5f,-22.f,9.25f,1.f};
     const float scenePosition[]={9876.f,-4321.f,77.f,1.f};
-    std::memcpy(scene.data()+4*(first+275),rebase,sizeof(rebase));
-    std::memcpy(scene.data()+4*(first+241),scenePosition,sizeof(scenePosition));
+    std::memcpy(scene.data()+4*(first+274),rebase,sizeof(rebase));
+    std::memcpy(scene.data()+4*(first+240),scenePosition,sizeof(scenePosition));
     auto create=[&](const void* data,UINT bytes) {
         D3D11_BUFFER_DESC desc{};desc.ByteWidth=bytes;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         D3D11_SUBRESOURCE_DATA init{data,0,0};ComPtr<ID3D11Buffer> b;
@@ -75,17 +75,17 @@ void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* co
     check(reader.read(context,0,4,gpu,true) && gpu.hasRebase && !gpu.cpuMirror && reader.gpuReads()==1 &&
           std::memcmp(gpu.rebase,rebase,sizeof(rebase))==0 &&
           std::memcmp(gpu.scenePosition,scenePosition,sizeof(scenePosition))==0 &&
-          std::memcmp(gpu.scene.view,scene.data()+4*(first+233),sizeof(gpu.scene.view))==0 &&
-          std::memcmp(gpu.scene.clip,scene.data()+4*(first+270),sizeof(gpu.scene.clip))==0 &&
+          std::memcmp(gpu.scene.view,scene.data()+4*(first+232),sizeof(gpu.scene.view))==0 &&
+          std::memcmp(gpu.scene.clip,scene.data()+4*(first+269),sizeof(gpu.scene.clip))==0 &&
           std::memcmp(gpu.draw,draw.data()+4*(first+4),sizeof(gpu.draw))==0,
-          "GPU origin rows 241 and 275 share the exact ranged CB1 camera snapshot and CB0 draw");
+          "GPU origin rows 240 and 274 share the exact ranged CB1 camera snapshot and CB0 draw");
     Reader::Snapshot ordinary;ordinary.hasRebase=true;ordinary.rebase[0]=77;ordinary.scenePosition[0]=88;
     const float zeros[4]{};
     check(reader.read(context,0,4,ordinary) && !ordinary.hasRebase &&
           std::memcmp(ordinary.rebase,zeros,sizeof(zeros))==0 &&
           std::memcmp(ordinary.scenePosition,zeros,sizeof(zeros))==0 && ordinary.sceneFirst==first && ordinary.drawFirst==first,
           "default reader call keeps old ranges and clears optional rebase output");
-    scene[4*(first+275)]=2468.f;scene[4*(first+241)]=43210.f;
+    scene[4*(first+274)]=2468.f;scene[4*(first+240)]=43210.f;
     context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,scene.data(),0,0);
     Reader::Snapshot fresh;
     check(reader.read(context,0,4,fresh,true) && fresh.rebase[0]==2468.f && fresh.scenePosition[0]==43210.f &&
@@ -96,14 +96,14 @@ void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* co
     const auto beforeMirror=reader.gpuReads();Reader::Snapshot mirrored;
     check(reader.read(context,0,4,mirrored,true) && mirrored.cpuMirror && mirrored.hasRebase &&
           mirrored.rebase[0]==2468.f && reader.gpuReads()==beforeMirror &&
-          std::memcmp(mirrored.scenePosition,scene.data()+4*(first+241),sizeof(mirrored.scenePosition))==0 &&
+          std::memcmp(mirrored.scenePosition,scene.data()+4*(first+240),sizeof(mirrored.scenePosition))==0 &&
           std::memcmp(mirrored.scene.view,fresh.scene.view,sizeof(fresh.scene.view))==0 &&
           mirrored.sceneBuffer==sceneBuffer && mirrored.drawBuffer==drawBuffer,
           "one CPU mirror transaction includes both origins with no GPU read");
     // An unknown draw CB forces the whole transaction onto the GPU. Mutate all
     // values so mixing known old CPU camera rows with GPU rebase is detectable.
-    scene[4*(first+233)]=333;scene[4*(first+270)]=444;scene[4*(first+275)]=555;
-    scene[4*(first+241)]=777;draw[4*(first+4)]=666;
+    scene[4*(first+232)]=333;scene[4*(first+269)]=444;scene[4*(first+274)]=555;
+    scene[4*(first+240)]=777;draw[4*(first+4)]=666;
     cb::invalidate(sceneBuffer.Get());cb::invalidate(drawBuffer.Get());
     context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,scene.data(),0,0);
     context->UpdateSubresource(drawBuffer.Get(),0,nullptr,draw.data(),0,0);
@@ -112,18 +112,18 @@ void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* co
           reader.gpuReads()==beforeMirror+1 && fresh.scene.view[0]==333 && fresh.scene.clip[0]==444 &&
           fresh.rebase[0]==555 && fresh.scenePosition[0]==777 && fresh.draw[0]==666,
           "partial CPU mirror miss falls back to one fresh complete GPU snapshot");
-    // A physical 275-row buffer contains both legacy camera ranges but not
-    // row 275; no old output or GPU-read counter may change on this refusal.
-    auto shortBuffer=create(scene.data(),275*16);
+    // A physical 274-row buffer contains both legacy camera ranges but not
+    // row 274; no old output or GPU-read counter may change on this refusal.
+    auto shortBuffer=create(scene.data(),274*16);
     if(!shortBuffer)return;
     ID3D11Buffer* shortRaw=shortBuffer.Get();context->VSSetConstantBuffers(1,1,&shortRaw);
     Reader::Snapshot refused=fresh;const auto beforeRefusal=reader.gpuReads();
     check(!reader.read(context,0,4,refused,true) && refused.rebase[0]==555 && refused.scenePosition[0]==777 && refused.scene.view[0]==333 &&
           refused.draw[0]==666 && refused.hasRebase && refused.sceneBuffer==fresh.sceneBuffer &&
           reader.gpuReads()==beforeRefusal,
-          "CB1 shorter than 276 rows refuses rebase without changing any output");
+          "CB1 shorter than 275 rows refuses rebase without changing any output");
     check(reader.read(context,0,4,ordinary) && !ordinary.hasRebase,
-          "same 275-row CB remains supported by the default legacy read");
+          "same 274-row CB remains supported by the default legacy read");
     if(context1) {
         bind();UINT count=272;ID3D11Buffer* raw=sceneBuffer.Get();context1->VSSetConstantBuffers1(1,1,&raw,&first,&count);
         refused=fresh;
@@ -152,7 +152,7 @@ void nativeHudProjectionRebaseCases(ID3D11Device* device,ID3D11DeviceContext* co
             check(edvr::g_flatComputeInternal==wasInternal,"after-Map SEH restores original private-call scope");
             // Keep the fixture usable even for the old implementation's red run.
             edvr::g_flatComputeInternal=wasInternal;
-            scene[4*(first+233)]=888;
+            scene[4*(first+232)]=888;
             context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,scene.data(),0,0);
             check(faultReader.read(context,0,4,result,true) && probe.calls==2 && probe.unmaps==2 && probe.first==probe.last &&
                   probe.privateScope && result.scene.view[0]==888 && result.rebase[0]==555 &&
@@ -214,8 +214,8 @@ inline void nativeHudProjectionCases(ID3D11Device* device,ID3D11DeviceContext* c
     const UINT first=context1?16u:0u;
     std::array<float,2048> sceneBytes{};
     std::array<float,256> drawBytes{};
-    std::memcpy(sceneBytes.data()+4*(first+233),scene.view,sizeof(scene.view));
-    std::memcpy(sceneBytes.data()+4*(first+270),scene.clip,sizeof(scene.clip));
+    std::memcpy(sceneBytes.data()+4*(first+232),scene.view,sizeof(scene.view));
+    std::memcpy(sceneBytes.data()+4*(first+269),scene.clip,sizeof(scene.clip));
     std::memcpy(drawBytes.data()+4*(first+4),draw,sizeof(draw));
     Microsoft::WRL::ComPtr<ID3D11Buffer> sceneBuffer,drawBuffer;
     D3D11_BUFFER_DESC desc{};desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
@@ -292,8 +292,8 @@ inline void nativeHudProjectionCases(ID3D11Device* device,ID3D11DeviceContext* c
         for(unsigned row=0;row<3;++row)for(unsigned component=0;component<4;++component)
             for(unsigned k=0;k<3;++k)rotatedClip[row*4+component]+=rotatedView[row*4+k]*scene.clip[k*4+component];
         rotatedClip[14]=scene.clip[14];
-        std::memcpy(otherCameraBytes.data()+4*(first+233),rotatedView,sizeof(rotatedView));
-        std::memcpy(otherCameraBytes.data()+4*(first+270),rotatedClip,sizeof(rotatedClip));
+        std::memcpy(otherCameraBytes.data()+4*(first+232),rotatedView,sizeof(rotatedView));
+        std::memcpy(otherCameraBytes.data()+4*(first+269),rotatedClip,sizeof(rotatedClip));
         context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,otherCameraBytes.data(),0,0);
         phaseCheck(!nativeHudLiveGeometry(context,pairSource,0,0xB7790CBFC6554097ull,
             0x8DEF46452FA459F5ull,fixtureArguments,geometry),"same lens from another camera cannot borrow the temporal B pose");
@@ -311,7 +311,7 @@ inline void nativeHudProjectionCases(ID3D11Device* device,ID3D11DeviceContext* c
     context->IASetInputLayout(priorLayout.Get());
     ID3D11Buffer* restoredVertex=priorVertex.Get();context->IASetVertexBuffers(0,1,&restoredVertex,&priorStride,&priorOffset);
     edvr::g_nativeOnFootActive.store(savedHeadState);
-    sceneBytes[4*(first+270)]=1.25f;
+    sceneBytes[4*(first+269)]=1.25f;
     context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,sceneBytes.data(),0,0);
     Reader::Snapshot updated;
     phaseCheck(reader.read(context,0,4,updated) && updated.scene.clip[0]==1.25f &&

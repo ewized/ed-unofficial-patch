@@ -633,7 +633,7 @@ bool mixedScene(const Harness& h, std::string* why) {
     {
         const auto vb = g.compile(std::string(shader_tests::kVsCommon) + shader_tests::kVsB, "vs_5_0");
         const auto pb = g.compile(shader_tests::kPsB, "ps_5_0");
-        constexpr uint64_t overlayVsHash = 0xBBE58E40FE88EC80ull, overlayPsHash = 0xDB3E8D20CF53FBC0ull;
+        constexpr uint64_t overlayVsHash = 0x4B621C3D293A069Cull, overlayPsHash = 0x2CB80C50F6800E89ull;
         h.check(SUCCEEDED(g.dev->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &e.overlayVs)) &&
                     SUCCEEDED(g.dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &e.overlayPs)),
                 "flat lazy: the overlay pair's original shaders");
@@ -786,7 +786,7 @@ inline OverlayCounts overlaySequence(const Harness& h, bool lazy, bool trustOff 
     }
     const auto vb = g.compile(std::string(shader_tests::kVsCommon) + shader_tests::kVsB, "vs_5_0");
     const auto pb = g.compile(shader_tests::kPsB, "ps_5_0");
-    constexpr uint64_t overlayVsHash = 0xBBE58E40FE88EC80ull, overlayPsHash = 0xDB3E8D20CF53FBC0ull;
+    constexpr uint64_t overlayVsHash = 0x4B621C3D293A069Cull, overlayPsHash = 0x2CB80C50F6800E89ull;
     h.check(SUCCEEDED(g.dev->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &e.overlayVs)) &&
                 SUCCEEDED(g.dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &e.overlayPs)),
             "flat lazy: the overlay pair's original shaders");

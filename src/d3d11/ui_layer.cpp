@@ -817,8 +817,9 @@ void fgCameraProbeTick() {
     if (event == ui_fg_camera_probe::Event::Armed) {
         g_fgCameraWrites.reset();
         g_fgCameraUnknownEye = g_fgCameraMissingWriteSequence = 0;
-        Log::get().note("ui_fg_camera_probe state=armed generation=%llu deadline_owner_ms=%llu max_samples=128 duration_ms=60000 view_float_offset=932 view_floats=12 clip_constant_offset=270 clip_constants=4 reads=cpu_mapped_only actual_camera=unproved advertisement_identity=unknown.",
-            (unsigned long long)status.generation, (unsigned long long)g_fgCameraWindow.deadline());
+        Log::get().note("ui_fg_camera_probe state=armed generation=%llu deadline_owner_ms=%llu max_samples=128 duration_ms=60000 view_float_offset=%u view_floats=12 clip_constant_offset=%u clip_constants=4 reads=cpu_mapped_only actual_camera=unproved advertisement_identity=unknown.",
+            (unsigned long long)status.generation, (unsigned long long)g_fgCameraWindow.deadline(),
+            ui_fg_camera_probe::kViewFloatOffset, ui_fg_camera_probe::kClipConstantOffset);
     } else if (event == ui_fg_camera_probe::Event::Expired) {
         Log::get().note("ui_fg_camera_probe state=expired generation=%llu samples=%u reason=%s unavailable_eye_draws=%llu unavailable_write_sequence=%llu.",
             (unsigned long long)g_fgCameraWindow.generation(), g_fgCameraWindow.samples, g_fgCameraWindow.expiry,
@@ -845,13 +846,17 @@ ui_fg_camera_probe::Binding fgCameraBinding(ID3D11DeviceContext* ctx, ID3D11Devi
 
 void fgCameraProbeStage(unsigned sample, const char* stage, const ui_fg_camera_probe::Evidence& evidence, bool clipConsumer) {
     const auto& v = evidence.viewRows; const auto& c = evidence.clipRows;
-    Log::get().note("ui_fg_camera_stage sample=%u stage=%s slot=1 buffer=%p first_constant=%u constant_count=%u write_sequence=%llu write_ordinal=%llu write_bytes=%u view_rows=%s clip_rows=%s clip_shader_layout=%s actual_camera=unproved view_float_offset=932 view=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g) clip_constant_offset=270 clip=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g).",
+    char clipLayout[48] = "unknown";
+    if (clipConsumer)
+        std::snprintf(clipLayout, sizeof(clipLayout), "owner-recipe-forward-columns-%u", ui_fg_camera_probe::kClipConstantOffset);
+    Log::get().note("ui_fg_camera_stage sample=%u stage=%s slot=1 buffer=%p first_constant=%u constant_count=%u write_sequence=%llu write_ordinal=%llu write_bytes=%u view_rows=%s clip_rows=%s clip_shader_layout=%s actual_camera=unproved view_float_offset=%u view=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g) clip_constant_offset=%u clip=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g).",
         sample, stage, evidence.binding.identity, evidence.binding.firstConstant, evidence.binding.constantCount,
         (unsigned long long)evidence.writeSequence, (unsigned long long)evidence.writeOrdinal, evidence.writeBytes,
         ui_fg_camera_probe::name(evidence.view), ui_fg_camera_probe::name(evidence.clip),
-        clipConsumer ? "owner-recipe-forward-columns-270" : "unknown",
+        clipLayout, ui_fg_camera_probe::kViewFloatOffset,
         double(v[0]), double(v[1]), double(v[2]), double(v[3]), double(v[4]), double(v[5]),
         double(v[6]), double(v[7]), double(v[8]), double(v[9]), double(v[10]), double(v[11]),
+        ui_fg_camera_probe::kClipConstantOffset,
         double(c[0]), double(c[1]), double(c[2]), double(c[3]), double(c[4]), double(c[5]), double(c[6]), double(c[7]),
         double(c[8]), double(c[9]), double(c[10]), double(c[11]), double(c[12]), double(c[13]), double(c[14]), double(c[15]));
 }
@@ -3829,9 +3834,12 @@ bool g_nativeHudTestOriginalProjection=false;
 #endif
 struct NativeHudClipRecipe { UINT slot=0,row=0;bool columns=false; };
 bool nativeHudClipRecipe(uint64_t vs,uint64_t ps,NativeHudClipRecipe& out) {
-    // The three panel VSs finish with the same four DP4 clip rows. Their
-    // material PS variants do not change the position path.
-    if(ps && uiVsIsHoloPanel(vs)){out={0,4,false};return true;}
+    // The stock and older panel paths already qualify position by VS.
+    // The near-surface variant has a clip recipe for native HUD.
+    if(ps && (vs==kUiVsHolo || vs==kHoloGuiFxOffVs334925 || vs==kHoloNoShadowVs334925 ||
+              (vs==kHoloNoShadowVs && ps==kHoloNoShadowPs))){
+        out={0,4,false};return true;
+    }
     // The icon core's precise column sum ends at CB2[11]. Unlike VS94 it
     // retains metric W; do not classify it as a normalized screen sprite.
     if(ps && vs==kHoloIconCore){out={2,8,true};return true;}
@@ -3856,7 +3864,7 @@ bool nativeHudRecipePair(uint64_t vs,uint64_t ps) {
 #endif
     // The exact B779/8DEF pair owns cb0[4..7] DP4 clip projection, including
     // physical W; its material's TEXCOORD1 depth/ray calculations remain RAW.
-    if(vs==0xB7790CBFC6554097ull && ps==0x8DEF46452FA459F5ull)return true;
+    if(vs==kUiVsFlightHud && ps==0x8DEF46452FA459F5ull)return true;
     if(srv_turret::familyOf(vs,ps)>=0)return true;
     if(vs==kHoloContactE)return true; // the saved-denominator and IA proofs remain mandatory
     switch(g_draw.family){
@@ -3902,10 +3910,10 @@ void nativeHudPanelProbe(ID3D11DeviceContext* ctx,unsigned eye,uint64_t sequence
         static_cast<unsigned long long>(ps),unsigned(read),unsigned(snapshot.cpuMirror),
         snapshot.sceneFirst,snapshot.sceneCount,snapshot.drawFirst,snapshot.drawCount);
     if(read){
-        nativeHudProbeRows("panel",sample,"cb1_233_view",snapshot.scene.view,12);
-        nativeHudProbeRows("panel",sample,"cb1_241_position",snapshot.scenePosition,4);
-        nativeHudProbeRows("panel",sample,"cb1_270_clip",snapshot.scene.clip,16);
-        nativeHudProbeRows("panel",sample,"cb1_275_rebase",snapshot.rebase,4);
+        nativeHudProbeRows("panel",sample,"cb1_232_view",snapshot.scene.view,12);
+        nativeHudProbeRows("panel",sample,"cb1_240_position",snapshot.scenePosition,4);
+        nativeHudProbeRows("panel",sample,"cb1_269_clip",snapshot.scene.clip,16);
+        nativeHudProbeRows("panel",sample,"cb1_274_rebase",snapshot.rebase,4);
         nativeHudProbeRows("panel",sample,"cb0_4_draw",snapshot.draw,16);
     }
     for(unsigned i=0;i<sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0]);++i)if(kUiPanelPs[i]==ps && !savedPs[i]){
@@ -3979,7 +3987,7 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         if(!native_hud_projection::matches(measured,expected))return false;
         const bool sceneProjection=native_hud_projection::sameSpatialProjection(captured.scene,captured.draw,clip.columns);
         g_nativeHudGeometryDetail="metric_draw_projection";
-        if(vs==0xE508648660A352B2ull){
+        if(vs==kUiVsSprite){
             // This exact dust VS sets input W=1, uses the scene's metric
             // forward component, then forces clip Z=abs(W). Its unused Z
             // row cannot prove depth. Require the complete spatial scene
@@ -3990,8 +3998,8 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
 
         native_hud_phase::Attachment attachment=native_hud_phase::Attachment::ReferenceSpace;
         const bool normalized=vs==kHoloContactE;
-        const bool originalPositionW=vs==0xB7790CBFC6554097ull;
-        const bool pool=uiVsIsHoloPanel(vs) || vs==0x95D01BA609BF7500ull || vs==0x46546443FD3C3F88ull;
+        const bool originalPositionW=vs==kUiVsFlightHud;
+        const bool pool=uiVsIsHoloPanel(vs) || uiOnFootHudVs(vs);
         native_hud_inputs::Evidence inputs;
         if(normalized || pool || originalPositionW){
             g_nativeHudGeometryDetail="original_input_reader";
@@ -5577,8 +5585,8 @@ void logTotals(double seconds) {
     // draws -- the ones it turned away never reach a decision above.
     {
         std::string census;
-        static const char* const kProbeName[2] = {"menu panel composite (vs A888D51024D9798E)",
-                                                  "loading screen composite (vs 4EF6DDB075A927FA)"};
+        static const char* const kProbeName[2] = {"menu panel composite (vs F8B8F9BD03EE64A5)",
+                                                  "loading screen composite (vs E262B84818F23EF6)"};
         const UiLayerFamily kProbeFamily[2] = {UiLayerFamily::kPanel, UiLayerFamily::kLoader};
         for (int k = 0; k < 2; ++k) {
             uint64_t total = 0;

@@ -61,10 +61,10 @@ bool uiLayerFgRetireStorage(ID3D11DeviceContext*) noexcept {std::abort();}
 unsigned testProjectionCapture(unsigned& checks) {
     unsigned failures=0;
     const auto check=[&](bool pass,const char* name){++checks;if(!pass){++failures;std::printf("FAIL projection: %s\n",name);}};
-    using SceneBuffer = std::array<float,1104>;
+    using SceneBuffer = std::array<float,335*4>;
     SceneBuffer cb{};
-    auto* clip=cb.data()+270*4;
-    // Actual forward-columns convention: x*r270+y*r271+z*r272+r273.
+    auto* clip=cb.data()+269*4;
+    // Actual forward-columns convention on 337337: x*r269+y*r270+z*r271+r272.
     // Rotated, asymmetric and translated perspective; clip z is measured
     // from data at .03125, deliberately different from the .025 fallback.
     clip[0]=1.04f;clip[3]=.6f;clip[5]=1.1f;clip[8]=-.78f;clip[11]=.8f;
@@ -75,31 +75,37 @@ unsigned testProjectionCapture(unsigned& checks) {
         const auto write = edvr::captureSceneProjection(data.data(), bytes);
         return edvr::resolveSceneProjection(write, nearZ, &a, &b);
     };
-    check(resolve(cb,.03125f)==SceneProjectionSource::Clip270,"zero legacy uses actual clip-row source");
+    check(resolve(cb,.03125f)==SceneProjectionSource::Clip269,"zero legacy uses actual clip-row source");
     check(a==0 && b==.03125f,"actual B is read, not a fallback constant");
-    auto changed=cb;changed[273*4+2]=.0625f;
-    check(resolve(changed,.0625f)==SceneProjectionSource::Clip270 && b==.0625f,"changing actual source changes measured B");
+    auto changed=cb;changed[272*4+2]=.0625f;
+    check(resolve(changed,.0625f)==SceneProjectionSource::Clip269 && b==.0625f,"changing actual source changes measured B");
     check(resolve(cb,.05f)==SceneProjectionSource::None,"runtime near mismatch refused");
-    check(resolve(cb,.03125f,274*16-1)==SceneProjectionSource::None,"truncated clip rows refused");
-    changed=cb;changed[270*4+2]=.001f;
+    check(resolve(cb,.03125f,273*16)==SceneProjectionSource::Clip269,"exact 337337 clip range accepted");
+    check(resolve(cb,.03125f,273*16-1)==SceneProjectionSource::None,"truncated clip rows refused");
+    changed.fill(0);
+    std::memcpy(changed.data()+270*4,clip,16*sizeof(float));
+    check(resolve(changed,.03125f)==SceneProjectionSource::None,"old clip row position refused");
+    changed=cb;changed[269*4+2]=.001f;
     check(resolve(changed,.03125f)==SceneProjectionSource::None,"nonparallel clip-z/clip-w refused");
-    changed=cb;changed[270*4+3]=.3f;changed[272*4+3]=.4f;
+    changed=cb;changed[269*4+3]=.3f;changed[271*4+3]=.4f;
     check(resolve(changed,.03125f)==SceneProjectionSource::None,"nonunit depth direction refused");
-    changed=cb;changed[271*4]=changed[270*4];changed[271*4+1]=changed[270*4+1];changed[271*4+2]=changed[270*4+2];changed[271*4+3]=changed[270*4+3];
+    changed=cb;std::memcpy(changed.data()+270*4,changed.data()+269*4,4*sizeof(float));
     check(resolve(changed,.03125f)==SceneProjectionSource::None,"singular clip basis refused");
-    changed=cb;changed[273*4+2]=-.03125f;
+    changed=cb;changed[272*4+2]=-.03125f;
     check(resolve(changed,.03125f)==SceneProjectionSource::None,"negative B refused");
-    changed=cb;changed[270*4]=(std::numeric_limits<float>::quiet_NaN)();
+    changed=cb;changed[269*4]=(std::numeric_limits<float>::quiet_NaN)();
     check(resolve(changed,.03125f)==SceneProjectionSource::None,"nonfinite actual rows refused");
-    changed=cb;changed[270*4+2]=-.00006f;changed[272*4+2]=-.00008f;changed[273*4+2]=.03105f;
-    check(resolve(changed,.03125f)==SceneProjectionSource::Clip270 && std::fabs(a+.0001f)<1e-9f && std::fabs(b-.03125f)<1e-8f,"finite reversed depth derives A and translation-corrected B");
+    changed=cb;changed[269*4+2]=-.00006f;changed[271*4+2]=-.00008f;changed[272*4+2]=.03105f;
+    check(resolve(changed,.03125f)==SceneProjectionSource::Clip269 && std::fabs(a+.0001f)<1e-9f && std::fabs(b-.03125f)<1e-8f,"finite reversed depth derives A and translation-corrected B");
 
     // The mapping expires before either eye is treated. The same captured
     // write must resolve independently against both runtime near planes.
     cb[794]=-.0001f; cb[795]=.0675f; clip[14]=.025f;
+    check(resolve(cb,.0675f,199*16)==SceneProjectionSource::Legacy198 && b==.0675f,"legacy z/w remain at row 198");
+    check(resolve(cb,.0675f,199*16-1)==SceneProjectionSource::None,"truncated legacy row refused");
     const auto write=edvr::captureSceneProjection(cb.data(),sizeof(cb));
     cb.fill(0);
-    check(edvr::resolveSceneProjection(write,.025f,&a,&b)==SceneProjectionSource::Clip270 && a==0 && b==.025f,
+    check(edvr::resolveSceneProjection(write,.025f,&a,&b)==SceneProjectionSource::Clip269 && a==0 && b==.025f,
           "wrong legacy near cannot discard the matching clip projection");
     check(edvr::resolveSceneProjection(write,.0675f,&a,&b)==SceneProjectionSource::Legacy198 && a==-.0001f && b==.0675f,
           "other eye can use the exact legacy row from the same write");

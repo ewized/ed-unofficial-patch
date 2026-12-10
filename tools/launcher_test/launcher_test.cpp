@@ -4825,6 +4825,49 @@ void testDirectPlan() {
         check(chooseProduct({purchase("OLD", "elite-dangerous-64", "edh", 1)}, live) == nullptr, "a purchase for another folder is not chosen");
         check(chooseProduct({purchase("", live.c_str(), "edo", 1)}, live) == nullptr, "a purchase with no SKU is not chosen, since the version check needs one");
     }
+    // Shared product selection through productDirUnder() (delegated to detect.cpp).
+    {
+        const std::wstring base = fresh("product-dir-under");
+        const std::wstring skuNewer = P(base, L"sku-newer");
+        const std::wstring skuNewerNamed = P(skuNewer, L"Products\\elite-dangerous-odyssey-64");
+        const std::wstring skuNewerSku = P(skuNewer, L"Products\\FORC-FDEV-DO-1000");
+        writeAll(P(skuNewerNamed, L"EliteDangerous64.exe"), "x");
+        writeAll(P(skuNewerSku, L"EliteDangerous64.exe"), "x");
+        writeVersionInfo(skuNewerNamed, "2024.08.01.300000");
+        writeVersionInfo(skuNewerSku, "2026.10.23.334925");
+        check(productDirUnder(skuNewer) == canonicalPath(skuNewerSku),
+              "productDirUnder picks newer FORC-FDEV-DO-1000 over stale elite-dangerous-odyssey-64");
+
+        const std::wstring namedNewer = P(base, L"named-newer");
+        const std::wstring namedNewerNamed = P(namedNewer, L"Products\\elite-dangerous-odyssey-64");
+        const std::wstring namedNewerSku = P(namedNewer, L"Products\\FORC-FDEV-DO-1000");
+        writeAll(P(namedNewerNamed, L"EliteDangerous64.exe"), "x");
+        writeAll(P(namedNewerSku, L"EliteDangerous64.exe"), "x");
+        writeVersionInfo(namedNewerNamed, "2026.10.23.334925");
+        writeVersionInfo(namedNewerSku, "2024.08.01.300000");
+        check(productDirUnder(namedNewer) == canonicalPath(namedNewerNamed),
+              "productDirUnder picks newer elite-dangerous-odyssey-64 over stale FORC-FDEV-DO-1000");
+
+        const std::wstring upperCase = P(base, L"upper-case");
+        const std::wstring upperHorizons = P(upperCase, L"Products\\elite-dangerous-64");
+        const std::wstring upperOdy = P(upperCase, L"Products\\ODYSSEY-64");
+        writeAll(P(upperHorizons, L"EliteDangerous64.exe"), "x");
+        writeAll(P(upperOdy, L"EliteDangerous64.exe"), "x");
+        check(productDirUnder(upperCase) == canonicalPath(upperOdy),
+              "productDirUnder matches Odyssey folder names case-insensitively");
+
+        const std::wstring byMeta = P(base, L"by-versioninfo");
+        const std::wstring metaHorizons = P(byMeta, L"Products\\elite-dangerous-64");
+        const std::wstring metaCustom = P(byMeta, L"Products\\live-custom");
+        writeAll(P(metaHorizons, L"EliteDangerous64.exe"), "x");
+        writeAll(P(metaCustom, L"EliteDangerous64.exe"), "x");
+        writeVersionInfo(metaCustom, "2026.10.23.334925");
+        check(productDirUnder(byMeta) == canonicalPath(metaCustom),
+              "productDirUnder recognises Odyssey via VersionInfo.txt in a non-standard folder name");
+
+        check(productDirUnder(P(base, L"missing")).empty(),
+              "productDirUnder returns empty when no product folder exists");
+    }
     check(maskSecrets("a TOKEN b TOKEN c ID", {"TOKEN", "ID", ""}) == "a <masked> b <masked> c <masked>", "maskSecrets removes every occurrence of each secret, and skips an empty one");
     check(contains(fallbackLine("Frontier refused the request (HTTP 403)"), "Frontier refused the request (HTTP 403)") && contains(fallbackLine("x"), "Steam") && contains(fallbackLine("x"), "mode it is set to"),
           "a fallback line gives the reason, names Steam, and says the game uses the mode it is set to: " + fallbackLine("x"));

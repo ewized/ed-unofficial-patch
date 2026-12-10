@@ -2,6 +2,8 @@
 // Synchronous evidence from the original IA bindings. This proves input bytes,
 // not object ownership, attachment, metric units or a connected HUD provider.
 #include "eye_draw_snapshot.h"
+#include "holo_families.h"
+#include "holo_material.h"
 #include "draw_census.h"
 #include "ui_layer.h"
 #include <array>
@@ -12,7 +14,6 @@ constexpr uint32_t kMaxBytes=4096,kMaxVertices=256,kMaxInstances=64,kCacheEntrie
 // Explicit POSITION.w proof has its own bounded budget: 1024 R32 indices and
 // 1024 W words. Other readers retain their original 4 KiB / 256-vertex bounds.
 constexpr uint32_t kMaxUnitPositionVertices=1024,kMaxUnitPositionBytes=8192;
-constexpr uint64_t kVs94=0x94D5C556DFD6D705ull;
 enum class Refusal { None,Arguments,Thread,Context,Shader,Layout,Format,Binding,Bounds,Budget,Read,RecordInput };
 
 // Only uncompressed IA formats with known byte widths are admitted. The reader
@@ -311,10 +312,10 @@ class Reader {
             out.refusal=Refusal::Arguments;return false;
         }
         const bool indexed=args.kind=='I' || args.kind=='X',instanced=args.kind=='N' || args.kind=='X';
-        const bool record=vs==EyeDrawSnapshot::kHolo || vs==EyeDrawSnapshot::kHoloGuiFxOff || vs==kHoloNoShadowVs ||
+        const bool record=vs==kHoloPanel || holoIsGuiFxOffVs(vs) || vs==kHoloNoShadowVs || vs==kHoloNoShadowVs334925 ||
                           vs==EyeDrawSnapshot::kOnFootHudA || vs==EyeDrawSnapshot::kOnFootHudB;
-        if(!record && vs!=EyeDrawSnapshot::kHud && vs!=kVs94){out.refusal=Refusal::Shader;return false;}
-        if(instanceOnly && !record && vs!=kVs94){out.refusal=Refusal::Shader;return false;}
+        if(!record && vs!=EyeDrawSnapshot::kHud && vs!=kHoloContactE){out.refusal=Refusal::Shader;return false;}
+        if(instanceOnly && !record && vs!=kHoloContactE){out.refusal=Refusal::Shader;return false;}
         out.instances=args.instances;out.startInstance=instanced?args.offsets->startInstance:0;
         ComPtr<ID3D11InputLayout> layout;context_->IAGetInputLayout(&layout);
         if(!sameDevice(layout.Get()) || !EyeDrawSnapshot::readLayout(layout.Get(),out.layout,out.layoutCount)) {
@@ -329,7 +330,7 @@ class Reader {
             out.refusal=Refusal::RecordInput;return false;
         }
         const int position=out.find("POSITION");
-        if(vs==kVs94 && (position<0 || out.layout[position].classification!=D3D11_INPUT_PER_INSTANCE_DATA ||
+        if(vs==kHoloContactE && (position<0 || out.layout[position].classification!=D3D11_INPUT_PER_INSTANCE_DATA ||
            !out.layout[position].step || (out.layout[position].format!=DXGI_FORMAT_R32G32B32_FLOAT &&
            out.layout[position].format!=DXGI_FORMAT_R32G32B32A32_FLOAT))) {
             out.refusal=Refusal::Layout;return false;
@@ -412,7 +413,7 @@ class Reader {
             if(!raw){out.refusal=Refusal::RecordInput;return false;}
             uint32_t value=0;std::memcpy(&value,raw,sizeof(value));out.recordIndices.push_back(value);
         }
-        out.vs94DenominatorConstantPerPrimitive=vs==kVs94;return true;
+        out.vs94DenominatorConstantPerPrimitive=vs==kHoloContactE;return true;
     }
 public:
     // Construct on the owner thread with its established render-thread ID.

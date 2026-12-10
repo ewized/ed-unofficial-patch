@@ -68,7 +68,10 @@ inline void run115(Check&& check) {
         check(falseStart.offAt >= 10000 && falseStart.offAt < 10011 && falseStart.falseStarts == 1 && falseStart.onAgainAt >= 10289 + 3000 &&
                   falseStart.onAgainAt <= 10300 + 3000 + 11,
               "F115: panels that draw on foot and stop with the flag still up are a false start: the camera changes resume 3 s after the last one");
-        check(f115::kCockpitPanelVs == edvr::kHoloGuiFxOffVs, "F115: the edge's vertex shader is the cockpit holo panels' with Disable GUI effects on (holo_material.h)");
+        check(edvr::holoIsGuiFxOffVs(0x85CA0AD783DA26B9ull) &&
+                  edvr::holoIsGuiFxOffVs(0x1989E6D3B405FDE0ull) &&
+                  !edvr::holoIsGuiFxOffVs(f115::kCockpitPanelStockVs),
+              "F115: only the supported cockpit panel shaders with Disable GUI effects on trigger the early edge");
     }
     {   // F115b: what the exit was. The 08:51 flight (log edvr_gfx_20261025_085120): the on-foot training left for the menu, Status.json not seated, no panel, and
         // the runtime's last frame (sequence 48976) was the one before the edge, so the read-back's pose still carried the on-foot raise (the head +9.0 cm)

@@ -166,17 +166,17 @@ void nativeHudInputCases(ID3D11Device* device,ID3D11DeviceContext* context,Check
     auto hud=positionLayout(Snapshot::kHud,D3D11_INPUT_PER_VERTEX_DATA,0);context->IASetInputLayout(hud.Get());
     check(read(Snapshot::kHud) && out.recordIndices.empty() && !out.vs94DenominatorConstantPerPrimitive,
           "B779 geometry layout captured without record index");
-    auto radar=positionLayout(input::kVs94,D3D11_INPUT_PER_INSTANCE_DATA,2);context->IASetInputLayout(radar.Get());
-    check(read(input::kVs94) && out.vs94DenominatorConstantPerPrimitive && out.offsets[0]==0,
+    auto radar=positionLayout(edvr::kHoloContactE,D3D11_INPUT_PER_INSTANCE_DATA,2);context->IASetInputLayout(radar.Get());
+    check(read(edvr::kHoloContactE) && out.vs94DenominatorConstantPerPrimitive && out.offsets[0]==0,
           "VS94 original per-instance POSITION0 and step certify constant per primitive");
     const auto* p0=out.element(0,0,0,12);const auto* p1=out.element(0,2,1,12);const auto* p2=out.element(0,1,2,12);
     check(p0 && p1 && p2 && std::memcmp(p0,p1,12)==0 && std::memcmp(p0,p2,12)!=0,"VS94 position constant within step group but changes for next instance group");
     check(!out.element(1,0,0,4) && !out.element(0,3,0,4) && !out.element(0,0,4,4) && !out.element(0,0,0,16),
           "element access enforces semantic, vertex, instance and format bounds");
-    auto radarVertex=positionLayout(input::kVs94,D3D11_INPUT_PER_VERTEX_DATA,0);context->IASetInputLayout(radarVertex.Get());
-    check(!read(input::kVs94),"VS94 per-vertex position cannot certify interpolation");
-    auto radarZero=positionLayout(input::kVs94,D3D11_INPUT_PER_INSTANCE_DATA,0);context->IASetInputLayout(radarZero.Get());
-    check(!read(input::kVs94),"VS94 zero step refuses");
+    auto radarVertex=positionLayout(edvr::kHoloContactE,D3D11_INPUT_PER_VERTEX_DATA,0);context->IASetInputLayout(radarVertex.Get());
+    check(!read(edvr::kHoloContactE),"VS94 per-vertex position cannot certify interpolation");
+    auto radarZero=positionLayout(edvr::kHoloContactE,D3D11_INPUT_PER_INSTANCE_DATA,0);context->IASetInputLayout(radarZero.Get());
+    check(!read(edvr::kHoloContactE),"VS94 zero step refuses");
 
     // A small count with a sparse VB span must still respect the byte budget.
     std::vector<uint8_t> sparse(8192);auto large=buffer(sparse.data(),static_cast<UINT>(sparse.size()),D3D11_BIND_VERTEX_BUFFER);
@@ -254,13 +254,13 @@ void nativeHudInputCases(ID3D11Device* device,ID3D11DeviceContext* context,Check
     raw=vb.Get();bindingOffset=0;
     context->IASetVertexBuffers(3,1,&raw,&vertexStride,&bindingOffset);
     context->IASetInputLayout(radar.Get());args.instances=4;
-    check(reader.readInstances(context,input::kVs94,args,out) && out.vs94DenominatorConstantPerPrimitive &&
+    check(reader.readInstances(context,edvr::kHoloContactE,args,out) && out.vs94DenominatorConstantPerPrimitive &&
           out.vertices.empty() && out.recordIndices.empty() && out.readBytes==24 && out.element(0,0,3,12),
           "large VS94 draw proves per-instance POSITION0 range with no IB or vertex geometry");
-    context->IASetInputLayout(radarVertex.Get());check(!reader.readInstances(context,input::kVs94,args,out),"narrow VS94 rejects per-vertex position");
-    context->IASetInputLayout(radarZero.Get());check(!reader.readInstances(context,input::kVs94,args,out),"narrow VS94 rejects zero step");
+    context->IASetInputLayout(radarVertex.Get());check(!reader.readInstances(context,edvr::kHoloContactE,args,out),"narrow VS94 rejects per-vertex position");
+    context->IASetInputLayout(radarZero.Get());check(!reader.readInstances(context,edvr::kHoloContactE,args,out),"narrow VS94 rejects zero step");
     context->IASetInputLayout(radar.Get());offsets.startInstance=15;
-    check(!reader.readInstances(context,input::kVs94,args,out),"narrow VS94 validates entire position instance range");
+    check(!reader.readInstances(context,edvr::kHoloContactE,args,out),"narrow VS94 validates entire position instance range");
     check(!reader.readInstances(context,Snapshot::kHud,args,out),"B779 has no narrow pool or VS94 evidence request");
 
     const char* wShader="float4 main(float4 p:POSITION):SV_Position{return p;}";

@@ -181,25 +181,25 @@ void nativeHudConstantCases(ID3D11Device* device,ID3D11DeviceContext* context,Ch
     // coherent three-range hit, then use fresh GPU bytes after invalidation.
     cb::reset();
     std::array<float,2048> sceneData{};std::array<float,256> drawData{};
-    for(unsigned i=0;i<12;++i)sceneData[233*4+i]=float(i+1);
-    for(unsigned i=0;i<16;++i){sceneData[270*4+i]=float(100+i);drawData[4*4+i]=float(200+i);}
+    for(unsigned i=0;i<12;++i)sceneData[232*4+i]=float(i+1);
+    for(unsigned i=0;i<16;++i){sceneData[269*4+i]=float(100+i);drawData[4*4+i]=float(200+i);}
     auto sceneBuffer=create(D3D11_USAGE_DEFAULT,sceneData.data(),true,sizeof(sceneData));
     auto drawBuffer=create(D3D11_USAGE_DEFAULT,drawData.data(),true,sizeof(drawData));
     ID3D11Buffer* bindings[]={drawBuffer.Get(),sceneBuffer.Get()};context->VSSetConstantBuffers(0,2,bindings);
     edvr::native_hud_projection::Reader reader;edvr::native_hud_projection::Reader::Snapshot snapshot;
     const auto initialReads=reader.gpuReads();
     check(reader.read(context,0,4,snapshot) && snapshot.cpuMirror && reader.gpuReads()==initialReads &&
-          std::memcmp(snapshot.scene.view,sceneData.data()+233*4,48)==0 &&
-          std::memcmp(snapshot.scene.clip,sceneData.data()+270*4,64)==0 &&
+          std::memcmp(snapshot.scene.view,sceneData.data()+232*4,48)==0 &&
+          std::memcmp(snapshot.scene.clip,sceneData.data()+269*4,64)==0 &&
           std::memcmp(snapshot.draw,drawData.data()+4*4,64)==0,
           "projection reader takes coherent original CB0/CB1 mirror with zero GPU reads");
-    sceneData[233*4]=501;sceneData[270*4]=502;drawData[4*4]=503;
+    sceneData[232*4]=501;sceneData[269*4]=502;drawData[4*4]=503;
     cb::invalidate(sceneBuffer.Get());cb::invalidate(drawBuffer.Get());
     context->UpdateSubresource(sceneBuffer.Get(),0,nullptr,sceneData.data(),0,0);
     context->UpdateSubresource(drawBuffer.Get(),0,nullptr,drawData.data(),0,0);
     check(reader.read(context,0,4,snapshot) && !snapshot.cpuMirror && reader.gpuReads()==initialReads+1 &&
-          std::memcmp(snapshot.scene.view,sceneData.data()+233*4,48)==0 &&
-          std::memcmp(snapshot.scene.clip,sceneData.data()+270*4,64)==0 &&
+          std::memcmp(snapshot.scene.view,sceneData.data()+232*4,48)==0 &&
+          std::memcmp(snapshot.scene.clip,sceneData.data()+269*4,64)==0 &&
           std::memcmp(snapshot.draw,drawData.data()+4*4,64)==0,
           "invalidated projection mirror falls back to fresh ordered GPU capture");
     cb::observeUpdate(context,sceneBuffer.Get(),0,nullptr,sceneData.data());

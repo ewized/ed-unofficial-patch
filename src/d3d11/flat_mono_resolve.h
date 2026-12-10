@@ -113,13 +113,13 @@ struct FlatMonoResolveFrame {
     // vendor's queried ranges; the resolver uses it only when the route
     // itself is not refused.
     uint32_t evalWidth = 0, evalHeight = 0;
-    float camera[6][4] = {}, previousCamera[6][4] = {}; // b1[270..275], unjittered unless rowsJitter* below says otherwise
+    float camera[6][4] = {}, previousCamera[6][4] = {}; // b1[269..274], unjittered unless rowsJitter* below says otherwise
     // Actual raster phases in render pixels, positive right/down. Camera rows
     // and engine scene snapshots above remain raw and unjittered. Zero defaults
     // preserve the current runtime until projection coverage is qualified.
     float jitterX = 0, jitterY = 0, previousJitterX = 0, previousJitterY = 0;
     // The raster phase the ROWS THEMSELVES carry, same unit and sign as the phases
-    // above. Nonzero only when the game derived b1[270..275] from a jittered
+    // above. Nonzero only when the game derived b1[269..274] from a jittered
     // frustum (the upstream camera injector, flat_camera_phase.h): rows 0..3 then
     // hold x += ndcX*w, y += ndcY*w, and the resolver removes it from camera,
     // previousCamera and the engine's scene snapshots before any reprojection.

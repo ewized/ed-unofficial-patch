@@ -46,8 +46,8 @@ public:
     struct Snapshot {
         Scene scene;
         float draw[16]{};
-        float rebase[4]{}; // original CB1[275], when requested
-        float scenePosition[4]{}; // original CB1[241], captured with rebase
+        float rebase[4]{}; // original CB1[274], when requested
+        float scenePosition[4]{}; // original CB1[240], captured with rebase
         bool hasRebase=false;
         // Exact COM objects/ranges remain retained through qualification.
         Ptr<ID3D11Buffer> sceneBuffer,drawBuffer;
@@ -70,7 +70,7 @@ public:
     void (*afterUnmapForTest)(ID3D11DeviceContext*,ID3D11Buffer*)=nullptr;
 #endif
     uint64_t gpuReads() const noexcept {return gpuReads_;}
-    // includeRebase captures both origin candidates, rows 241 and 275, in the
+    // includeRebase captures both origin candidates, rows 240 and 274, in the
     // same bound CB1 snapshot. Missing ranges leave every output unchanged.
     bool read(ID3D11DeviceContext* context,UINT drawSlot,UINT drawRow,Snapshot& out,bool includeRebase=false) {
         if(!context || context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE || drawSlot>=14)return false;
@@ -82,15 +82,15 @@ public:
         if(FAILED(qi) && qi!=E_NOINTERFACE)return false;
         Binding scene,draw;
         if(!binding(context,context1.Get(),1,scene) || !binding(context,context1.Get(),drawSlot,draw) ||
-           !range(scene,233,3) || !range(scene,270,4) || !range(draw,drawRow,4) ||
-           (includeRebase && (!range(scene,241,1) || !range(scene,275,1))))return false;
+           !range(scene,kViewRow,3) || !range(scene,kSceneProjectionClipRow,kSceneProjectionClipRows) || !range(draw,drawRow,4) ||
+           (includeRebase && (!range(scene,kScenePositionRow,1) || !range(scene,kRebaseRow,1))))return false;
         Snapshot candidate;candidate.hasRebase=includeRebase;
         const native_hud_constants::Range ranges[]={
-            {scene.buffer.Get(),(scene.first+233)*16,sizeof(candidate.scene.view),candidate.scene.view},
-            {scene.buffer.Get(),(scene.first+270)*16,sizeof(candidate.scene.clip),candidate.scene.clip},
+            {scene.buffer.Get(),(scene.first+kViewRow)*16,sizeof(candidate.scene.view),candidate.scene.view},
+            {scene.buffer.Get(),(scene.first+kSceneProjectionClipRow)*16,sizeof(candidate.scene.clip),candidate.scene.clip},
             {draw.buffer.Get(),(draw.first+drawRow)*16,sizeof(candidate.draw),candidate.draw},
-            {scene.buffer.Get(),(scene.first+275)*16,sizeof(candidate.rebase),candidate.rebase},
-            {scene.buffer.Get(),(scene.first+241)*16,sizeof(candidate.scenePosition),candidate.scenePosition}};
+            {scene.buffer.Get(),(scene.first+kRebaseRow)*16,sizeof(candidate.rebase),candidate.rebase},
+            {scene.buffer.Get(),(scene.first+kScenePositionRow)*16,sizeof(candidate.scenePosition),candidate.scenePosition}};
         if(native_hud_constants::copyRanges(context,ranges,includeRebase?5:3)){
             candidate.sceneBuffer=scene.buffer;candidate.drawBuffer=draw.buffer;
             candidate.sceneFirst=scene.first;candidate.sceneCount=scene.count;
@@ -134,11 +134,11 @@ private:
         bool ready=false;
         __try {
             g_flatComputeInternal=true;
-            copy(context,staging,0,*scene,233,3);
-            copy(context,staging,sizeof(candidate->scene.view),*scene,270,4);
+            copy(context,staging,0,*scene,kViewRow,3);
+            copy(context,staging,sizeof(candidate->scene.view),*scene,kSceneProjectionClipRow,kSceneProjectionClipRows);
             copy(context,staging,sizeof(Scene),*draw,drawRow,4);
-            if(includeRebase)copy(context,staging,sizeof(Scene)+sizeof(candidate->draw),*scene,275,1);
-            if(includeRebase)copy(context,staging,sizeof(Scene)+sizeof(candidate->draw)+sizeof(candidate->rebase),*scene,241,1);
+            if(includeRebase)copy(context,staging,sizeof(Scene)+sizeof(candidate->draw),*scene,kRebaseRow,1);
+            if(includeRebase)copy(context,staging,sizeof(Scene)+sizeof(candidate->draw)+sizeof(candidate->rebase),*scene,kScenePositionRow,1);
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if(FAILED(context->Map(staging,0,D3D11_MAP_READ,0,&mapped)))__leave;
             reader->mapped_=true;

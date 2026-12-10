@@ -70,9 +70,9 @@ void nativeHudLiveCases(Rig& rig) {
         drawRows={};sceneRows={};
         drawRows[4]={sx,0,cx,0};drawRows[5]={0,sy,cy,0};
         drawRows[6]={0,0,0,.025f};drawRows[7]={0,0,1,0};
-        sceneRows[233][0]=sceneRows[234][1]=sceneRows[235][2]=1;
+        sceneRows[232][0]=sceneRows[233][1]=sceneRows[234][2]=1;
         for(unsigned row=0;row<4;++row)for(unsigned column=0;column<4;++column)
-            sceneRows[270+row][column]=drawRows[4+column][row];
+            sceneRows[269+row][column]=drawRows[4+column][row];
         rig.ctx->UpdateSubresource(projection.Get(),0,nullptr,drawRows.data(),0,0);
         rig.ctx->UpdateSubresource(scene.Get(),0,nullptr,sceneRows.data(),0,0);
     };
@@ -178,7 +178,7 @@ void nativeHudLiveCases(Rig& rig) {
         takeOriginal(0,0);replay();phaseCheck(!g_nativeHudPhases[0].failure,"negative control first proves same-resource live admission");
         takeOriginal(0,1);
         const auto frozen=pairSource;
-        if(negative==0){sceneRows[270][0]*=1.25f;rig.ctx->UpdateSubresource(scene.Get(),0,nullptr,sceneRows.data(),0,0);}
+        if(negative==0){sceneRows[269][0]*=1.25f;rig.ctx->UpdateSubresource(scene.Get(),0,nullptr,sceneRows.data(),0,0);}
         if(negative==1){drawRows[4][0]*=1.25f;rig.ctx->UpdateSubresource(projection.Get(),0,nullptr,drawRows.data(),0,0);}
         if(negative==2){
             ++pairSource.temporalCurrent.recommendedWidth;

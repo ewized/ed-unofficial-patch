@@ -12,7 +12,7 @@
 // window was made per-monitor aware, but Elite had already measured the monitor while unaware, read 2560x1440, and
 // made a 2560x1440 borderless window in the top left corner of the 3840x2160 screen. Elite measures with user32
 // imports of its executable (GetSystemMetrics, GetMonitorInfoA, EnumDisplayMonitors, EnumDisplaySettingsA,
-// EnumDisplayDevicesA; dumpbin /imports, build 334925). So DllMain swaps those import slots, and CreateWindowExW's,
+// EnumDisplayDevicesA; dumpbin /imports, build 337337). So DllMain swaps those import slots, and CreateWindowExW's,
 // for hooks: the first to run evaluates only the launch profile (runtime_profile.h: edup_profile.ini, Settings.xml,
 // command line) and calls SetProcessDpiAwarenessContext in the flat profile, stashing the result for
 // nativeResolutionStartup() to log once ED-UP's log opens. Full ED-UP start-up (proxy chaining, plugins, signature

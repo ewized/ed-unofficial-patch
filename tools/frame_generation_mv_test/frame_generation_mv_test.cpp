@@ -119,8 +119,10 @@ struct Rig {
         D3D11_SUBRESOURCE_DATA initial{}; initial.pSysMem=record.data();
         require(device->CreateBuffer(&desc,&initial,&enginePool),"engine pool");
         require(device->CreateShaderResourceView(enginePool.Get(),nullptr,&poolView),"engine pool view");
+        // Current and previous samples use build 337337 clip rows 269..272
+        // with a zero origin at row 274.
         std::array<float,277*4> rows{};
-        rows[270*4]=rows[271*4+1]=rows[272*4+3]=1; rows[273*4+2]=.25f;
+        rows[269*4]=rows[270*4+1]=rows[271*4+3]=1; rows[272*4+2]=.25f;
         desc={}; desc.ByteWidth=sizeof(rows); desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         initial.pSysMem=rows.data();
         require(device->CreateBuffer(&desc,&initial,&engineScene),"engine projection rows");

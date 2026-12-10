@@ -2,15 +2,20 @@
 // The original draw's camera projection, measured before native HUD replay.
 // This proves a lens, not an object's attachment or a resource's lifetime.
 #include "native_hud_phase_math.h"
+#include "scene_projection_capture.h"
 #include "../common/temporal_math.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
 namespace edvr::native_hud_projection {
+inline constexpr unsigned kViewRow = 232;
+inline constexpr unsigned kScenePositionRow = 240;
+inline constexpr unsigned kRebaseRow = 274;
+
 struct Scene {
-    float view[12]{};       // CB1 float 932: view-to-world axes and origin
-    float clip[16]{};       // CB1 rows 270..273: scalar-weighted clip columns
+    float view[12]{};       // CB1 float 928: view-to-world axes and origin
+    float clip[16]{};       // CB1 rows 269..272: scalar-weighted clip columns
 };
 struct Measured {
     openxr::RawFov tangents{};

@@ -1,17 +1,18 @@
 #pragma once
 // Read-only CPU evidence, not camera admission or a mismatch verdict. The
 // mapped scene layout is owned by temporalPassNoteSceneWrite: FLOATS
-// 932..943 (three measured view rows). flatProjectionDrawRecipes and
-// flatJitterForwardColumns own b1 CONSTANTS 270..273 (four clip columns).
+// 928..939 (three measured view rows). The scene projection layout also
+// identifies b1 constants 269..272 (four clip columns).
 // A bound buffer alone does not prove that a shader consumes either span.
 #include "../common/temporal_math.h"
+#include "scene_projection_capture.h"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 
 namespace edvr::ui_fg_camera_probe {
-constexpr uint32_t kViewFloatOffset = 932, kViewFloats = 12;
-constexpr uint32_t kClipConstantOffset = 270, kClipFloats = 16;
+constexpr uint32_t kViewFloatOffset = 928, kViewFloats = 12;
+constexpr uint32_t kClipConstantOffset = kSceneProjectionClipRow, kClipFloats = 16;
 constexpr uint32_t kViewByteOffset = kViewFloatOffset * sizeof(float);
 constexpr uint32_t kClipByteOffset = kClipConstantOffset * 16;
 enum class Rows { Known, Unbound, UnknownBuffer, WrongSequence, OffsetUnsupported,
