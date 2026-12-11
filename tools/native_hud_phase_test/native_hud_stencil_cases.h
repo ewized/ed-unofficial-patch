@@ -66,7 +66,7 @@ void nativeHudStencilCases(Rig& rig) {
         if(!result)throw std::runtime_error("stencil buffer");return result;
     };
     auto vertex=buffer(6*12,D3D11_BIND_VERTEX_BUFFER),projection=buffer(8*16,D3D11_BIND_CONSTANT_BUFFER);
-    auto scene=buffer(274*16,D3D11_BIND_CONSTANT_BUFFER),material=buffer(16,D3D11_BIND_CONSTANT_BUFFER);
+    auto scene=buffer(275*16,D3D11_BIND_CONSTANT_BUFFER),material=buffer(16,D3D11_BIND_CONSTANT_BUFFER);
     const float color[4]={.25f,.125f,.375f,0};rig.ctx->UpdateSubresource(material.Get(),0,nullptr,color,0,0);
     D3D11_BLEND_DESC blendDesc{};auto& rt=blendDesc.RenderTarget[0];rt.BlendEnable=TRUE;
     rt.SrcBlend=rt.DestBlend=rt.SrcBlendAlpha=rt.DestBlendAlpha=D3D11_BLEND_ONE;
@@ -120,12 +120,14 @@ void nativeHudStencilCases(Rig& rig) {
             const auto& t=pairSource.temporalCurrent.frusta[eye];
             const double l=t[0]-g_stubs.jx*(double(t[1])-t[0])/kEyeW,r=t[1]-g_stubs.jx*(double(t[1])-t[0])/kEyeW;
             const double top=t[2]+g_stubs.jy*(double(t[3])-t[2])/kEyeH,bottom=t[3]+g_stubs.jy*(double(t[3])-t[2])/kEyeH;
-            std::array<std::array<float,4>,8> rows{};std::array<std::array<float,4>,274> sceneRows{};
+            std::array<std::array<float,4>,8> rows{};std::array<std::array<float,4>,275> sceneRows{};
             rows[4]={float(2/(r-l)),0,float(-(r+l)/(r-l)),0};
             rows[5]={0,float(2/(bottom-top)),float(-(bottom+top)/(bottom-top)),0};
             rows[6]={0,0,0,.025f};rows[7]={0,0,1,0};
             sceneRows[232][0]=sceneRows[233][1]=sceneRows[234][2]=1;
             for(unsigned row=0;row<4;++row)for(unsigned col=0;col<4;++col)sceneRows[269+row][col]=rows[4+col][row];
+            // Fixture B uses the origin at zero; keep that row bound with its camera.
+            sceneRows[274]={0,0,0,0};
             rig.ctx->UpdateSubresource(projection.Get(),0,nullptr,rows.data(),0,0);
             rig.ctx->UpdateSubresource(scene.Get(),0,nullptr,sceneRows.data(),0,0);
             const V points[6]={{-.32,-.25,-1.1},{-.32,.25,-1.1},{.32,.25,-1.1},

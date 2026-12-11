@@ -3951,6 +3951,7 @@ void nativeHudPanelProbe(ID3D11DeviceContext* ctx,unsigned eye,uint64_t sequence
 // and rows without another GPU read or changing either camera's admission.
 void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
                           const native_hud_projection::Reader::Snapshot& draw,
+                          const float drawCamera[12],
                           const native_hud_camera::Pair& cameras,
                           native_hud_camera::Refusal refusal,uint64_t now=nowMs()) {
     static unsigned samples=0;static uint64_t lastMs=0;
@@ -3981,6 +3982,7 @@ void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
         previous.firstConstant,previous.constantCount,previous.sceneFrame,previous.drawOrdinal,unsigned(current.valid),
         static_cast<const void*>(draw.drawBuffer.Get()),draw.drawFirst,draw.drawCount,unsigned(draw.cpuMirror));
     nativeHudProbeRows("camera",sample,"hud_view",draw.scene.view,12);
+    nativeHudProbeRows("camera",sample,"hud_draw_camera",drawCamera,12);
     nativeHudProbeRows("camera",sample,"hud_clip",draw.scene.clip,16);
     nativeHudProbeRows("camera",sample,"hud_draw",draw.draw,16);
     nativeHudProbeRows("camera",sample,"world_current_view",current.rows,12);
@@ -4029,10 +4031,13 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         }
         native_hud_projection::Reader::Snapshot captured;
         g_nativeHudGeometryDetail="bound_constant_ranges";
-        if(!g_nativeHudProjectionReader.read(ctx,clip.slot,clip.row,captured))return false;
+        if(!g_nativeHudProjectionReader.read(ctx,clip.slot,clip.row,captured,true))return false;
         native_hud_projection::Measured measured;
         g_nativeHudGeometryDetail="scene_projection_measure";
         if(!native_hud_projection::measure(captured.scene,measured))return false;
+        float drawCamera[12]{};
+        g_nativeHudGeometryDetail="draw_camera_origin";
+        if(!captured.hasRebase || !native_hud_projection::cameraRows(measured,captured.rebase,drawCamera))return false;
         D3D11_VIEWPORT viewport{};UINT viewports=1;ctx->RSGetViewports(&viewports,&viewport);
         g_nativeHudGeometryDetail="source_viewport";
         if(viewports!=1 || viewport.TopLeftX!=0 || viewport.TopLeftY!=0 ||
@@ -4104,7 +4109,7 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
             }
         }
         XrPosef measuredEye{};
-        const auto camera=native_hud_camera::qualify(cameras,captured.scene.view,pair,eye,measuredEye);
+        const auto camera=native_hud_camera::qualify(cameras,drawCamera,pair,eye,measuredEye);
         switch(camera){
         case native_hud_camera::Refusal::Unavailable:g_nativeHudGeometryDetail="camera_unavailable";break;
         case native_hud_camera::Refusal::SourceIdentity:g_nativeHudGeometryDetail="camera_source_identity";break;
@@ -4114,7 +4119,7 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         case native_hud_camera::Refusal::None:break;
         }
         if(camera!=native_hud_camera::Refusal::None){
-            nativeHudCameraProbe(eye,vs,ps,captured,cameras,camera);
+            nativeHudCameraProbe(eye,vs,ps,captured,drawCamera,cameras,camera);
             return false;
         }
         native_hud_phase::Source stillCurrent;

@@ -66,4 +66,58 @@ inline void candidateOwnerCases(){
     selected.valid=true;
     check(!needsCapture(selected,81,121),"world candidate: first qualified sample closes current-frame search");
     check(needsCapture(selected,82,121) && needsCapture(selected,81,122),"world candidate: previous frame or sequence never closes current search");
+    // Dec 11 cockpit capture, sample 11: the world draw's shader-visible
+    // projection is current, but CB1's unrelated view rows are stale.
+    native_hud_projection::Scene cockpit{};
+    const float staleView[12]={
+        .997442126f,.0413213372f,.0583226345f,-1.64050436f,
+        .00000914558586f,.815888047f,-.578209758f,-.94734776f,
+        -.071477145f,.576731324f,.813800871f,1.41792691f};
+    const float worldClip[16]={
+        .443995714f,-.74170059f,0.f,.108999796f,
+        -.747594357f,-.421759993f,0.f,.0252835583f,
+        -.199280828f,-.25412178f,0.f,-.993720174f,
+        0.f,0.f,.0250000004f,0.f};
+    std::memcpy(cockpit.view,staleView,sizeof(staleView));
+    std::memcpy(cockpit.clip,worldClip,sizeof(worldClip));
+    const openxr::RawFov cockpitLens{-1.42314863f,.895583749f,-1.3259871f,.958194673f};
+    native_hud_projection::Measured cockpitMeasured;
+    check(captureProjection(cockpit,cockpitLens,&cockpitMeasured)==CandidateRefusal::None,
+        "world candidate: shader projection qualifies despite stale unrelated view rows");
+    const float leftOrigin[4]={-1.71346426f,-.79133904f,.196817636f,0.f};
+    float leftCamera[12]{};
+    check(native_hud_projection::cameraRows(cockpitMeasured,leftOrigin,leftCamera) &&
+          !sameRows(leftCamera,cockpit.view) &&
+          std::fabs(leftCamera[2]-worldClip[3])<1.e-6f &&
+          std::fabs(leftCamera[6]-worldClip[7])<1.e-6f &&
+          std::fabs(leftCamera[10]-worldClip[11])<1.e-6f &&
+          leftCamera[3]==leftOrigin[0] && leftCamera[7]==leftOrigin[1] && leftCamera[11]==leftOrigin[2],
+        "world candidate: actual projection and bound rebase reconstruct the left eye");
+    const float rightClip[16]={
+        .399776846f,-.742527306f,0.f,.108999781f,
+        -.763988018f,-.422267914f,0.f,.0252835434f,
+        .23161532f,-.255467683f,0.f,-.993720174f,
+        0.f,0.f,.0250000004f,0.f};
+    auto right=cockpit;std::memcpy(right.clip,rightClip,sizeof(rightClip));
+    const openxr::RawFov rightLens{-.914056301f,1.38806713f,-1.32571864f,.955574989f};
+    native_hud_projection::Measured rightMeasured;
+    const float rightOrigin[4]={-1.68236017f,-.847236991f,.19880712f,0.f};
+    float rightCamera[12]{};
+    check(captureProjection(right,rightLens,&rightMeasured)==CandidateRefusal::None &&
+          native_hud_projection::cameraRows(rightMeasured,rightOrigin,rightCamera) &&
+          std::fabs(rightCamera[0]-leftCamera[0])<1.e-6f &&
+          std::fabs(rightCamera[1]-leftCamera[1])<1.e-6f &&
+          std::fabs(rightCamera[2]-leftCamera[2])<1.e-6f &&
+          std::hypot(std::hypot(double(rightCamera[3]-leftCamera[3]),double(rightCamera[7]-leftCamera[7])),
+                     double(rightCamera[11]-leftCamera[11]))>.06,
+        "world candidate: captured eyes share orientation and retain stereo origins");
+    auto wrongLens=cockpitLens;wrongLens.left+=.1f;
+    check(captureProjection(cockpit,wrongLens)==CandidateRefusal::FieldOfView,
+        "world candidate: wrong advertised lens still refuses the shader projection");
+    auto invalidOrigin=std::array<float,4>{leftOrigin[0],leftOrigin[1],leftOrigin[2],leftOrigin[3]};
+    invalidOrigin[0]=std::numeric_limits<float>::quiet_NaN();
+    auto unchangedCamera=std::array<float,12>{};unchangedCamera.fill(17.f);
+    check(!native_hud_projection::cameraRows(cockpitMeasured,invalidOrigin.data(),unchangedCamera.data()) &&
+          unchangedCamera[0]==17.f && unchangedCamera[3]==17.f,
+        "world candidate: invalid bound origin cannot publish camera rows");
 }

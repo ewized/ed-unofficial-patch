@@ -6715,11 +6715,10 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
             attempt.configGeneration=source.current.configGeneration;attempt.historyGeneration=source.historyGeneration;
             attempt.rtvGeneration=rtvGeneration;attempt.dsvGeneration=dsvGeneration;attempt.vertexShader=vertexShaderHash;
             attempt.revision=revision;attempt.expected=expected;attempt.viewport=viewport;
-            constexpr UINT rebaseEnd=native_hud_projection::kRebaseRow+1;
-            const bool includeRebase=native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed) &&
-                captured.sceneCount>=rebaseEnd &&
-                uint64_t(captured.sceneFirst)+rebaseEnd<=desc.ByteWidth/16;
-            if(!g_nativeHudCameraReader.read(ctx,1,kSceneProjectionClipRow,captured,includeRebase) || captured.sceneBuffer!=attempt.buffer ||
+            // The projection's own basis can be current while CB1's separate
+            // view rows lag. The draw's subtracted origin must be captured in
+            // this same binding snapshot to reconstruct its camera.
+            if(!g_nativeHudCameraReader.read(ctx,1,kSceneProjectionClipRow,captured,true) || captured.sceneBuffer!=attempt.buffer ||
                captured.sceneFirst!=attempt.first || captured.sceneCount!=attempt.count)return;
             native_hud_constants::Revision after{};
             if(revisionKnown && (!native_hud_constants::revision(ctx,captured.sceneBuffer.Get(),after) ||
@@ -6727,15 +6726,18 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
                 attempt.attempted=false;return;
             }
             if(nativeTemporalFrameSequence()!=sequence)return;
-            reason=native_hud_camera::captureProjection(captured.scene,expected);
+            native_hud_projection::Measured measured;
+            reason=native_hud_camera::captureProjection(captured.scene,expected,&measured);
+            auto& camera=g_rigidDraw[eye].nativeHud;
+            if(reason==native_hud_camera::CandidateRefusal::None &&
+               (!captured.hasRebase || !native_hud_projection::cameraRows(measured,captured.rebase,camera.rows)))
+                reason=native_hud_camera::CandidateRefusal::BoundConstants;
             attempt.attempted=revisionKnown;
             if(reason!=native_hud_camera::CandidateRefusal::None) {
                 nativeHudWorldCandidateProbe(unsigned(eye),vertexShaderHash,source,captured,expected,revision,after,
                     revisionKnown,viewport,target,rtvGeneration,dsvGeneration,reason);
                 return;
             }
-            auto& camera=g_rigidDraw[eye].nativeHud;
-            std::memcpy(camera.rows,captured.scene.view,sizeof(camera.rows));
             camera.sequence=sequence;camera.generation=source.current.generation;
             camera.referenceGeneration=source.current.referenceGeneration;
             camera.vertexShader=vertexShaderHash;camera.resource=reinterpret_cast<uintptr_t>(resource);

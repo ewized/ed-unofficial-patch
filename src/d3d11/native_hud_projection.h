@@ -14,12 +14,13 @@ inline constexpr unsigned kScenePositionRow = 240;
 inline constexpr unsigned kRebaseRow = 274;
 
 struct Scene {
-    float view[12]{};       // CB1 float 928: view-to-world axes and origin
+    float view[12]{};       // CB1 float 928: diagnostic; may lag the draw's clip camera
     float clip[16]{};       // CB1 rows 269..272: scalar-weighted clip columns
 };
 struct Measured {
     openxr::RawFov tangents{};
     double depthA=0, depthB=0;
+    float cameraRows[12]{}; // rotation decoded from the shader's clip columns
 };
 inline double dot3(const double a[3], const double b[3]) noexcept {
     return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
@@ -29,28 +30,34 @@ inline bool close(double a,double b,double tolerance=1.e-5) noexcept {
         std::fabs(a-b)<=tolerance*(1.+(std::max)(std::fabs(a),std::fabs(b)));
 }
 
-// The camera axes identify the components of P*V without treating a clip row
-// as an arbitrary unit vector. In particular, the asymmetric offsets are part
-// of the lens. Retain them when comparing with the current eye's jittered FOV.
+// Recover the draw's camera from its shader-visible P*V. CB1's separate view
+// rows can describe another camera, even while this projection is current.
+// Unit W, orthogonal X/Y, handedness and the metric depth law make the
+// decomposition unique; the caller separately checks the advertised lens.
 inline bool measure(const Scene& scene,Measured& out) noexcept {
-    if(!temporalRowsAreRotation(scene.view))return false;
     for(float value:scene.clip)if(!std::isfinite(value))return false;
-    double axes[3][3]{},clip[4][3]{};
-    for(unsigned axis=0;axis<3;++axis)for(unsigned row=0;row<3;++row)
-        axes[axis][row]=scene.view[row*4+axis];
+    double clip[4][3]{};
     for(unsigned component=0;component<4;++component)for(unsigned row=0;row<3;++row)
         clip[component][row]=scene.clip[row*4+component];
-    for(unsigned row=0;row<3;++row)
-        if(!close(clip[3][row],axes[2][row]))return false;
-    const double sx=dot3(clip[0],axes[0]),sy=dot3(clip[1],axes[1]);
-    const double cx=dot3(clip[0],axes[2]),cy=dot3(clip[1],axes[2]);
-    const double a=dot3(clip[2],axes[2]);
-    if(!(sx>1.e-6 && sy>1.e-6) || !close(dot3(clip[0],axes[1]),0.) ||
-        !close(dot3(clip[1],axes[0]),0.))return false;
-    for(unsigned row=0;row<3;++row)
-        if(!close(clip[0][row],sx*axes[0][row]+cx*axes[2][row]) ||
-           !close(clip[1][row],sy*axes[1][row]+cy*axes[2][row]) ||
-           !close(clip[2][row],a*axes[2][row]))return false;
+    const double ww=dot3(clip[3],clip[3]);
+    if(!close(ww,1.))return false;
+    const double invW=1./std::sqrt(ww);
+    double forward[3]{},right[3]{},up[3]{};
+    for(unsigned row=0;row<3;++row)forward[row]=clip[3][row]*invW;
+    const double cx=dot3(clip[0],forward),cy=dot3(clip[1],forward);
+    for(unsigned row=0;row<3;++row){
+        right[row]=clip[0][row]-cx*forward[row];
+        up[row]=clip[1][row]-cy*forward[row];
+    }
+    const double sx=std::sqrt(dot3(right,right)),sy=std::sqrt(dot3(up,up));
+    if(!(sx>1.e-6 && sy>1.e-6) || !std::isfinite(sx) || !std::isfinite(sy))return false;
+    for(unsigned row=0;row<3;++row){right[row]/=sx;up[row]/=sy;}
+    const double handed=(right[1]*up[2]-right[2]*up[1])*forward[0]+
+        (right[2]*up[0]-right[0]*up[2])*forward[1]+
+        (right[0]*up[1]-right[1]*up[0])*forward[2];
+    if(!close(dot3(right,up),0.) || !close(handed,1.))return false;
+    const double a=dot3(clip[2],clip[3])/ww;
+    for(unsigned row=0;row<3;++row)if(!close(clip[2][row],a*clip[3][row]))return false;
     // The scene position has already been subtracted by world-position VSs.
     // Its projection therefore has no X/Y/W translation term.
     if(!close(scene.clip[12],0.) || !close(scene.clip[13],0.) ||
@@ -63,7 +70,23 @@ inline bool measure(const Scene& scene,Measured& out) noexcept {
     if(!native_hud_phase::usableTangents(candidate.tangents))return false;
     candidate.depthA=a;candidate.depthB=scene.clip[14];
     if(!(candidate.depthA<=0. && candidate.depthB>0.))return false;
+    for(unsigned row=0;row<3;++row){
+        candidate.cameraRows[row*4]=float(right[row]);
+        candidate.cameraRows[row*4+1]=float(up[row]);
+        candidate.cameraRows[row*4+2]=float(forward[row]);
+    }
     out=candidate;return true;
+}
+// CB1[274] is the original world draw's subtracted origin. Keep it from the
+// same binding snapshot as the clip matrix; a missing origin cannot name a
+// camera or a reference-space translation.
+inline bool cameraRows(const Measured& measured,const float rebase[4],float out[12]) noexcept {
+    if(!rebase || !out)return false;
+    for(unsigned i=0;i<4;++i)if(!std::isfinite(rebase[i]))return false;
+    float candidate[12];std::memcpy(candidate,measured.cameraRows,sizeof(candidate));
+    for(unsigned row=0;row<3;++row)candidate[row*4+3]=rebase[row];
+    if(!temporalRowsAreRotation(candidate))return false;
+    std::memcpy(out,candidate,sizeof(candidate));return true;
 }
 inline bool matches(const Measured& measured,const openxr::RawFov& expected) noexcept {
     return close(measured.tangents.left,expected.left) &&

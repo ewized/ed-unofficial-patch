@@ -91,12 +91,13 @@ inline const char* candidateRefusalName(CandidateRefusal reason) noexcept {
 // This proves a consistent eye lens, not camera identity: qualify still joins
 // the HUD camera and tests the independently captured A/B reference transform.
 inline CandidateRefusal captureProjection(const native_hud_projection::Scene& scene,
-                                         const openxr::RawFov& expected) noexcept {
-    if(!finiteRows(scene.view))return CandidateRefusal::CameraRows;
+                                         const openxr::RawFov& expected,
+                                         native_hud_projection::Measured* out=nullptr) noexcept {
     native_hud_projection::Measured measured;
     if(!native_hud_projection::measure(scene,measured))return CandidateRefusal::Projection;
     if(!native_hud_phase::usableTangents(expected) ||
        !native_hud_projection::matches(measured,expected))return CandidateRefusal::FieldOfView;
+    if(out)*out=measured;
     return CandidateRefusal::None;
 }
 

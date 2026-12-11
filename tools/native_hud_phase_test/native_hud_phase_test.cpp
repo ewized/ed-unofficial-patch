@@ -594,7 +594,8 @@ void nativeHudPanelProbeCases(Rig& rig){
     std::memcpy(cameras.current.rows,held.scene.view,sizeof(cameras.current.rows));
     cameras.current.rows[3]+=1;
     const auto cameraReads=g_nativeHudProjectionReader.gpuReads();
-    nativeHudCameraProbe(0,0xE904566E3F50C11Full,panelPs,held,cameras,native_hud_camera::Refusal::BoundCamera,10000);
+    nativeHudCameraProbe(0,0xE904566E3F50C11Full,panelPs,held,held.scene.view,cameras,
+                         native_hud_camera::Refusal::BoundCamera,10000);
     phaseCheck(g_nativeHudProjectionReader.gpuReads()==cameraReads,
         "camera probe logs held snapshots without any extra GPU read");
     phaseCheck(same(before,take(rig.ctx.Get())) && replayIssues==issues && panelProbeCaptureCalls==captures+2,

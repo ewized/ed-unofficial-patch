@@ -36,7 +36,7 @@ void nativeHudLiveCases(Rig& rig) {
     };
     auto vertices=buffer(6*16,D3D11_BIND_VERTEX_BUFFER);
     auto projection=buffer(8*16,D3D11_BIND_CONSTANT_BUFFER);
-    auto scene=buffer(274*16,D3D11_BIND_CONSTANT_BUFFER);
+    auto scene=buffer(275*16,D3D11_BIND_CONSTANT_BUFFER);
     auto material=buffer(16,D3D11_BIND_CONSTANT_BUFFER);
     ComPtr<ID3D11BlendState> blends[3];
     for(unsigned op=0;op<3;++op){
@@ -55,7 +55,7 @@ void nativeHudLiveCases(Rig& rig) {
     native_hud_camera::pairProvider.store(&fixtureWorldCamera);
     sourceAvailable=true;
     std::array<std::array<float,4>,8> drawRows{};
-    std::array<std::array<float,4>,274> sceneRows{};
+    std::array<std::array<float,4>,275> sceneRows{};
     unsigned publishedPhases=0,comparedPixels=0,refusedSources=0;
 
     // Build the original shader's positive-Z projection independently of the
@@ -74,6 +74,9 @@ void nativeHudLiveCases(Rig& rig) {
         sceneRows[232][0]=sceneRows[233][1]=sceneRows[234][2]=1;
         for(unsigned row=0;row<4;++row)for(unsigned column=0;column<4;++column)
             sceneRows[269+row][column]=drawRows[4+column][row];
+        // Fixture B's world basis has a zero origin. The live reader requires
+        // CB1[274] from the same snapshot as the clip camera.
+        sceneRows[274]={0,0,0,0};
         rig.ctx->UpdateSubresource(projection.Get(),0,nullptr,drawRows.data(),0,0);
         rig.ctx->UpdateSubresource(scene.Get(),0,nullptr,sceneRows.data(),0,0);
     };

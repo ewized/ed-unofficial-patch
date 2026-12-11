@@ -203,7 +203,8 @@ inline void nativeHudProjectionCases(ID3D11Device* device,ID3D11DeviceContext* c
     phaseCheck(!sameSpatialProjection(scene,draw,false) && !uniformProjection(draw,false,measured),"different horizontal projection fails both checks");
     draw[0]/=1.2f;
     auto changed=scene;changed.view[1]=.5f;
-    phaseCheck(!measure(changed,measured),"nonrigid camera rows refuse");
+    phaseCheck(measure(changed,measured) && matches(measured,expected),
+        "unrelated view rows cannot override the shader-bound projection");
     changed=scene;changed.clip[3]=.1f;
     phaseCheck(!measure(changed,measured),"different homogeneous denominator refuses");
     changed=scene;changed.clip[13]=2.f;

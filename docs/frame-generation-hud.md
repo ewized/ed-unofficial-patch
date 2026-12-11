@@ -21,9 +21,9 @@ Build `11298b526` retargeted the native path to 337337 and passed 221
 scheduled Windows test jobs. The cockpit run requested 2x and presented
 zero generated frames. The renderer rejected a world candidate's projection
 and later could not join a world-camera pair for the normal-space dust draw.
-The December 10 review adds bounded diagnostics for this refusal. These
-diagnostics and the tested recovery fixes preserve the camera, attachment,
-depth, and pose checks. Headset validation remains pending.
+December 11 diagnostics show that CB1's separate view rows can lag the
+shader-bound projection. The candidate reconstructs the camera from that
+projection and its bound origin. Headset validation remains pending.
 
 HUD Panels at 100% and above selects the native route for 2x/3x: interpolate
 the world alone, then compose supported native HUD geometry at the generated
@@ -58,6 +58,19 @@ explicit higher config multipliers are retained; the new native HUD route is
 limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
+
+- December 11, 337337, `b457ef2c4`: the installed 2x cockpit run reports GPU
+  maximum 6, `source_pairs=0`, `generated_pairs=0` and UI refusal 7. Both eyes'
+  world candidate matrices have shader-bound lenses within 1.7e-7 of the
+  advertised frusta and their clip columns reconstruct orthonormal cameras.
+  The bound rebase values place the two eyes about 6.4 cm apart. At sample 11,
+  CB1's view rows point far from that projection, so the old decoder refuses
+  before publishing a world-camera pair; the normal-space dust then refuses
+  with `geometry=world_camera_pair`. Ruled out: GPU limit, Auto threshold, a
+  stale DLL, and missing guide capture. A regression using those exact matrix
+  values fails the old native HUD rig. The replacement decodes the shader's
+  clip columns and retains the origin from the same bound snapshot; live
+  activation and HUD placement still require a headset run.
 
 - Desktop submit checks covered two ways provider history could change while
   an imported image was being submitted. A cut inside the status getter could
