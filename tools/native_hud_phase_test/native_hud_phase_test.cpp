@@ -506,6 +506,10 @@ namespace {
 void nativeHudPanelProbeCases(Rig& rig){
     using namespace edvr;
     const auto checksBefore=g_checks,failuresBefore=g_fails;
+    auto& cfg=Config::get();
+    const auto savedDeveloper=cfg.getString("menu.developer","off");
+    cfg.set("menu.developer","on");
+    uiLayerConfigure(cfg);
     const auto savedFamily=g_draw.family;
     g_draw.family=UiLayerFamily::kHolo;
     constexpr uint64_t panelVs337337[] = {0x9A80F437CC6C9D3Cull,0x85CA0AD783DA26B9ull,0xF021E50C34D03EA8ull};
@@ -609,7 +613,7 @@ void nativeHudPanelProbeCases(Rig& rig){
     auto& vsSlot=detail::g_bindingSlots[static_cast<size_t>(BindSlot::Vs)];
     auto& psSlot=detail::g_bindingSlots[static_cast<size_t>(BindSlot::Ps)];
     const auto savedVs=vsSlot,savedPs=psSlot;
-    auto& cfg=Config::get();cfg.set("fix.ui_quality","100");cfg.set("fix.temporal_aa","dlss");cfg.set("fix.hud_antialiasing","off");
+    cfg.set("fix.ui_quality","100");cfg.set("fix.temporal_aa","dlss");cfg.set("fix.hud_antialiasing","off");
     uiLayerConfigure(cfg);native_hud_phase::enabled.store(true);
     native_hud_phase::sourceProvider.store(&phaseProvider);sourceAvailable=true;sourcePair(2,980);
     g_nativeHudPhases[0].sequence=980;g_nativeHudPhases[0].failure=16;
@@ -651,6 +655,26 @@ void nativeHudPanelProbeCases(Rig& rig){
     phaseCheck(g_nativeHudProjectionReader.gpuReads()==statusReads+1 &&
         g_nativeHudPhases[0].sequence==980 && g_nativeHudPhases[0].failure==16 && replayIssues==issues,
         "fresh occupied status admits exactly one panel read on a refused source without LoadGame");
+    // A fresh eligible draw after a live settings change must skip readback
+    // before taking a sample from the existing quota.
+    panelProbeClock+=3000;
+    panelProbeStatus.statusContentMs=panelProbeClock-1;
+    const auto toggleReads=g_nativeHudProjectionReader.gpuReads();
+    const auto toggleCaptures=panelProbeCaptureCalls;
+    psSlot.hash=kUiPanelPs[1]; // This shader pair has not been saved yet.
+    cfg.set("menu.developer","off");
+    uiLayerConfigure(cfg);
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==toggleReads && panelProbeCaptureCalls==toggleCaptures &&
+        g_nativeHudPhases[0].failure==16 && replayIssues==issues,
+        "developer mode off skips the panel probe and preserves the production refusal");
+    cfg.set("menu.developer","on");
+    uiLayerConfigure(cfg);
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==toggleReads+1 && panelProbeCaptureCalls==toggleCaptures+2,
+        "developer mode on reads and captures the pair skipped while off");
+    cfg.set("menu.developer",savedDeveloper.c_str());
+    uiLayerConfigure(cfg);
     g_clockForTest=savedClock;panelProbeStatus=savedStatus;
     g_stubs.journalKnown=savedKnown;g_stubs.journalOnFoot=savedOnFoot;
     g_flatComputeInternal=savedInternal;g_draw=savedDraw;vsSlot=savedVs;psSlot=savedPs;

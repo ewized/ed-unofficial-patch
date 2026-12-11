@@ -10,6 +10,9 @@
 #include <cstring>
 
 namespace edvr::native_hud_camera {
+// Published by uiLayerConfigure on startup and live settings refresh.
+inline std::atomic<bool> diagnosticProbesEnabled{false};
+
 // Status.json changes also identify live training sessions, which need not
 // write LoadGame. An initial read alone may be left over from another run.
 // This signal controls diagnostic sampling only.

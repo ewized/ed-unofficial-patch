@@ -201,6 +201,7 @@ void nativeHudLiveCases(Rig& rig) {
     const bool logOpened=logDirCreated&&Log::get().open(logDir.wstring(),L"hudpair");
     phaseCheck(logOpened,"missing pair fixture opens a private log");
     const bool savedGameplay=panelProbeGameplay;
+    const bool savedDiagnostics=native_hud_camera::diagnosticProbesEnabled.exchange(false);
     panelProbeGameplay=false;
     const auto readsBeforeMiss=g_nativeHudProjectionReader.gpuReads();
     native_hud_phase::DrawGeometry missingPair;
@@ -209,28 +210,37 @@ void nativeHudLiveCases(Rig& rig) {
         g_nativeHudProjectionReader.gpuReads()==readsBeforeMiss,
         "missing previous world camera refuses before any projection readback");
     if(logOpened) {
+        constexpr char enablingDiagnostics[]="fixture enabling HUD camera diagnostics";
+        Log::get().note("%s",enablingDiagnostics);
+        native_hud_camera::diagnosticProbesEnabled.store(true);
+        nativeHudLiveGeometry(rig.ctx.Get(),pairSource,0,vsHash,psHash,fixtureArguments,missingPair);
         nativeHudLiveGeometry(rig.ctx.Get(),pairSource,0,vsHash,psHash,fixtureArguments,missingPair);
         panelProbeGameplay=true;
         nativeHudLiveGeometry(rig.ctx.Get(),pairSource,0,vsHash,psHash,fixtureArguments,missingPair);
         Log::get().close();
         const auto identity="previous_sequence="+std::to_string(pairSource.previous.sequence)+
                             " current_sequence="+std::to_string(pairSource.current.sequence);
-        unsigned unconfirmedReports=0,confirmedReports=0;
+        unsigned disabledReports=0,unconfirmedReports=0,confirmedReports=0;
         for(const auto& file:fs::directory_iterator(logDir)) {
             if(file.path().extension()!=L".log")continue;
             std::ifstream log(file.path());
             std::string line;
+            bool diagnosticsEnabled=false;
             while(std::getline(log,line)) {
+                if(line.find(enablingDiagnostics)!=std::string::npos)diagnosticsEnabled=true;
                 if(line.find("native HUD camera pair unavailable")==std::string::npos||
                    line.find(identity)==std::string::npos)continue;
+                if(!diagnosticsEnabled)++disabledReports;
                 if(line.find("sample=0")!=std::string::npos&&line.find("session=unconfirmed")!=std::string::npos)++unconfirmedReports;
                 if(line.find("sample=1")!=std::string::npos&&line.find("session=journal")!=std::string::npos)++confirmedReports;
             }
         }
+        phaseCheck(disabledReports==0,"developer mode off suppresses missing-pair probe output");
         phaseCheck(unconfirmedReports==1&&confirmedReports==1&&g_nativeHudProjectionReader.gpuReads()==readsBeforeMiss,
             "unconfirmed session reports exact missing pair once without spending matrix quota or reading GPU buffers");
     }
     panelProbeGameplay=savedGameplay;
+    native_hud_camera::diagnosticProbesEnabled.store(savedDiagnostics);
     if(logDirCreated)fs::remove_all(logDir);
     // A fresh source recovers with the repaired resources and real provider.
     beginSource(2,720);uploadProjection(1);takeOriginal(1,0);const auto recoveredIssues=replayIssues;replay();

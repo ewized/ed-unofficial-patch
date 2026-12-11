@@ -6544,7 +6544,8 @@ void nativeHudWorldCandidateProbe(unsigned eye,uint64_t vertexShader,
     struct Quota { uint64_t shader=0,lastMs=0;unsigned samples=0; };
     static Quota quotas[2][5]{};
     static unsigned samples=0;
-    if(samples>=20 || eye>1 || !glitchFrameIsSceneDraw(vertexShader) || !Log::get().isOpen())return;
+    if(!native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed) ||
+       samples>=20 || eye>1 || !glitchFrameIsSceneDraw(vertexShader) || !Log::get().isOpen())return;
     Quota* quota=nullptr;
     for(auto& slot:quotas[eye])if(slot.shader==vertexShader){quota=&slot;break;}
     if(!quota)for(auto& slot:quotas[eye])if(!slot.shader){quota=&slot;break;}
@@ -6715,7 +6716,8 @@ void temporalPassNoteRigidDraw(ID3D11DeviceContext* ctx, int eye, const void* re
             attempt.rtvGeneration=rtvGeneration;attempt.dsvGeneration=dsvGeneration;attempt.vertexShader=vertexShaderHash;
             attempt.revision=revision;attempt.expected=expected;attempt.viewport=viewport;
             constexpr UINT rebaseEnd=native_hud_projection::kRebaseRow+1;
-            const bool includeRebase=captured.sceneCount>=rebaseEnd &&
+            const bool includeRebase=native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed) &&
+                captured.sceneCount>=rebaseEnd &&
                 uint64_t(captured.sceneFirst)+rebaseEnd<=desc.ByteWidth/16;
             if(!g_nativeHudCameraReader.read(ctx,1,kSceneProjectionClipRow,captured,includeRebase) || captured.sceneBuffer!=attempt.buffer ||
                captured.sceneFirst!=attempt.first || captured.sceneCount!=attempt.count)return;

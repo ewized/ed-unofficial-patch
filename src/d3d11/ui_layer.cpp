@@ -3759,7 +3759,7 @@ void nativeHudRefuse(unsigned eye, uint64_t sequence, uint32_t code, const char*
             if(n>0)used+=std::min(size_t(n),sizeof(details)-used-1);
         };
         if(code==16)append(" geometry=%s",g_nativeHudGeometryDetail);
-        if(draw){
+        if(draw && native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed)){
             append(
                 " vs=%016llX ps=%016llX family=%u(%s) kind=%c count=%u instances=%u"
                 " ripple=%u glass_half=%u reissue=%u map=%u state=%u",
@@ -3919,7 +3919,8 @@ void nativeHudPanelProbe(ID3D11DeviceContext* ctx,unsigned eye,uint64_t sequence
     static unsigned samples=0;
     static uint64_t lastMs=0;
     static uint64_t savedPs[sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0])]{};
-    if(!ctx || samples>=12 || vs!=kUiVsPanel ||
+    if(!native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed) ||
+       !ctx || samples>=12 || vs!=kUiVsPanel ||
        !uiKnownPs(kUiPanelPs,sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0]),ps))return;
     if(samples && now-lastMs<2000)return;
     const char* session=native_hud_camera::probeSession(now);
@@ -3953,7 +3954,8 @@ void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
                           const native_hud_camera::Pair& cameras,
                           native_hud_camera::Refusal refusal,uint64_t now=nowMs()) {
     static unsigned samples=0;static uint64_t lastMs=0;
-    if(samples>=12 || (samples && now-lastMs<2000) || !Log::get().isOpen())return;
+    if(!native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed) ||
+       samples>=12 || (samples && now-lastMs<2000) || !Log::get().isOpen())return;
     if(!native_hud_camera::probeSession(now)){
         static bool reported=false;
         if(!reported){
@@ -3993,7 +3995,7 @@ void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
 }
 
 void nativeHudMissingCameraPairProbe(unsigned eye,const native_hud_phase::Source& source) {
-    if(!Log::get().isOpen())return;
+    if(!native_hud_camera::diagnosticProbesEnabled.load(std::memory_order_relaxed) || !Log::get().isOpen())return;
     struct Quota {unsigned samples=0;uint64_t lastMs=0;bool reportedUnconfirmed=false;};
     static Quota eyes[2];
     auto& quota=eyes[eye];
@@ -5738,6 +5740,7 @@ bool rippleR1Allows(ID3D11DeviceContext* ctx);
 // --------------------------------------------------------------- the API
 
 void uiLayerConfigure(Config& cfg) {
+    native_hud_camera::diagnosticProbesEnabled.store(cfg.getBool("menu.developer", false), std::memory_order_relaxed);
     detail::g_uiSeedDiagnostics = g_hdrDrawTimingOn;
     g_seedCensus.configure(g_hdrDrawTimingOn);
     // The fallback, for an ini with no such line (a hand-copied DLL over an old
