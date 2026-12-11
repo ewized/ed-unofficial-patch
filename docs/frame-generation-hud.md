@@ -75,11 +75,17 @@ limited to 2x/3x. No screenshot is used as proof.
   and pipeline bindings. Indexed triangle-strip validation now skips the
   restart marker before applying the base vertex. The re-issued draw keeps
   the original index buffer and draw arguments.
-- Both checked-in target-hologram pixel shaders refuse the phase compiler at
-  their immediate constant buffer declaration. In the desktop relief fixture,
-  the stock shaders lose half their mean Sobel alpha at 2x raster density.
-  The existing native layer remap restores it. Target-hologram phase replay
-  still needs a proof of the radius correction and shading after reprojection.
+- Both target-hologram materials previously refused phase replay at their
+  immediate constant buffer declaration. Replay now recognizes the exact
+  vertex and pixel shader pairs, preserves their relative palette lookup,
+  and uses the original source-B depth lookup. The Sobel radius keeps the
+  game's scene constant and scales with the phase layer's raster density.
+  WARP compares the original and replayed shaders at matching poses for
+  every 2x/3x phase, using translated cameras and fixed source-B material
+  inputs. It checks RGBA at common pixel centers, depth coverage, directional
+  normal shading, and eight-tap relief. At triple raster density, the
+  uncorrected control produces one third of native relief alpha. The
+  correction restores the expected alpha within 0.002 in the fixture.
 
 - Desktop regressions from the December 10 follow-up cover a coverage-only cut
   during native second-eye completion, hard and pending OpenXR loss, and

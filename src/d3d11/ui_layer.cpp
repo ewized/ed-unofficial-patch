@@ -3060,7 +3060,7 @@ bool materializeDeferredCoverage(ID3D11DeviceContext* ctx, Eye& e, int eye, uint
 // g_draw.hdr goes into the eye's HDR HUD layer instead -- same map, jitter
 // cancel, seeded depth machinery, write-back; the HDR layer's own seq tracks
 // its per-eye-frame clear.
-bool beginInner(ID3D11DeviceContext* ctx, int which) {
+bool beginInner(ID3D11DeviceContext* ctx, int which, native_hud_phase::ViewportConstants* phaseHologram = nullptr) {
     Eye& e = g_eye[g_draw.eye];
     // The weapons fire: a weapons-fire draw (g_draw.weapons, always with g_draw.hdr) goes into the eye's OWN additive HDR layer, tested
     // against the same seeded depth-stencil as the HUD's (it only tests); it is never a multiply, so `which` is 0.
@@ -3085,6 +3085,9 @@ bool beginInner(ID3D11DeviceContext* ctx, int which) {
     LayerDs& lds = gh ? e.gDs : (g_draw.hdr ? e.hdrDs : e.ds);
     const uint32_t layerW = rp ? e.dW : (gh ? g_draw.targetW : (wl ? e.wW : (g_draw.hdr ? e.hdrW : e.w)));
     const uint32_t layerH = rp ? e.dH : (gh ? g_draw.targetH : (wl ? e.wH : (g_draw.hdr ? e.hdrH : e.h)));
+    if (phaseHologram &&
+        (!g_draw.targetW || !g_draw.targetH || !native_hud_phase::hologramReliefConstants(
+            float(layerW) / g_draw.targetW, float(layerH) / g_draw.targetH, *phaseHologram))) return false;
     if (gh && (!e.gTex || e.gW != layerW || e.gH != layerH)) return false;   // G was made for this target at the decision; a move since leaves the draw in the scene, untouched
     // The blend at the moment of issue: a verdict's own Begin runs between
     // the decision and here, and the shape must still be the decided one.
@@ -6557,6 +6560,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
         nativeHudRefuse(eye,sequence,3,"geometry attachment, units or dependent draw route unproved",&refusalDraw);return;
     }
     if (!nativeHudRequireUnpredicated(ctx, eye, sequence)) return;
+    const bool targetHologram=ui_holo_remap::pair(vsHash,psHash);
     bool complete=false;
     unsigned selectedPhase=0;
     NativeHudBookkeeping preserve;
@@ -6672,8 +6676,20 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
                dd.FrontFace.StencilFunc,stencilRef&0xffu,dd.StencilReadMask,originalViewport)))){
             nativeHudRefuse(eye,sequence,15,why.empty()?"source depth/stencil constants unavailable":why.c_str(),&refusalDraw);return;
         }
+        if(targetHologram){
+            // The patched PS still loads the original t1 at reconstructed B
+            // pixel coordinates. Enforce the native path's depth-SRV contract.
+            Ptr<ID3D11ShaderResourceView> hologramDepth;
+            ctx->PSGetShaderResources(1,1,&hologramDepth);
+            if(preserve.draw.targetW!=td.Width || preserve.draw.targetH!=td.Height ||
+               !ui_holo_remap::depthSource(hologramDepth.Get(),td.Width,td.Height)){
+                nativeHudRefuse(eye,sequence,5,"target-hologram source depth binding unavailable",&refusalDraw);return;
+            }
+        }
         native_hud_phase::DrawContract contract;
         contract.verifiedVsHash=vsHash;
+        contract.verifiedPsHash=psHash;
+        contract.knownTargetHologramIcb=targetHologram;
         contract.directVsPsSingleSampleTriangles=true;
         contract.clipWConventionConfirmed=true;contract.rawGameShadersAndOriginalViewport=true;
         contract.originalDepthStencilTestsDisabled=!dsv || (!dd.DepthEnable && !useStencil);
@@ -6702,7 +6718,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
             native_hud_phase::MatrixConstants matrix{};
             if(!native_hud_phase::affineRasterMatrix(map,matrix.row) ||
                !nativeHudUpload(ctx,program->matrix.Get(),&matrix,sizeof(matrix)) ||
-               !nativeHudUpload(ctx,program->viewport.Get(),&originalViewport,sizeof(originalViewport))){
+               (!targetHologram && !nativeHudUpload(ctx,program->viewport.Get(),&originalViewport,sizeof(originalViewport)))){
                 nativeHudRefuse(eye,sequence,6,"phase constants unavailable");return;
             }
             std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[phase-1]);selectedPhase=phase;
@@ -6720,7 +6736,9 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
                 g_draw.holoPsHash=0;g_draw.holoOriginal=g_draw.holoPatched=nullptr;
                 g_draw.hdr=preserve.draw.hdr;g_draw.active=false;g_draw.saved=false;
                 bool begun=false;
-                const bool bound=guarded("uiLayer.nativeHudBegin",[&]{begun=beginInner(ctx,which);});
+                const bool bound=guarded("uiLayer.nativeHudBegin",[&]{
+                    begun=beginInner(ctx,which,targetHologram?&originalViewport:nullptr);
+                });
                 if(!bound || !begun){
                     if(g_draw.saved)guarded("uiLayer.nativeHudAbort",[&]{restore(ctx);});
                     releaseSaved();g_draw.active=false;
@@ -6734,6 +6752,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
                 // and CB epoch describing the original draw throughout.
                 FlatComputeInternalScope internal;
                 landed=guarded("uiLayer.nativeHudIssue",[&]{
+                    if(targetHologram && !nativeHudUpload(ctx,program->viewport.Get(),&originalViewport,sizeof(originalViewport)))return;
                     if(!g_nativeHudBinding.save(ctx,program->vsSlot,program->psSlot,program->depthSlot,program->stencilSlot))return;
                     vScreenVSSetShaderRaw(ctx,program->vs.Get(),nullptr,0);
                     vScreenPSSetShaderRaw(ctx,program->ps.Get(),nullptr,0);

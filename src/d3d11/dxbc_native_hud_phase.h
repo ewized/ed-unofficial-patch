@@ -7,10 +7,12 @@
 // boundaries and indices stay in dxbc_skin_clone.h. Unknown forms decline.
 #include "dxbc_container.h"
 #include "dxbc_skin_clone.h"
+#include "ui_holo_remap.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <initializer_list>
+#include <iterator>
 
 namespace edvr {
 namespace native_hud_phase {
@@ -26,7 +28,8 @@ constexpr char kClipSemantic[] = "EDVRHUDSOURCECLIP";
 struct MatrixConstants { float row[4][4]; };
 // Bind at the returned PS slot. For original draw viewport (X,Y,W,H,min,max):
 // scale = (W/2,-H/2,max-min,0), bias = (X+W/2,Y+H/2,min,0).
-// This is the GAME ORIGINAL viewport, never the private UI-layer viewport.
+// The position map uses the original viewport. For the exact target-hologram
+// material, scale.w holds the phase layer's raster density relative to it.
 // Input PS must be the RAW original from flatProbeShaderLookup/CrossProfile,
 // temporarily overriding ui_holo_remap after beginInner. No second UI remap.
 struct ViewportConstants {
@@ -70,7 +73,9 @@ struct DrawContract {
     // supported: metricization otherwise changes original material interpolation.
     bool vs94DenominatorConstantPerPrimitive = false;
     uint64_t verifiedVsHash = 0; // existing shader-cache/fnv1a64 owner; required for pinned recipes
-
+    uint64_t verifiedPsHash = 0; // original PS hash from the same owner
+    // Opt in only for the exact target-hologram phase recipe.
+    bool knownTargetHologramIcb = false;
 };
 struct Pair {
     std::vector<BYTE> vs, ps;
@@ -149,6 +154,48 @@ struct Shader {
     size_t cbInsert = 0;
 };
 
+struct TargetHologramIcbRecipe {
+    // DWORD offsets from the SM5 program header.
+    size_t indexMaskAt, lookupAt;
+    uint32_t indexTemp, valueTemp;
+};
+
+// Both original materials mask TEMP.z to the ICB's four rows, then consume
+// that index as the final source of DP4. The tuned recipes pin both sites.
+constexpr TargetHologramIcbRecipe kTargetHologramIcbF98A{935, 1043, 4, 2};
+constexpr TargetHologramIcbRecipe kTargetHologramIcbE6E2{1185, 1293, 2, 4};
+
+// Recognize the exact DP4 and prove the nested TEMP index remains in range.
+// Every intervening instruction must be a straight-line full write to another
+// TEMP. The other instructions and their operand boundaries come from the
+// shared decoders. This match supplies the three known operand spans of DP4.
+inline op::Instr targetHologramIcbLookup(const Shader& s, size_t at, uint32_t len,
+                                         const TargetHologramIcbRecipe& recipe) {
+    const uint32_t lookup[] = {
+        0x08000011u, 0x00100022u, 0, 0x00100e46u, recipe.valueTemp,
+        0x00909e46u, 0x0010002au, recipe.indexTemp, // icb[TEMP.z].xyzw, relative only
+    };
+    need(len == std::size(lookup) && std::equal(std::begin(lookup), std::end(lookup), s.t.begin() + at) &&
+         recipe.indexTemp < s.temps, "target hologram relative ICB operand shape or range");
+    const uint32_t indexMask[] = {
+        0x0a000001u, 0x001000c2u, recipe.indexTemp, 0x00100556u, 0, 0x00004002u, 0, 0, 3, 1,
+    };
+    auto mask = std::find_if(s.body.begin(), s.body.end(), [&](const op::Instr& in) {
+        return in.at == recipe.indexMaskAt;
+    });
+    need(mask != s.body.end() && mask->length == std::size(indexMask) &&
+         std::equal(std::begin(indexMask), std::end(indexMask), s.t.begin() + mask->at),
+         "target hologram ICB index mask");
+    for (auto between = std::next(mask); between != s.body.end(); ++between) {
+        need(between->opcode == op::kMul || between->opcode == op::kMad,
+             "target hologram ICB index flow");
+        const size_t dst = between->operand.front();
+        need(s.t[dst] == 0x001000f2u && s.t[op::indexWordAt(s.t, dst)] != recipe.indexTemp,
+             "target hologram ICB index overwritten");
+    }
+    return {at, len, op::kDp4, {at + 1, at + 3, at + 5}, {2, 2, 3}};
+}
+
 // Signature occupancy is checked against declarations below; no packed
 // neighbor may share the position register that gets replaced as a whole.
 inline void signatureMasks(const std::vector<dc::SignatureElement>& sig,
@@ -176,7 +223,9 @@ inline size_t declOperand(const Shader& s, size_t at, uint32_t len, uint32_t tai
     return at + 1;
 }
 
-inline Shader inspect(const void* data, size_t size, bool vertex, bool pinnedSincos = false) {
+inline Shader inspect(const void* data, size_t size, bool vertex, bool pinnedSincos = false,
+                      const TargetHologramIcbRecipe* targetHologram = nullptr) {
+    need(!targetHologram || !vertex, "target hologram ICB requires a pixel shader");
     Shader s;
     s.vertex = vertex;
     const auto chunks = dc::parseContainer(data, size, vertex ? kVs : kPs);
@@ -225,12 +274,26 @@ inline Shader inspect(const void* data, size_t size, bool vertex, bool pinnedSin
     std::array<uint32_t, 32> declaredIn{}, declaredOut{};
     std::array<bool, 14> declaredCb{};
     uint32_t positionDeclarations = 0;
+    bool icbDeclared = false, icbRead = false;
     for (size_t at = 2; at < s.t.size();) {
         const uint32_t code = op::opcodeOf(s.t[at]);
         const uint32_t len = dc::instructionLength(s.t, at);
         if (op::isDeclaration(code)) {
             need(!s.firstExec, "declaration after executable code");
-            if (code == 104) {
+            if (code == op::kCustomData && targetHologram) {
+                // The shared instruction reader checks class, length encoding
+                // and bounds. Both originals declare this exact 4x4 ICB
+                // immediately after their global flags, before resources.
+                need(at == 3 && s.t[2] == 0x0100086au && !icbDeclared && len == 18,
+                     "target hologram ICB declaration ordering or size");
+                constexpr uint32_t identity[] = {
+                    0x3f800000u,0,0,0, 0,0x3f800000u,0,0, 0,0,0x3f800000u,0, 0,0,0,0x3f800000u,
+                };
+                need(std::equal(std::begin(identity), std::end(identity), s.t.begin() + at + 2),
+                     "target hologram ICB declaration payload");
+                icbDeclared = true;
+                s.cbInsert = at + len;
+            } else if (code == 104) {
                 need(len == 2 && !s.tempsAt && !(s.t[at] >> 31), "invalid dcl_temps");
                 s.tempsAt = at; s.temps = s.t[at + 1];
                 need(s.temps < 4096, "no free temporary");
@@ -291,7 +354,10 @@ inline Shader inspect(const void* data, size_t size, bool vertex, bool pinnedSin
             }
         } else {
             if (!s.firstExec) s.firstExec = at;
-            const auto in = op::parseInstr(s.t, at, {true, s.temps});
+            const bool icbLookup = targetHologram && at == targetHologram->lookupAt;
+            if (icbLookup) need(icbDeclared, "target hologram ICB used before declaration");
+            const auto in = icbLookup ? targetHologramIcbLookup(s, at, len, *targetHologram) :
+                                       op::parseInstr(s.t, at, {true, s.temps});
             need(code != 77 || (vertex && pinnedSincos), "unsupported opcode 77 outside pinned HUD recipe");
             const auto roles = shape(code);
             need(in.operand.size() == roles.operands, "opcode operand count");
@@ -331,6 +397,9 @@ inline Shader inspect(const void* data, size_t size, bool vertex, bool pinnedSin
                         need(reg < 14 && declaredCb[reg], "undeclared CB reference");
                         s.cb[reg] = true;
                     }
+                } else if (icbLookup && k == 2) {
+                    // Exact, non-destination ICB source validated by the lookup.
+                    icbRead = true;
                 } else if (type == 4) {
                     need(!dst && dim == 0, "immediate destination or index");
                 } else {
@@ -353,6 +422,7 @@ inline Shader inspect(const void* data, size_t size, bool vertex, bool pinnedSin
         }
         at += len;
     }
+    need(!targetHologram || (icbDeclared && icbRead), "missing target hologram ICB declaration or lookup");
     need(s.firstExec && s.lastOutputEnd && positionDeclarations == (s.position < 32 ? 1u : 0u),
          "missing code, output or position declaration");
     // Signatures reserve full ports even when D3DCompile declares only live
@@ -462,6 +532,23 @@ inline bool exactRadarRange(const void* data,size_t size,uint64_t verifiedHash) 
     if(!data || size!=1240 || verifiedHash!=kHoloContactD)return false;
     const BYTE retail[16]={0x70,0x50,0x4b,0x05,0xc5,0x34,0x8a,0xa7,0x48,0x7f,0x79,0xba,0xea,0xc6,0x21,0xd6};
     return std::memcmp(static_cast<const BYTE*>(data)+4,retail,sizeof(retail))==0;
+}
+
+// Verify the original bytes against the target material owner's pair and hash.
+// inspect() additionally validates each container's retail checksum.
+inline const TargetHologramIcbRecipe* exactTargetHologramIcbRecipe(
+        const void* vs, size_t vsSize, const void* ps, size_t psSize, const DrawContract& contract) {
+    if (!vs || vsSize != 776 || !ps || !ui_holo_remap::pair(contract.verifiedVsHash, contract.verifiedPsHash))
+        return nullptr;
+    const auto& program = ui_holo_remap::kPrograms[ui_holo_remap::index(contract.verifiedPsHash)];
+    if (psSize != program.bytes || ui_holo_remap::hash(vs, vsSize) != contract.verifiedVsHash ||
+        ui_holo_remap::hash(ps, psSize) != contract.verifiedPsHash)
+        return nullptr;
+    switch (program.ps) {
+    case 0xF98A4172A82672DDull: return &kTargetHologramIcbF98A;
+    case 0xE6E29EE4A860F7BEull: return &kTargetHologramIcbE6E2;
+    }
+    return nullptr;
 }
 
 // Check parsed roles/operands at the independently identified zero-based
@@ -652,6 +739,10 @@ inline std::vector<BYTE> patchProgram(const Shader& s, uint32_t cb, uint32_t var
         else
             append(result, {0x05000036u, dst(0, 8), s.temps, src(1, 0xff), varying});
     }
+    // On the two verified hologram shaders the Sobel radius is in raster
+    // pixels. Scale the game's own clamped radius as the layer density changes.
+    const bool hologramRelief = !s.vertex && contract.knownTargetHologramIcb;
+    unsigned reliefEdits = 0;
     for (const auto& in : s.body) {
         if (s.vertex && in.opcode == 62) {
             append(result, {0x05000036u, dst(2, 15), varying, src(0), s.temps});
@@ -701,9 +792,18 @@ inline std::vector<BYTE> patchProgram(const Shader& s, uint32_t cb, uint32_t var
             }
         }
         result.insert(result.end(), copy.begin(), copy.end());
+        if (hologramRelief && in.length == 8 && in.at + ui_holo_remap::kReliefLength <= s.t.size()) {
+            for (const auto& stock : ui_holo_remap::kReliefStock) {
+                if (!std::equal(std::begin(stock), std::end(stock), s.t.begin() + in.at)) continue;
+                // MUL the MAX result in place, before the game applies cb2[21].y.
+                instruction(result, 56, {stock[1], stock[2], stock[11], stock[12], cbSrc(0xff), cb, 0});
+                ++reliefEdits;
+            }
+        }
         if (captureEnd && in.at + in.length == captureEnd)
             instruction(result, 54, {dst(0,1),savedW,src(0,0),0});
     }
+    need(!hologramRelief || reliefEdits == 1, "one pinned target-hologram Sobel radius");
     return bytes(std::move(result));
 }
 
@@ -765,7 +865,12 @@ inline bool patchPair(const void* vs, size_t vsSize, const void* ps, size_t psSi
             detail::exactRadarRange(vs,vsSize,contract.verifiedVsHash);
         auto v = detail::inspect(vs, vsSize, true, pinnedSincos);
         if (contract.knownVs94SavedDenominator) detail::vs94CaptureEnd(v);
-        auto p = detail::inspect(ps, psSize, false);
+        const detail::TargetHologramIcbRecipe* targetHologram = nullptr;
+        if (contract.knownTargetHologramIcb) {
+            targetHologram = detail::exactTargetHologramIcbRecipe(vs, vsSize, ps, psSize, contract);
+            detail::need(targetHologram != nullptr, "target hologram exact bytecode identity mismatch");
+        }
+        auto p = detail::inspect(ps, psSize, false, false, targetHologram);
         detail::returns(v); detail::returns(p);
         detail::need(!contract.manualDepth || !p.writesDepth, "manual depth refuses PS-authored depth");
         // Existing user varyings must already agree in semantic, register and
@@ -807,6 +912,16 @@ inline bool viewportConstants(float x, float y, float width, float height,
                                 {x + width * .5f, y + height * .5f, minDepth, 0}, {}};
     for (float value : candidate.bias) if (!std::isfinite(value)) return false;
     out = candidate; return true;
+}
+// Use the same isotropic radius correction as the native HUD layer. The map's
+// two axis ratios can differ slightly because layer dimensions are integers.
+inline bool hologramReliefConstants(float densityX, float densityY, ViewportConstants& constants) {
+    constants.scale[3] = 0;
+    if (!std::isfinite(densityX) || !std::isfinite(densityY) || densityX <= 0 || densityY <= 0) return false;
+    const float density = static_cast<float>(ui_holo_remap::rasterScale(densityX, densityY));
+    if (!std::isfinite(density) || density <= 0) return false;
+    constants.scale[3] = density;
+    return true;
 }
 // Pack exact D3D11 comparison enumeration (1..8) as float values. Width/height
 // describe the bound original-B depth Texture2D SRV, not the phase RT.

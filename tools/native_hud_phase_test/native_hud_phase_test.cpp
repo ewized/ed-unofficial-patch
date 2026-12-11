@@ -1,10 +1,11 @@
-// Actual production UI replay module on WARP, using synthetic HLSL only.
+// Actual production UI replay module on WARP.
 // Proves 2x/3x both-eye geometry against an independent ray/plane oracle,
 // ordered L/T/colored-multiply, source-B screen/depth semantics, HDR tone and
 // coverage, native pending/state preservation, refusals and SEH recovery.
 // --red-post-writeback deliberately snapshots after native depth writeback;
 // its nonzero result proves the source-B LESS self-occlusion regression.
-// No game files, raw game shader bytes, XR runtime or hardware GPU are used.
+// --target-hologram draws archived shader fixtures directly. Both paths use
+// WARP without a game installation or XR runtime.
 #define vScreenOMSetBlendStateRaw fixtureOriginalBlend
 #define main ui_layer_world_fixture_main
 #include "../ui_layer_world_test/ui_layer_world_test.cpp"
@@ -664,6 +665,7 @@ void nativeHudPanelProbeCases(Rig& rig){
 }
 }
 #include "native_hud_predication_cases.h"
+#include "native_hud_target_hologram_cases.h"
 
 int runPhaseProof(bool redWriteback){
     expectedRed=redWriteback;
@@ -972,6 +974,19 @@ int runPhaseProof(bool redWriteback){
 }
 
 int main(int argc,char** argv) {
+    if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--target-hologram") == 0) {
+        try {
+            Rig rig;
+            if (!setup(rig, false)) return 2;
+            const char* vs = argc == 3 ? argv[2] : "tools/ui_holo_test/fixtures/vs_8F0406C30FE7F2DC.dxbc";
+            native_hud_target_hologram::run(rig, vs);
+            std::printf("native HUD target hologram WARP: checks=%u failures=%u hardware=0\n", g_checks, g_fails);
+            return g_fails ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::printf("FAIL: native HUD target hologram fixture: %s\n", e.what());
+            return 2;
+        }
+    }
     if(argc==2 && std::strcmp(argv[1],"--panel-probe")==0){
         try {
             Rig rig;if(!setup(rig,false))return 2;
@@ -1019,7 +1034,7 @@ int main(int argc,char** argv) {
     }
     const bool red=argc==2 && std::strcmp(argv[1],"--red-post-writeback")==0;
     if(argc!=2 || (!red && std::strcmp(argv[1],"--self-test")!=0)){
-        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --tone-uav | --predication | --dry-run");
+        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --tone-uav | --predication | --target-hologram [vs-path] | --dry-run");
         return 2;
     }
     try {return runPhaseProof(red);}

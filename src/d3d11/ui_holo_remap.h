@@ -168,11 +168,14 @@ inline bool params(uint32_t sourceW,uint32_t sourceH,uint32_t layerW,uint32_t la
     out={1.0f/ax,1.0f/ay,jx,jy};
     return std::isfinite(out.x)&&std::isfinite(out.y)&&out.x>0&&out.y>0;
 }
+inline double rasterScale(double x, double y) {
+    return std::sqrt(x * y);
+}
 // THE RELIEF's factor for a draw whose position map is p: k = layer pixels / game pixels, the inverse of the map's scale
 // (the geometric mean of its two axes, which the layer keeps equal), times the game's own max(cb1[120].z, 1). A z that
 // is not finite counts as 1. p must have passed params().
 inline float reliefRadius(const Params& p,float sceneZ) {
-    const double k=1.0/std::sqrt(double(p.x)*double(p.y));
+    const double k=1.0/rasterScale(p.x,p.y);
     const double z=std::isfinite(sceneZ)&&sceneZ>1.0f?double(sceneZ):1.0;
     return static_cast<float>(k*z);
 }
