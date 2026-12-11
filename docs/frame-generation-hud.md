@@ -17,15 +17,13 @@ now join the same source pair; a matching FOV alone cannot qualify a different
 camera. The original depth coefficient rejects image-equivalent clip scaling
 while permitting model scaling.
 
-Build `1361aef34` passed 307 named Windows checks in 199.3 seconds. Its
-source fingerprint is unchanged before and after validation. The integrated HUD
-module passes 1,423,461 checks with zero failures, including 387,205 stencil
-and 216,820 live-callback checks with synthetic original GPU inputs, 177
-draw-provenance checks and 141 constant-mirror checks. All 17 tested actual
-game shader pairs patch and pass WARP shader creation after pinning the F8D8
-icon and B932 radar SINCOS paths. The HeadLocked arithmetic fixture passes
-2,036,921 checks with maximum error 0.00208 pixels. These results establish
-tested behavior, not complete live game draw coverage.
+Build `11298b526` retargeted the native path to 337337 and passed 221
+Windows rigs. The cockpit run requested 2x and presented zero generated
+frames. The renderer rejected a world candidate's projection and later
+could not join a world-camera pair for the normal-space dust draw.
+The December 10 review adds bounded diagnostics for this refusal. These
+diagnostics and the tested recovery fixes preserve the camera, attachment,
+depth, and pose checks. Headset validation remains pending.
 
 HUD Panels at 100% and above selects the native route for 2x/3x: interpolate
 the world alone, then compose supported native HUD geometry at the generated
@@ -60,6 +58,23 @@ explicit higher config multipliers are retained; the new native HUD route is
 limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
+
+- December 10, 337337, `11298b526`: SteamVR/OpenXR on Bigscreen Beyond at
+  90 Hz, with 3560 × 3560 output per eye, DLSS, HUD Panels at 150%, and 2x
+  selected. Standalone NGX moving-edge fixtures passed at 2x and 3x at that
+  resolution. The game reported 2,638 refused source pairs and zero
+  generated presentations. The draw-time projection rejection and the
+  later missing camera pair leave the world camera basis unresolved. No
+  `LoadGame` marker was present in that capture, so the detailed world probe
+  discarded its already-read snapshot. A live seated or on-foot status
+  update can now admit a bounded diagnostic in that case. A missing pair
+  records the requested sequences and skips projection and input readbacks.
+  A one-time line identifies an unconfirmed session without spending the
+  matrix sample quota. The desktop rigs verify that staging faults restore
+  both draw-hook flags and that a missing camera pair issues no projection
+  readback. The OpenXR owner rechecks the producer epoch just before submit,
+  including when it repeats a retained imported endpoint. Frame-generation
+  pacing starts only after both native seed images are available.
 
 - December 8 `ecd984351` cockpit test: requested 2x, active 0, and no source
   or generated pairs. The HUD refusal is `world_camera_pair`. Read-only

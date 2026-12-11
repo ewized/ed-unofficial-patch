@@ -355,6 +355,11 @@ void testEmptyPhases(Rig& r){
 }
 namespace edvr {
 bool journalGameplay(){return panelProbeGameplay;}
+JournalRawStatus journalRawStatus(){
+    JournalRawStatus status;
+    status.gameplay=panelProbeGameplay;
+    return status;
+}
 bool captureNativeHudProbeShader(char stage,uint64_t hash){
     const unsigned at=panelProbeCaptureCalls++;
     if(at<panelProbeCaptureStages.size()){

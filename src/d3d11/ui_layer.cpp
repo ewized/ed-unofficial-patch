@@ -57,6 +57,7 @@
 #include "depth_probe.h"   // depthProbeDrawsAtSize: the world-screen gate's own count
 #include "device_hook.h"   // deviceHookHmdQuality, for the configure line
 #include "gpu_timing.h"
+#include "../common/timing.h"
 #include "gpu_query_count.h"  // GpuQueryOwnerScope: the route timers' Ends count as ui_route
 #include "gpu_census.h"    // issue #38: the per-feature GPU cost census
 #include "graphics_runtime.h"
@@ -3929,9 +3930,18 @@ void nativeHudPanelProbe(ID3D11DeviceContext* ctx,unsigned eye,uint64_t sequence
 void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
                           const native_hud_projection::Reader::Snapshot& draw,
                           const native_hud_camera::Pair& cameras,
-                          native_hud_camera::Refusal refusal,uint64_t now=GetTickCount64()) {
+                          native_hud_camera::Refusal refusal,uint64_t now=nowMs()) {
     static unsigned samples=0;static uint64_t lastMs=0;
-    if(samples>=12 || !journalGameplay() || (samples && now-lastMs<2000))return;
+    if(samples>=12 || (samples && now-lastMs<2000) || !Log::get().isOpen())return;
+    if(!native_hud_camera::probeSession(now)){
+        static bool reported=false;
+        if(!reported){
+            reported=true;
+            Log::get().note("native HUD camera comparison probe waiting: eye=%u sequence=%llu reason=session_unconfirmed",
+                eye,static_cast<unsigned long long>(cameras.current.sequence));
+        }
+        return;
+    }
     lastMs=now;const unsigned sample=++samples;
     const auto& previous=cameras.previous;const auto& current=cameras.current;
     Log::get().note("native HUD camera probe: sample=%u eye=%u vs=%016llX ps=%016llX refusal=%u current_sequence=%llu previous_sequence=%llu generation=%llu reference=%llu world_vs=%016llX world_buffer=%p world_first=%u world_count=%u world_frame=%u world_draw=%u hud_buffer=%p hud_first=%u hud_count=%u",
@@ -3961,6 +3971,24 @@ void nativeHudCameraProbe(unsigned eye,uint64_t vs,uint64_t ps,
     if(other)nativeHudProbeRows("camera",sample,"opposite_current_view",opposite.current.rows,12);
 }
 
+void nativeHudMissingCameraPairProbe(unsigned eye,const native_hud_phase::Source& source) {
+    if(!Log::get().isOpen())return;
+    struct Quota {unsigned samples=0;uint64_t lastMs=0;bool reportedUnconfirmed=false;};
+    static Quota eyes[2];
+    auto& quota=eyes[eye];
+    const uint64_t now=nowMs();
+    if(quota.samples>=6 || (quota.samples && now-quota.lastMs<2000))return;
+    const char* session=native_hud_camera::probeSession(now);
+    if(!session&&quota.reportedUnconfirmed)return;
+    unsigned sample=0;
+    if(session){quota.lastMs=now;sample=++quota.samples;}
+    else{quota.reportedUnconfirmed=true;session="unconfirmed";}
+    const bool provider=native_hud_camera::pairProvider.load(std::memory_order_acquire)!=nullptr;
+    Log::get().note("native HUD camera pair unavailable: eye=%u sample=%u previous_sequence=%llu current_sequence=%llu session=%s provider=%u; projection and input reads skipped",
+        eye,sample,static_cast<unsigned long long>(source.previous.sequence),
+        static_cast<unsigned long long>(source.current.sequence),session,unsigned(provider));
+}
+
 bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Source& pair,
     unsigned eye,uint64_t vs,uint64_t ps,const UiLayerNativeHudDrawArguments& args,
     native_hud_phase::DrawGeometry& out) noexcept {
@@ -3970,6 +3998,12 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
         NativeHudClipRecipe clip;
         g_nativeHudGeometryDetail="clip_recipe";
         if(!nativeHudClipRecipe(vs,ps,clip))return false;
+        native_hud_camera::Pair cameras;
+        g_nativeHudGeometryDetail="world_camera_pair";
+        if(!native_hud_camera::readPair(eye,pair.previous.sequence,pair.current.sequence,cameras)){
+            nativeHudMissingCameraPairProbe(eye,pair);
+            return false;
+        }
         native_hud_projection::Reader::Snapshot captured;
         g_nativeHudGeometryDetail="bound_constant_ranges";
         if(!g_nativeHudProjectionReader.read(ctx,clip.slot,clip.row,captured))return false;
@@ -4046,10 +4080,7 @@ bool nativeHudLiveGeometry(ID3D11DeviceContext* ctx,const native_hud_phase::Sour
                 attachment=current;first=false;
             }
         }
-        native_hud_camera::Pair cameras;
         XrPosef measuredEye{};
-        g_nativeHudGeometryDetail="world_camera_pair";
-        if(!native_hud_camera::readPair(eye,pair.previous.sequence,pair.current.sequence,cameras))return false;
         const auto camera=native_hud_camera::qualify(cameras,captured.scene.view,pair,eye,measuredEye);
         switch(camera){
         case native_hud_camera::Refusal::Unavailable:g_nativeHudGeometryDetail="camera_unavailable";break;

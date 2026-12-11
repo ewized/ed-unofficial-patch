@@ -4,11 +4,27 @@
 #include "native_hud_phase_bridge.h"
 #include "native_hud_phase_math.h"
 #include "native_hud_projection.h"
+#include "journal_watch.h"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
 namespace edvr::native_hud_camera {
+// Status.json changes also identify live training sessions, which need not
+// write LoadGame. An initial read alone may be left over from another run.
+// This signal controls diagnostic sampling only.
+inline const char* probeSession(const JournalRawStatus& status,bool occupied,uint64_t now) noexcept {
+    if(status.gameplay)return "journal";
+    if(status.active&&occupied&&status.statusContentRevision>1&&status.statusContentMs&&
+       status.statusContentMs<=now&&now-status.statusContentMs<=5000)return "status";
+    return nullptr;
+}
+inline const char* probeSession(uint64_t now) noexcept {
+    const auto status=journalRawStatus();
+    const bool occupied=!status.gameplay&&((journalStatusSeatedKnown()&&journalStatusSeated())||
+                                           (journalOnFootKnown()&&journalOnFoot()));
+    return probeSession(status,occupied,now);
+}
 struct Sample {
     float rows[12]{}; // actual scene CB view->world, +Z forward
     uint64_t sequence=0,generation=0,referenceGeneration=0,vertexShader=0;

@@ -6,6 +6,7 @@
 #include "holo_material.h"
 #include "draw_census.h"
 #include "ui_layer.h"
+#include "../common/guard.h"
 #include <array>
 
 namespace edvr { namespace native_hud_inputs {
@@ -109,6 +110,49 @@ class Reader {
     std::array<Cache,kCacheEntries> cache_;
     uint32_t nextCache_=0;
 
+    struct ReadSlice {UINT source, destination;};
+    // The immediate context can fault even after Map succeeds. Keep the
+    // staging owner outside SEH and explicitly unwind the map and hook flag.
+    bool readStaged(ID3D11Buffer* buffer,ID3D11Buffer* stage,const ReadSlice* slices,
+                    size_t count,UINT width,uint8_t* target) {
+        const bool wasWorldInternal=g_vrWorldInternal,wasComputeInternal=g_flatComputeInternal;
+        bool mapped=false,ready=false;
+        __try {
+            g_vrWorldInternal=true;
+            g_flatComputeInternal=true;
+            for(size_t i=0;i<count;++i) {
+                const auto& slice=slices[i];
+                const D3D11_BOX box{slice.source,0,0,slice.source+width,1,1};
+                context_->CopySubresourceRegion(stage,0,slice.destination,0,0,buffer,0,&box);
+            }
+            D3D11_MAPPED_SUBRESOURCE view{};
+            if(FAILED(context_->Map(stage,0,D3D11_MAP_READ,0,&view)))__leave;
+            mapped=true;
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+            if(afterMapForTest)afterMapForTest();
+#endif
+            if(!view.pData)__leave;
+            for(size_t i=0;i<count;++i) {
+                const UINT offset=slices[i].destination;
+                std::memcpy(target+offset,static_cast<const uint8_t*>(view.pData)+offset,width);
+            }
+            ready=true;
+        } __finally {
+            __try {
+                if(mapped) {
+                    context_->Unmap(stage,0);
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+                    if(afterUnmapForTest)afterUnmapForTest();
+#endif
+                }
+            } __finally {
+                g_flatComputeInternal=wasComputeInternal;
+                g_vrWorldInternal=wasWorldInternal;
+            }
+        }
+        return ready;
+    }
+
     bool sameDevice(ID3D11DeviceChild* child) const noexcept {
         ComPtr<ID3D11Device> device;if(child)child->GetDevice(&device);
         return device && device.Get()==device_.Get();
@@ -139,33 +183,25 @@ class Reader {
         const uint64_t total=count*elements;
         if(total>kMaxBytes-out.readBytes){out.refusal=Refusal::Budget;return false;}
         out.readBytes+=static_cast<uint32_t>(total);result.resize(static_cast<size_t>(total));
-        bool missing[kMaxInstances]{};bool gpu=false;
+        ReadSlice slices[kMaxInstances];
+        size_t sliceCount=0;
         for(uint32_t i=0;i<elements;++i) {
             const auto at=static_cast<uint32_t>(first+uint64_t(i)*stride);
             auto* target=result.data()+size_t(i)*size_t(count);
             if(shadow_ && shadow_(shadowCookie_,buffer,at,static_cast<uint32_t>(count),target))continue;
             const bool found=d.Usage==D3D11_USAGE_IMMUTABLE && cachedBytes(buffer,at,static_cast<uint32_t>(count),target);
-            missing[i]=!found;gpu|=!found;
+            if(!found)slices[sliceCount++]={at,static_cast<UINT>(i*count)};
         }
-        if(!gpu)return true;
+        if(!sliceCount)return true;
         D3D11_BUFFER_DESC stageDesc{};stageDesc.ByteWidth=static_cast<UINT>(total);
         stageDesc.Usage=D3D11_USAGE_STAGING;stageDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         ComPtr<ID3D11Buffer> stage;
         if(FAILED(device_->CreateBuffer(&stageDesc,nullptr,&stage))){out.refusal=Refusal::Read;return false;}
-        VrWorldInternalScope internal;
-        for(uint32_t i=0;i<elements;++i)if(missing[i]) {
-            const auto at=static_cast<UINT>(first+uint64_t(i)*stride);
-            D3D11_BOX box{at,0,0,static_cast<UINT>(at+count),1,1};
-            context_->CopySubresourceRegion(stage.Get(),0,static_cast<UINT>(i*count),0,0,buffer,0,&box);
-        }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
         // Map synchronizes this bounded copy with the current immediate draw.
-        // It can wait for GPU work; no frame-time deadline turns load into a
-        // false input-evidence failure. No unbounded retry loop is used.
-        if(FAILED(context_->Map(stage.Get(),0,D3D11_MAP_READ,0,&mapped))){out.refusal=Refusal::Read;return false;}
-        for(uint32_t i=0;i<elements;++i)if(missing[i])
-            std::memcpy(result.data()+size_t(i)*size_t(count),static_cast<const uint8_t*>(mapped.pData)+size_t(i)*size_t(count),size_t(count));
-        context_->Unmap(stage.Get(),0);
+        bool read=false;
+        if(!guarded("nativeHudInputs.readStaged",[&]{
+            read=readStaged(buffer,stage.Get(),slices,sliceCount,static_cast<UINT>(count),result.data());
+        }) || !read){out.refusal=Refusal::Read;return false;}
         // Writable buffers are never retained: next draw must see fresh bytes.
         if(d.Usage==D3D11_USAGE_IMMUTABLE) {
             auto& cached=cache_[nextCache_++%kCacheEntries];cached.buffer=buffer;
@@ -183,27 +219,23 @@ class Reader {
         std::sort(addresses.begin(),addresses.end());
         addresses.erase(std::unique(addresses.begin(),addresses.end()),addresses.end());
         for(uint32_t at:addresses)if(at>desc.ByteWidth || desc.ByteWidth-at<4)return false;
-        std::vector<uint32_t> words(addresses.size());std::vector<bool> missing(addresses.size());bool gpu=false;
+        std::vector<uint32_t> words(addresses.size());
+        std::vector<ReadSlice> slices;
+        slices.reserve(addresses.size());
         for(size_t i=0;i<addresses.size();++i) {
             const bool copied=(shadow_ && shadow_(shadowCookie_,buffer,addresses[i],4,&words[i])) ||
                 (desc.Usage==D3D11_USAGE_IMMUTABLE && cachedBytes(buffer,addresses[i],4,&words[i]));
-            missing[i]=!copied;gpu|=!copied;
+            if(!copied)slices.push_back({addresses[i],static_cast<UINT>(i*4)});
         }
-        if(gpu) {
+        if(!slices.empty()) {
             D3D11_BUFFER_DESC d{};d.ByteWidth=static_cast<UINT>(words.size()*4);
             d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
             ComPtr<ID3D11Buffer> staging;if(FAILED(device_->CreateBuffer(&d,nullptr,&staging)))return false;
-            VrWorldInternalScope internal;
-            for(size_t i=0;i<addresses.size();++i)if(missing[i]) {
-                D3D11_BOX box{addresses[i],0,0,addresses[i]+4,1,1};
-                context_->CopySubresourceRegion(staging.Get(),0,static_cast<UINT>(i*4),0,0,buffer,0,&box);
-            }
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if(FAILED(context_->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)))return false;
-            if(!mapped.pData){context_->Unmap(staging.Get(),0);return false;}
-            for(size_t i=0;i<addresses.size();++i)if(missing[i])
-                std::memcpy(&words[i],static_cast<const uint8_t*>(mapped.pData)+i*4,4);
-            context_->Unmap(staging.Get(),0);
+            bool read=false;
+            if(!guarded("nativeHudInputs.readStaged",[&]{
+                read=readStaged(buffer,staging.Get(),slices.data(),slices.size(),4,
+                                reinterpret_cast<uint8_t*>(words.data()));
+            }) || !read)return false;
             // Reuse the immutable cache when this set forms one strided range.
             const uint32_t stride=addresses.size()>1?addresses[1]-addresses[0]:0;
             bool regular=true;
@@ -416,6 +448,10 @@ class Reader {
         out.vs94DenominatorConstantPerPrimitive=vs==kHoloContactE;return true;
     }
 public:
+#ifdef EDVR_NATIVE_HUD_PHASE_TEST
+    void (*afterMapForTest)()=nullptr;
+    void (*afterUnmapForTest)()=nullptr;
+#endif
     // Construct on the owner thread with its established render-thread ID.
     // One reader per device owner; destroying it releases all retained buffers.
     Reader(ID3D11DeviceContext* context,DWORD ownerThread,ShadowRead shadow=nullptr,void* cookie=nullptr)

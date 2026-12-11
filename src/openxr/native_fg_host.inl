@@ -50,11 +50,17 @@
       (unsigned long long)p.emptyFrames,(unsigned long long)p.backgroundFrames,(unsigned long long)p.failedFrames,
       (unsigned long long)poll.imported,(unsigned long long)poll.textureOpens,(unsigned long long)poll.eyeCopies);
   }
-  XrResult fgEndPrepared(const XrCompositionLayerProjection* layer,edvr::NativePresentationKind kind,
-      const EdvrFgBatch* generatedReceipt=nullptr) {
+  const XrCompositionLayerQuad* fgPrepareFps(const XrCompositionLayerProjection* layer) {
     const bool pixels=layer&&boundary.frame().shouldRender&&state.frameShouldRender()&&
         !state.terminal()&&state.lifecycle()!=Lifecycle::Stopping;
-    const auto* fps=pixels&&fgpresentation::fpsFits(fpsLayerCount)?fpsOverlay():nullptr;
+    return pixels&&fgpresentation::fpsFits(fpsLayerCount)?fpsOverlay():nullptr;
+  }
+  XrResult fgEndPrepared(const XrCompositionLayerProjection* layer,edvr::NativePresentationKind kind,
+      const EdvrFgBatch* generatedReceipt=nullptr) {
+    return fgEndPrepared(layer,kind,generatedReceipt,fgPrepareFps(layer));
+  }
+  XrResult fgEndPrepared(const XrCompositionLayerProjection* layer,edvr::NativePresentationKind kind,
+      const EdvrFgBatch* generatedReceipt,const XrCompositionLayerQuad* fps) {
     uiSubmissionKind=unsigned(kind)+1;
     const XrResult result=boundary.prepared(layer,nullptr,fps);
     uiSubmissionKind=0;
@@ -65,12 +71,10 @@
       fgSubmittedNative={};
       fgBootstrap.displayGenerated(*generatedReceipt);
       fgCommittedSpace=seated.frame().space;
-      if (pixels) {
-        const double shift = edvr::fg_coverage::maxOpticalCenterShiftMeters(
-          generatedReceipt->previousViews, generatedReceipt->currentViews, generatedReceipt->multiplier, fgLastPhase);
-        if (shift > 0.) ++fgTranslatedGeneratedPresented;
-        if (shift > fgLargestGeneratedOpticalCenterShift) fgLargestGeneratedOpticalCenterShift = shift;
-      }
+      const double shift = edvr::fg_coverage::maxOpticalCenterShiftMeters(
+        generatedReceipt->previousViews, generatedReceipt->currentViews, generatedReceipt->multiplier, fgLastPhase);
+      if (shift > 0.) ++fgTranslatedGeneratedPresented;
+      if (shift > fgLargestGeneratedOpticalCenterShift) fgLargestGeneratedOpticalCenterShift = shift;
     }
     return result;
   }
@@ -129,7 +133,7 @@
     fgPendingNativePose={};
     fgEnabled.store(false,std::memory_order_release);service.setContinuousIdle(false);
     fgNativeOutstanding=false;fgAcceptedEyes=0;fgFallbackValid=false;fgDisplayedSequence=0;fgHistory=0;
-    fgOrdinaryFallback={};
+    fgOrdinaryFallback={};fgImportedFallbackEpoch={};
     frameGeneration.invalidate(reason);
     if(fgCredit){auto request=std::move(fgCredit);fgRunCredit(request,operation);}
   }
@@ -173,7 +177,7 @@
       !changes.crosses(fgSubmittedNative.time,frameGeometry.displayTime);
   }
   void fgSeedNativeFallback(const fgbootstrap::Epoch& epoch) {
-    fgFallbackValid=false;fgDisplayedSequence=0;fgOrdinaryFallback={};
+    fgFallbackValid=false;fgDisplayedSequence=0;fgOrdinaryFallback={};fgImportedFallbackEpoch={};
     const auto& receipt=fgSubmittedNative;
     if(!epoch.valid()||!(receipt.epoch==epoch)||!receipt.sequence)return;
     fgDisplayedSequence=receipt.sequence;
@@ -255,6 +259,7 @@
     fgFallbackSpace=source.space;fgFallbackTime=source.time;fgFallbackSequence=source.sequence;
     fgFallbackReference=source.epoch.reference;fgFallbackValid=true;
     fgOrdinaryFallback={source.epoch,source.sequence,source.time,source.space};
+    fgImportedFallbackEpoch={};
   }
   uint64_t fgPhaseSalvaged=0,fgPhasesExhausted=0,fgTranslatedBehind=0;
   fghandoff::Images fgPrepareImages(const EdvrFgStatus& status,XrTime displayTime,XrDuration period,bool imported,
@@ -383,14 +388,20 @@
       (unsigned long long)fgNoRequester,(unsigned long long)fgNoRequestOutstanding,(unsigned long long)fgCreditOutstanding,(unsigned long long)fgCreditSpaced,
       (unsigned long long)fgCreditOnMiss,(unsigned long long)fgCreditOnPhase,(unsigned long long)fgCreditRefused);
   }
-  bool fgCanSubmitBatch(const EdvrFgBatch& batch,EdvrFgStatus* observed=nullptr) {
+  static fgbootstrap::Epoch fgBatchEpoch(const EdvrFgBatch& batch) {
+    return {batch.generation,batch.configGeneration,batch.referenceGeneration,batch.historyGeneration};
+  }
+  bool fgCanSubmitEpoch(const fgbootstrap::Epoch& epoch,unsigned multiplier,EdvrFgStatus* observed) {
     EdvrFgStatus latest{};
     const bool known=frameGeneration.status(latest)==S_OK;
     if(observed)*observed=known?latest:EdvrFgStatus{};
     return known&&fgadmission::providerReady(latest,runtimeGeneration)&&
-      latest.generation==batch.generation&&latest.configGeneration==batch.configGeneration&&
-      latest.historyGeneration==batch.historyGeneration&&latest.activeMultiplier==batch.multiplier&&
-      batch.referenceGeneration==poses.read().originGeneration;
+      latest.generation==epoch.generation&&latest.configGeneration==epoch.config&&
+      latest.historyGeneration==epoch.history&&latest.activeMultiplier==multiplier&&
+      epoch.reference==poses.read().originGeneration;
+  }
+  bool fgCanSubmitBatch(const EdvrFgBatch& batch,EdvrFgStatus* observed=nullptr) {
+    return fgCanSubmitEpoch(fgBatchEpoch(batch),batch.multiplier,observed);
   }
   void fgLifecycleReport(uint64_t now,HRESULT statusResult,const EdvrFgStatus& status,bool requested,bool callerFresh) {
     const bool armed=(statusResult==S_OK&&edvr::nativeFgFixedMultiplier(status.requestedMultiplier))||
@@ -515,12 +526,14 @@
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const auto drawn=render(*views,source.time,*capture,layer);
     if(drawn!=XR_SUCCESS)return drawn;
+    const auto* fps=fgPrepareFps(&layer);
     const auto current=boundary.frame();
     if(!state.frameOpen()||!current.shouldRender||!state.frameShouldRender()||
        current.sequence!=slot.sequence||current.generation!=slot.generation||current.owner!=slot.owner||
        !fgCameraRecoverySceneReady()||!valid(source)||!confirm())return XR_SUCCESS;
     const bool repeated=source.sequence==fgDisplayedSequence;
-    const auto ended=fgEndPrepared(&layer,repeated?edvr::NativePresentationKind::Repeated:edvr::NativePresentationKind::Native);
+    const auto ended=fgEndPrepared(&layer,repeated?edvr::NativePresentationKind::Repeated:edvr::NativePresentationKind::Native,
+      nullptr,fps);
     if(ended==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended) {
       fgLastPhase=0;fgLastSourceTime=source.time;fgLastAge=slot.predictedDisplayTime-source.time;
       if(repeated)++fgRepeated;
@@ -535,7 +548,7 @@
     return ended;
   }
 
-  // Coverage can be withdrawn while an intermediate is drawn. Close that
+  // Coverage can be withdrawn while imported pixels are drawn. Close that
   // real slot empty. On the next owner tick the normal coverage handoff can
   // settle B from an earlier successful intermediate and resume any credit.
   bool fgYieldCoverageSlot(const EdvrFgStatus& observed) {
@@ -551,7 +564,7 @@
   template<class Confirm,class Render>
   XrResult fgSettleCoverageEndpoint(Confirm confirm,Render render) {
     auto& images=frameGeneration.images();const auto& b=images.metadata;
-    const fgbootstrap::Epoch source{b.generation,b.configGeneration,b.referenceGeneration,b.historyGeneration};
+    const auto source=fgBatchEpoch(b);
     if(!images.ready||!frameGeneration.healthy()||!fgBootstrap.needsEndpoint(b.currentSequence)||
        b.currentSequence<=fgDisplayedSequence||!(fgBootstrap.epoch()==source)||b.generation!=runtimeGeneration||
        b.configGeneration!=fgConfig||b.historyGeneration!=fgHistory||b.referenceGeneration!=poses.read().originGeneration||
@@ -572,11 +585,12 @@
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const XrResult drawn=render(views,b.currentPoseDisplayTime,images.phases[0],layer);
     if(drawn!=XR_SUCCESS)return drawn;
+    const auto* fps=fgPrepareFps(&layer);
     // The queue or proof can change while the stereo draw is running. Close
     // this slot empty if its authorization was lost before xrEndFrame.
     if(!confirm()||fgCommittedSpace!=seated.frame().space||b.referenceGeneration!=poses.read().originGeneration||
        changes.crosses(b.currentPoseDisplayTime,slot.predictedDisplayTime))return fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);
-    const XrResult ended=fgEndPrepared(&layer,edvr::NativePresentationKind::Native);
+    const XrResult ended=fgEndPrepared(&layer,edvr::NativePresentationKind::Native,nullptr,fps);
     if(ended==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended) {
       fgDisplayedSequence=b.currentSequence;
       fgSubmittedNative={source,b.currentSequence,b.currentPoseDisplayTime,fgCommittedSpace};
@@ -628,10 +642,12 @@
       if(state.frameOpen()||pendingFrameEndFinish||!fgHasSubmittedSeed(epoch))return false;
       if(frameGeneration.initializeConsumer(graphics.device(),graphics.context())!=S_OK||fgFallback.initialize(graphics.device())!=S_OK||
          fgPendingNative.initialize(graphics.device())!=S_OK){++fgRefused;return false;}
-      fgConsumerAllocated=true;fgResumedNative=false;
+      fgConsumerAllocated=true;
+      fgSeedNativeFallback(epoch);
+      if(!fgFallbackValid){++fgRefused;return false;}
+      fgResumedNative=false;
       fgMultiplier=status.requestedMultiplier;fgConfig=status.configGeneration;fgHistory=status.historyGeneration;fgNextCredit=fgTick;
-      fgBootstrap.sync(epoch);fgSeedNativeFallback(epoch);
-      if(fgDisplayedSequence)fgBootstrap.displayNative(fgDisplayedSequence);
+      fgBootstrap.sync(epoch);fgBootstrap.displayNative(fgDisplayedSequence);
       fgEnabled.store(true,std::memory_order_release);service.setContinuousIdle(true);
       nativeTracePrintf("native_fg_xr,enabled=1,multiplier=%u,single_owner=1,turbo=0,consumed_batches_copy_all_phases=1\n",fgMultiplier);
     }
@@ -724,6 +740,8 @@
     if(!state.frameOpen()) {
       return true; // a refused credit closed its frame
     }
+    const EdvrFgBatch* renderedBatch=nullptr;
+    fgbootstrap::Epoch renderedFallbackEpoch{};
     if(tick.shouldRender&&images.ready) {
       const auto& b=images.metadata;
       // Comfort fading uses the complete native endpoint.
@@ -732,18 +750,12 @@
       const XrResult drawn=fgRenderPrepared(phase,layer);
       pixels=drawn==XR_SUCCESS;generated=phase!=0;newNative=!phase;
       if(pixels) {
+        renderedBatch=&b;
         if(phase)images.next=fgschedule::nextPhase(phase,b.generatedCount);
-        else {
-          fgOrdinaryFallback={};
-          fgFallbackValid=images.phases[0].exchangeBuffers(fgFallback);
-          for(unsigned eye=0;eye<2;++eye)fgFallbackViews[eye]=fgschedule::view(b.currentViews[eye],b.currentViews[eye],1.f);
-          fgFallbackSpace=seated.frame().space;
-          fgFallbackTime=b.currentPoseDisplayTime;fgFallbackReference=b.referenceGeneration;
-          fgFallbackSequence=b.currentSequence;images.ready=false;
-        }
       } else {images.ready=false;++fgRefused;publishFatalFailure(drawn,"native_fg_stereo");return true;}
     }
     if(tick.shouldRender&&!pixels&&fgFallbackUsable(tick.predictedDisplayTime)) {
+      renderedFallbackEpoch=fgImportedFallbackEpoch;
       const auto drawn=fgRenderFallback(layer);
       if(drawn!=XR_SUCCESS){publishFatalFailure(drawn,"native_fg_fallback");return true;}
       pixels=true;
@@ -753,9 +765,12 @@
     const auto kind=!pixels?edvr::NativePresentationKind::Empty:
       generated?edvr::NativePresentationKind::Generated:
       newNative?edvr::NativePresentationKind::Native:edvr::NativePresentationKind::Repeated;
-    // Native credit callbacks and the draw can span a producer proof change.
-    // Sample the current generation again at the generated xrEndFrame edge.
-    if(generated&&!fgCanSubmitBatch(images.metadata,&status)) {
+    const auto* selectedLayer=pixels?&layer:nullptr;
+    const auto* fps=fgPrepareFps(selectedLayer);
+    // Credit, stereo and overlay work can span a producer proof change.
+    // Revalidate imported pixels after that work, including retained phase 0.
+    if((renderedBatch&&!fgCanSubmitBatch(*renderedBatch,&status))||
+       (renderedFallbackEpoch.valid()&&!fgCanSubmitEpoch(renderedFallbackEpoch,fgMultiplier,&status))) {
       ++fgRefused;
       if(!fgYieldCoverageSlot(status)) {
         const auto* camera=callerFresh&&fgCameraWithdrawal(status)?&status:nullptr;
@@ -763,10 +778,23 @@
       }
       return true;
     }
-    const XrResult ended=fgEndPrepared(pixels?&layer:nullptr,kind,generated?&images.metadata:nullptr);
+    const XrResult ended=fgEndPrepared(selectedLayer,kind,generated?renderedBatch:nullptr,fps);
     if(ended!=XR_SUCCESS){publishFatalFailure(ended,"native_fg_end");fgCancelCredit();return true;}
     pixels=pixels&&boundary.frame().status==FrameStatus::Ended;
     if(pixels&&newNative) {
+      // Keep imported B intact until the runtime accepts its layer. A coverage
+      // withdrawal can still settle an earlier generated commitment to B.
+      if(renderedBatch) {
+        const auto& b=*renderedBatch;
+        fgOrdinaryFallback={};
+        fgFallbackValid=images.phases[0].exchangeBuffers(fgFallback);
+        fgImportedFallbackEpoch=fgFallbackValid?fgBatchEpoch(b):fgbootstrap::Epoch{};
+        for(unsigned eye=0; eye<2; ++eye)
+          fgFallbackViews[eye]=fgschedule::view(b.currentViews[eye],b.currentViews[eye],1.f);
+        fgFallbackSpace=seated.frame().space;
+        fgFallbackTime=b.currentPoseDisplayTime;fgFallbackReference=b.referenceGeneration;
+        fgFallbackSequence=b.currentSequence;images.ready=false;
+      }
       fgDisplayedSequence=fgFallbackSequence;
       fgSubmittedNative={fgBootstrap.epoch(),fgDisplayedSequence,fgFallbackTime,fgFallbackSpace};
       fgBootstrap.displayNative(fgDisplayedSequence,fgTick);

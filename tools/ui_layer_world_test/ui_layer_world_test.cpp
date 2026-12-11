@@ -237,11 +237,14 @@ bool journalWatchActive() { return true; }
 bool journalGuiFocus(uint32_t*) { return false; }
 bool journalOnFootKnown() { return g_stubs.journalKnown; }
 bool journalOnFoot() { return g_stubs.journalOnFoot; }
+bool journalStatusSeatedKnown() { return false; }
+bool journalStatusSeated() { return false; }
 // Native HUD phase replay asks the shader-creation bytecode owner. The world
 // fixture has no registered material bytes; the dedicated phase fixture
 // supplies its own compiled synthetic shaders under this test-only build flag.
 #ifndef EDVR_NATIVE_HUD_PHASE_TEST
 bool journalGameplay() { return false; }
+JournalRawStatus journalRawStatus() { return {}; }
 bool captureNativeHudProbeShader(char, uint64_t) { return false; }
 bool flatProbeShaderLookup(char, uint64_t, const uint8_t** data, size_t* bytes) {
     if (data) *data = nullptr;

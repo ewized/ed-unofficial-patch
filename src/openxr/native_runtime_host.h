@@ -337,6 +337,7 @@ class NativeRuntimeHost : public SystemSource, public FrameSink, public Composit
   XrSpace fgFallbackSpace=XR_NULL_HANDLE,fgCommittedSpace=XR_NULL_HANDLE;
   XrTime fgFallbackTime=0;
   uint64_t fgFallbackSequence=0,fgFallbackReference=0;
+  fgbootstrap::Epoch fgImportedFallbackEpoch{}; // Provider ownership of a retained phase-0 image.
   bool previousPairValid=false,frameWithheld=false,frameDecisionReady=false;
   XrView previousViews[2]{};
   StereoPlacement previousPlacement[2]{};

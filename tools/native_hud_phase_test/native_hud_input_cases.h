@@ -55,6 +55,28 @@ void nativeHudInputCases(ID3D11Device* device,ID3D11DeviceContext* context,Check
           out.recordIndices==std::vector<uint32_t>({103,104,105,106}),"nonzero start vertex and start instance resolve actual bytes");
     const auto* position=out.element(0,1,2,12);float x=0;if(position)std::memcpy(&x,position,4);
     check(position && x==3 && out.layout[0].slot==3 && out.layout[1].slot==5,"geometry uses original slots, element offsets and strides");
+    static unsigned inputUnmaps=0;
+    const auto stageFault=[&](input::Reader& inputReader, const auto& readInputs) {
+        for(bool afterUnmap:{false,true}){
+            inputUnmaps=0;
+            const bool previous=edvr::g_vrWorldInternal;
+            const bool previousCompute=edvr::g_flatComputeInternal;
+            inputReader.afterMapForTest=afterUnmap?nullptr:+[]{RaiseException(EXCEPTION_ACCESS_VIOLATION,0,0,nullptr);};
+            inputReader.afterUnmapForTest=afterUnmap?+[]{++inputUnmaps;RaiseException(EXCEPTION_ACCESS_VIOLATION,0,0,nullptr);}
+                                                    :+[]{++inputUnmaps;};
+            bool accepted=false;
+            edvr::guarded("nativeHudInputTest.driveStagingFault",[&]{accepted=readInputs();});
+            const bool routeRestored=edvr::g_vrWorldInternal==previous&&edvr::g_flatComputeInternal==previousCompute;
+            edvr::g_vrWorldInternal=previous;
+            edvr::g_flatComputeInternal=previousCompute;
+            inputReader.afterMapForTest=nullptr;
+            inputReader.afterUnmapForTest=nullptr;
+            check(!accepted && routeRestored && inputUnmaps==1,
+                  "staging fault closes the map and restores the game draw route");
+            check(readInputs(),"next original input read succeeds after staging fault");
+        }
+    };
+    stageFault(reader,read);
     auto step2=layout(Snapshot::kHolo,DXGI_FORMAT_R32G32_UINT,2);context->IASetInputLayout(step2.Get());
     check(read() && out.recordIndices==std::vector<uint32_t>({103,103,104,104}),"step two adds start instance after division");
     bindingOffset=sizeof(records[0]);context->IASetVertexBuffers(5,1,&raw,&recordStride,&bindingOffset);
@@ -297,6 +319,7 @@ void nativeHudInputCases(ID3D11Device* device,ID3D11DeviceContext* context,Check
     wOffset=0;context->IASetVertexBuffers(2,1,&raw,&wStride,&wOffset);
     context->IASetInputLayout(rgba.Get());
     check(wReader.unitPositionW(context,args),"882 float4 vertices with explicit W=1 qualify without 256-vertex cap");
+    stageFault(wReader,[&]{return wReader.unitPositionW(context,args);});
     wVertices[883].p[3]=2.f;context->UpdateSubresource(wBuffer.Get(),0,nullptr,wVertices.data(),0,0);
     check(!wReader.unitPositionW(context,args),"nonunit W in the last draw-used vertex refuses");
     wVertices[883].p[3]=1.f;context->UpdateSubresource(wBuffer.Get(),0,nullptr,wVertices.data(),0,0);

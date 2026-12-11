@@ -1,4 +1,5 @@
 #pragma once
+#include <filesystem>
 // Synthetic original shaders, actual production geometry reader and replay.
 // Only the known VS clip-recipe declaration is fixture-specific. GPU constants,
 // source identity, head/reference transforms and phase pixels use production paths.
@@ -192,6 +193,45 @@ void nativeHudLiveCases(Rig& rig) {
         publish(0,3,sequence,false);++refusedSources;
         phaseCheck(!g_stoodDown && !g_crispStoodDown && !g_weaponsStoodDown,"bad live geometry does not disable native presentation");
     }
+    beginSource(2,718);uploadProjection(0);takeOriginal(0,0);
+    fixtureWorldCameras[0].previous.valid=false;
+    namespace fs=std::filesystem;
+    const auto logDir=fs::temp_directory_path()/(L"edup-hud-pair-"+std::to_wstring(GetCurrentProcessId()));
+    const bool logDirCreated=fs::create_directory(logDir);
+    const bool logOpened=logDirCreated&&Log::get().open(logDir.wstring(),L"hudpair");
+    phaseCheck(logOpened,"missing pair fixture opens a private log");
+    const bool savedGameplay=panelProbeGameplay;
+    panelProbeGameplay=false;
+    const auto readsBeforeMiss=g_nativeHudProjectionReader.gpuReads();
+    native_hud_phase::DrawGeometry missingPair;
+    phaseCheck(!nativeHudLiveGeometry(rig.ctx.Get(),pairSource,0,vsHash,psHash,fixtureArguments,missingPair) &&
+        std::strcmp(g_nativeHudGeometryDetail,"world_camera_pair")==0 &&
+        g_nativeHudProjectionReader.gpuReads()==readsBeforeMiss,
+        "missing previous world camera refuses before any projection readback");
+    if(logOpened) {
+        nativeHudLiveGeometry(rig.ctx.Get(),pairSource,0,vsHash,psHash,fixtureArguments,missingPair);
+        panelProbeGameplay=true;
+        nativeHudLiveGeometry(rig.ctx.Get(),pairSource,0,vsHash,psHash,fixtureArguments,missingPair);
+        Log::get().close();
+        const auto identity="previous_sequence="+std::to_string(pairSource.previous.sequence)+
+                            " current_sequence="+std::to_string(pairSource.current.sequence);
+        unsigned unconfirmedReports=0,confirmedReports=0;
+        for(const auto& file:fs::directory_iterator(logDir)) {
+            if(file.path().extension()!=L".log")continue;
+            std::ifstream log(file.path());
+            std::string line;
+            while(std::getline(log,line)) {
+                if(line.find("native HUD camera pair unavailable")==std::string::npos||
+                   line.find(identity)==std::string::npos)continue;
+                if(line.find("sample=0")!=std::string::npos&&line.find("session=unconfirmed")!=std::string::npos)++unconfirmedReports;
+                if(line.find("sample=1")!=std::string::npos&&line.find("session=journal")!=std::string::npos)++confirmedReports;
+            }
+        }
+        phaseCheck(unconfirmedReports==1&&confirmedReports==1&&g_nativeHudProjectionReader.gpuReads()==readsBeforeMiss,
+            "unconfirmed session reports exact missing pair once without spending matrix quota or reading GPU buffers");
+    }
+    panelProbeGameplay=savedGameplay;
+    if(logDirCreated)fs::remove_all(logDir);
     // A fresh source recovers with the repaired resources and real provider.
     beginSource(2,720);uploadProjection(1);takeOriginal(1,0);const auto recoveredIssues=replayIssues;replay();
     phaseCheck(!g_nativeHudPhases[1].failure && replayIssues==recoveredIssues+1,"fresh live source recovers after same-resource rejection");

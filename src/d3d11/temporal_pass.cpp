@@ -69,6 +69,7 @@
 #include "scope_zoom.h"   // the scope lens: the depth view this treat made for the eye, for the door's rays (scopeZoomDepthSet)
 #include "shader_swap.h"
 #include "gpu_timing.h"
+#include "../common/timing.h"
 #include "gpu_census.h"   // issue #38: the per-feature GPU cost census
 #include "binding_shadow.h"   // the render target a camera write is drawn into (bindingGet, bindingResolve)
 #include "sky_ring.h"   // I-2: the sky ring (diag.sky_ring, TEMPORARY; docs/sky-flicker-2026-10-13.md)
@@ -6543,21 +6544,31 @@ void nativeHudWorldCandidateProbe(unsigned eye,uint64_t vertexShader,
     struct Quota { uint64_t shader=0,lastMs=0;unsigned samples=0; };
     static Quota quotas[2][5]{};
     static unsigned samples=0;
-    if(samples>=20 || eye>1 || !journalGameplay() || !glitchFrameIsSceneDraw(vertexShader))return;
+    if(samples>=20 || eye>1 || !glitchFrameIsSceneDraw(vertexShader) || !Log::get().isOpen())return;
     Quota* quota=nullptr;
     for(auto& slot:quotas[eye])if(slot.shader==vertexShader){quota=&slot;break;}
     if(!quota)for(auto& slot:quotas[eye])if(!slot.shader){quota=&slot;break;}
     if(!quota || quota->samples>=2)return;
-    const uint64_t now=GetTickCount64();
+    const uint64_t now=nowMs();
     if(quota->samples && now-quota->lastMs<2000)return;
+    const char* session=native_hud_camera::probeSession(now);
+    if(!session){
+        static bool reported=false;
+        if(!reported){
+            reported=true;
+            Log::get().note("native HUD world probe waiting: eye=%u sequence=%llu reason=session_unconfirmed",
+                eye,static_cast<unsigned long long>(source.current.sequence));
+        }
+        return;
+    }
     quota->shader=vertexShader;quota->lastMs=now;++quota->samples;
     const unsigned sample=++samples;
     const auto& current=g_rigidDraw[eye].nativeHud;
     const auto& previous=g_prevRigidDraw[eye].nativeHud;
-    Log::get().note("native HUD world candidate: sample=%u reason=%s eye=%u vs=%016llX sequence=%llu previous_sequence=%llu native_sequence=%llu owner_frame=%u draw=%u",
+    Log::get().note("native HUD world candidate: sample=%u reason=%s eye=%u vs=%016llX sequence=%llu previous_sequence=%llu native_sequence=%llu owner_frame=%u draw=%u session=%s",
         sample,native_hud_camera::candidateRefusalName(reason),eye,static_cast<unsigned long long>(vertexShader),
         static_cast<unsigned long long>(source.current.sequence),static_cast<unsigned long long>(source.previous.sequence),
-        static_cast<unsigned long long>(nativeTemporalFrameSequence()),g_rowsFrame,detail::g_cameraDrawCount);
+        static_cast<unsigned long long>(nativeTemporalFrameSequence()),g_rowsFrame,detail::g_cameraDrawCount,session);
     Log::get().note("native HUD world source: sample=%u generation=%llu reference=%llu config=%llu history=%llu previous_generation=%llu previous_reference=%llu previous_config=%llu temporal_sequence=%llu temporal_generation=%llu temporal_reference=%llu",
         sample,static_cast<unsigned long long>(source.current.generation),static_cast<unsigned long long>(source.current.referenceGeneration),
         static_cast<unsigned long long>(source.current.configGeneration),static_cast<unsigned long long>(source.historyGeneration),

@@ -98,6 +98,16 @@ inline Refusal oldCameraProof(const native_hud_phase::Source& source,unsigned ey
 
 inline unsigned run(void (*result)(bool,const char*)=nullptr,bool oldCameraProofControl=false){
     checks=failures=0;observer=result;
+    JournalRawStatus diagnostic{};
+    diagnostic.active=true;
+    diagnostic.statusContentMs=10000;
+    diagnostic.statusContentRevision=2;
+    check(probeSession(diagnostic,true,10010)!=nullptr && !probeSession(diagnostic,false,10010) &&
+          !probeSession(diagnostic,true,16000),"new occupied Status.json without LoadGame admits bounded diagnostics");
+    diagnostic.statusContentRevision=1;
+    check(!probeSession(diagnostic,true,10010),"unchanged startup Status.json does not spend the probe quota");
+    diagnostic.gameplay=true;
+    check(probeSession(diagnostic,false,16000)!=nullptr,"LoadGame still admits diagnostics");
     candidateOwnerCases();
     const auto originalProvider=pairProvider.load();
     for(unsigned multiplier:{2u,3u})for(unsigned eye=0;eye<2;++eye)for(unsigned basis=0;basis<2;++basis){
