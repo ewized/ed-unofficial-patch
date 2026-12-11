@@ -1346,7 +1346,7 @@ bool nvidiaLowLatencyChoiceOffered() {
 std::vector<ChoiceItem> choicesOf(const MenuRowDef& d) {
     std::vector<ChoiceItem> out;
     if (isNativeFgRow(d)) {
-        for (const auto& value : nativeFgMenuChoices(nativeFgMaximumMultiplier()))
+        for (const auto& value : nativeFgMenuChoices(nativeFgMaximumMultiplier(), g_s.developer))
             out.push_back({value, nativeFgMenuLabel(value), false});
         return out;
     }

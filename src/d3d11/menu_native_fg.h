@@ -8,11 +8,12 @@
 namespace edvr {
 // These are offered actions, independent of the saved selection. Reading the
 // list never clamps a preference or asks the settings writer to change it.
-inline std::vector<std::string> nativeFgMenuChoices(unsigned maximum) {
+inline std::vector<std::string> nativeFgMenuChoices(unsigned maximum, bool developer) {
     std::vector<std::string> choices{"off"};
     if (!nativeFgOptionEnabled("auto", maximum)) return choices;
     choices.push_back("auto");
-    const unsigned limit = maximum < kNativeFgVerifiedUiMultiplier ? maximum : kNativeFgVerifiedUiMultiplier;
+    const unsigned menuLimit = developer ? kNativeFgMaxMultiplier : kNativeFgVerifiedUiMultiplier;
+    const unsigned limit = maximum < menuLimit ? maximum : menuLimit;
     for (unsigned multiplier = 2; multiplier <= limit; ++multiplier)
         choices.push_back(std::to_string(multiplier) + "x");
     return choices;

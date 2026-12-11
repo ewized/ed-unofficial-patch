@@ -442,24 +442,31 @@ int wmain(int argc, wchar_t** argv) {
 
             using edvr::nativeFgOptionEnabled;
             const std::string cappedFgChoices = "off|auto|2x|3x";
-            struct FgCase { unsigned maximum; std::string expected; };
+            struct FgCase { unsigned maximum; std::string normal; std::string developer; };
             std::vector<FgCase> fgCases = {
-                {0, "off"}, {1, "off"}, {2, "off|auto|2x"}, {3, cappedFgChoices}
+                {0, "off", "off"}, {1, "off", "off"},
+                {2, "off|auto|2x", "off|auto|2x"}, {3, cappedFgChoices, cappedFgChoices}
             };
-            for (unsigned maximum = 4; maximum <= 32; ++maximum)
-                fgCases.push_back({maximum, cappedFgChoices});
-            fgCases.push_back({33, cappedFgChoices});
-            fgCases.push_back({(std::numeric_limits<unsigned>::max)(), cappedFgChoices});
+            std::string highChoices = cappedFgChoices;
+            for (unsigned maximum = 4; maximum <= 32; ++maximum) {
+                highChoices += "|" + std::to_string(maximum) + "x";
+                fgCases.push_back({maximum, cappedFgChoices, highChoices});
+            }
+            fgCases.push_back({33, cappedFgChoices, highChoices});
+            fgCases.push_back({(std::numeric_limits<unsigned>::max)(), cappedFgChoices, highChoices});
             const std::string saved = "6X";
             for (const auto& fixture : fgCases) {
-                std::string offered;
-                for (const auto& word : edvr::nativeFgMenuChoices(fixture.maximum)) {
-                    if (!offered.empty()) offered += '|';
-                    offered += word;
-                    check(nativeFgOptionEnabled(word, fixture.maximum),
-                          "F8 FG: every generated choice passes the final write policy");
+                for (bool developer : {false, true}) {
+                    std::string offered;
+                    for (const auto& word : edvr::nativeFgMenuChoices(fixture.maximum, developer)) {
+                        if (!offered.empty()) offered += '|';
+                        offered += word;
+                        check(nativeFgOptionEnabled(word, fixture.maximum),
+                              "F8 FG: every generated choice passes the final write policy");
+                    }
+                    check(offered == (developer ? fixture.developer : fixture.normal),
+                          "F8 FG: exact ordered choices respect GPU capacity and developer mode");
                 }
-                check(offered == fixture.expected, "F8 FG: exact ordered choices respect GPU capacity and the verified 3x menu cap");
                 check(nativeFgOptionEnabled("auto", fixture.maximum) == (fixture.maximum >= 2),
                       "F8 FG: Auto requires hardware 2x support");
                 for (unsigned multiplier = 2; multiplier <= 33; ++multiplier) {
@@ -475,12 +482,14 @@ int wmain(int argc, wchar_t** argv) {
                           edvr::nativeFgMenuLabel("4X") == "4x" && edvr::nativeFgSelection("4X").multiplier == 4,
                       "F8 FG: saved Auto and legacy fixed settings retain their labels independently of offered actions");
             }
-            const auto choicesAtSix = edvr::nativeFgMenuChoices(6);
+            const auto choicesAtSix = edvr::nativeFgMenuChoices(6, false);
+            const auto developerChoicesAtSix = edvr::nativeFgMenuChoices(6, true);
             const auto hintAtSix = edvr::nativeFgMenuHint(6, saved);
             check(nativeFgOptionEnabled(saved, 6) && edvr::nativeFgSelection(saved).multiplier == 6 &&
                       edvr::nativeFgMenuLabel(saved) == "6x" &&
-                      std::find(choicesAtSix.begin(), choicesAtSix.end(), "6x") == choicesAtSix.end(),
-                  "F8 FG: hardware-supported saved 6x remains accepted and labelled while absent from offered choices");
+                      std::find(choicesAtSix.begin(), choicesAtSix.end(), "6x") == choicesAtSix.end() &&
+                      std::find(developerChoicesAtSix.begin(), developerChoicesAtSix.end(), "6x") != developerChoicesAtSix.end(),
+                  "F8 FG: saved 6x remains accepted and labelled, and developer mode offers it when supported");
             check(hintAtSix == edvr::nativeFgMenuHint(6, "3x") &&
                       hintAtSix.find("unsupported") == std::string::npos &&
                       hintAtSix.find("unverified") == std::string::npos,
@@ -511,7 +520,7 @@ int wmain(int argc, wchar_t** argv) {
             const auto choicesEnd = menu.find("bool twoChoiceSwitch(", choicesStart);
             const auto choicesBody = choicesStart == std::string::npos ? std::string() :
                 menu.substr(choicesStart, choicesEnd - choicesStart);
-            check(choicesBody.find("nativeFgMenuChoices(nativeFgMaximumMultiplier())") != std::string::npos &&
+            check(choicesBody.find("nativeFgMenuChoices(nativeFgMaximumMultiplier(), g_s.developer)") != std::string::npos &&
                       choicesBody.find("out.push_back({value, nativeFgMenuLabel(value), false});") != std::string::npos &&
                       menu.find("if (d.kind != MenuKind::Choice || isNativeFgRow(d)) return false;") != std::string::npos &&
                       menu.find("if (isNativeFgRow(d)) return nativeFgMenuLabel(v);") != std::string::npos,

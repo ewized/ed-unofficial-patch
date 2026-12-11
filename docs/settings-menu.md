@@ -399,8 +399,10 @@ refresh: `55 * refreshHz / 90` and `80 * refreshHz / 90`.
 Opening the VR menu requests a background capability query on the game's
 adapter, including while frame generation is Off. The menu offers **Off**,
 **Auto** when verified 2x support is available, and supported **2x** and **3x**
-modes. Higher values explicitly entered in the config are retained within the
-GPU/driver limit. It does not infer support from a GPU name. While capability
+modes. With Developer mode on, the menu also offers **4x** and higher modes up
+to the GPU/driver limit (at most 32x) for testing. Higher values explicitly
+entered in the config are retained within the GPU/driver limit even when
+Developer mode is off. It does not infer support from a GPU name. While capability
 is unknown or unavailable, only **Off** is offered, with a hint explaining why.
 The row remains a choice control. The choices and hint refresh when capability
 changes.
