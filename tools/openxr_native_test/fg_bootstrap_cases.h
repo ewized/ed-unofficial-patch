@@ -255,7 +255,10 @@ namespace fgowner_fixture {
 enum class Cut { None, History, Overlay, Coverage, Camera };
 inline Cut cutAfterDraw=Cut::None;
 inline unsigned releasesBeforeCut=0;
+inline XrResult releaseFailure=XR_SUCCESS;
+inline unsigned failedReleases=0;
 inline XrResult XRAPI_PTR release(XrSwapchain chain,const XrSwapchainImageReleaseInfo* info) {
+  if(releaseFailure!=XR_SUCCESS){++failedReleases;return releaseFailure;}
   const auto result=fgprojection_fixture::release(chain,info);
   if(result==XR_SUCCESS&&releasesBeforeCut&&!--releasesBeforeCut) {
     auto& status=fgbootstrap_fixture::provider.status;
@@ -284,6 +287,35 @@ inline void configure(NativeRuntimeHost& h) {
     size.recommendedImageRectWidth=size.recommendedImageRectHeight=4;
     size.maxImageRectWidth=size.maxImageRectHeight=4;size.maxSwapchainSampleCount=1;
   }
+}
+
+inline void enable(NativeRuntimeHost& h,const fgbootstrap::Epoch& epoch) {
+  configure(h);ready(epoch);
+  h.fgEnabled=true;h.fgConfig=epoch.config;h.fgHistory=epoch.history;h.fgMultiplier=2;
+  h.fgBootstrap.sync(epoch);h.fgBootstrap.displayNative(70);h.fgDisplayedSequence=70;
+}
+
+inline void withdraw(uint32_t reason) {
+  auto& proof=fgbootstrap_fixture::provider.status;
+  ++proof.historyGeneration;proof.state=EDVR_FG_UNAVAILABLE;
+  proof.activeMultiplier=0;proof.lastFailure=reason;
+}
+
+inline EdvrFgBatch& endpoint(NativeRuntimeHost& h,const fgbootstrap::Epoch& epoch,bool generated) {
+  auto& images=h.frameGeneration.images();auto& batch=images.metadata;
+  batch.generation=epoch.generation;batch.configGeneration=epoch.config;
+  batch.referenceGeneration=epoch.reference;batch.historyGeneration=epoch.history;
+  batch.previousSequence=70;batch.currentSequence=71;batch.width=batch.height=4;
+  batch.previousPoseDisplayTime=160;batch.currentPoseDisplayTime=180;
+  batch.multiplier=2;batch.generatedCount=generated?1u:0u;batch.phaseMask=generated?3u:1u;
+  for(unsigned eye=0;eye<2;++eye) {
+    auto& current=batch.currentViews[eye];
+    current.orientation[3]=1.f;current.position[0]=eye?.035f:-.029f;
+    current.fov[0]=current.fov[3]=-.7f;current.fov[1]=current.fov[2]=.7f;
+    batch.previousViews[eye]=current;batch.previousViews[eye].position[0]-=.02f;
+  }
+  images.ready=true;
+  return batch;
 }
 }
 
@@ -431,6 +463,190 @@ template<class Check,class Seed> void runFgOwnerEpochCases(Check check,ID3D11Dev
     fgbootstrap_fixture::provider={};
     treatment_fixture::state={};
   }
+}
+
+// Present a generated layer through the owner, complete C across the cut,
+// then inspect the native B layer actually delivered to the fake runtime.
+template<class Check,class Seed> void runFgCommittedCoverageCase(Check check,ID3D11Device* device,
+    ID3D11DeviceContext* context,Seed seed) {
+  fgprojection_fixture::Runtime runtime;runtime.device=device;runtime.context=context;
+  fgprojection_fixture::active=&runtime;
+  const Dispatch frames{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
+    launch_fixture::wait,launch_fixture::beginFrame,fgprojection_fixture::end};
+  {
+    launch_fixture::Fixture fixture(false,&frames);auto& h=fixture.host;
+    const fgbootstrap::Epoch epoch{h.runtimeGeneration,7,h.poses.read().originGeneration,3};
+    fgowner_fixture::enable(h,epoch);
+    fixture.fake.shouldRender=true;
+    auto& images=h.frameGeneration.images();
+    constexpr uint32_t endpointColors[2]{0xff0000ffu,0xff00ff00u};
+    constexpr uint32_t phaseColors[2]{0xffff0000u,0xffffffffu};
+    constexpr uint32_t nextSourceColors[2]{0xffffff00u,0xff00ffffu};
+    const bool initialized=fixture.initialized&&
+      h.stereo.initialize(fgprojection_fixture::dispatch(),h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
+      h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK&&
+      seed(images.phases[0],true,endpointColors)&&seed(images.phases[1],true,phaseColors)&&
+      seed(h.captured,true,nextSourceColors)&&h.fgPendingNative.initialize(device)==S_OK;
+    check(initialized,"FG coverage Submit race: distinct private stereo images for B, its phase, and C");
+    if(initialized) {
+      fgowner_fixture::endpoint(h,epoch,true);
+      images.next=1;
+      h.pumpEvents();h.pumpEvents();
+      check(runtime.ends==1&&runtime.lastLayers==1&&h.fgGeneratedPresented==1&&h.fgBootstrap.needsEndpoint(71),
+        "FG coverage Submit race: a successful generated layer commits B");
+      for(unsigned eye=0;eye<2;++eye) {
+        const auto& view=runtime.submitted[0][eye];
+        if(runtime.lastLayers==1)
+          check(fgprojection_fixture::pixel(view.subImage.swapchain,1,1)==phaseColors[eye],
+            "FG coverage Submit race: generated slot used the phase image of each eye");
+      }
+
+      h.frameSpace=h.seated.frame().space;h.frameGeometry.displayTime=fixture.fake.frameTime;
+      h.activeFrameSequence=72;h.fgNativePixels=true;
+      for(unsigned eye=0;eye<2;++eye)h.frameViews[eye]=h.frameGeometry.views[eye];
+      const auto completed=h.fgCompleteNativePair([&] {
+        fgowner_fixture::withdraw(EDVR_FG_NATIVE_COVERAGE);
+        // Both ordinary eye copies are already present on the fake owner.
+        return S_OK;
+      });
+      check(completed==vr::VRCompositorError_None&&images.ready&&h.fgBootstrap.needsEndpoint(71),
+        "FG coverage Submit race: the second eye sees the cut and preserves the earlier commitment");
+      fixture.fake.frameTime+=10;h.gameFrameCallMs=GetTickCount64();
+      h.pumpEvents();
+      check(runtime.ends==2&&runtime.lastLayers==1&&h.fgNativePresented==1&&h.fgSubmittedNative.sequence==71&&
+        h.fgSubmittedNative.epoch==epoch&&!h.fgEnabled&&!h.state.frameOpen()&&!images.ready,
+        "FG coverage Submit race: submit native B once before retiring the old images");
+      if(runtime.ends==2&&runtime.lastLayers==1) {
+        for(unsigned eye=0;eye<2;++eye) {
+          const auto& view=runtime.submitted[0][eye];
+          const float expectedX=eye?.035f:-.029f;
+          check(view.pose.position.x==expectedX&&
+            fgprojection_fixture::pixel(view.subImage.swapchain,1,1)==endpointColors[eye],
+            "FG coverage Submit race: settling B uses its own view and phase-zero pixels for each eye");
+        }
+      }
+      h.pumpEvents();
+      check(runtime.ends==2&&h.fgNativePresented==1,
+        "FG coverage Submit race: another owner tick cannot resubmit B");
+    }
+    check(h.stereo.drain()==XR_SUCCESS&&h.stereo.shutdown()==XR_SUCCESS,
+      "FG coverage Submit race: fake swapchains drain");
+  }
+  fgprojection_fixture::active=nullptr;
+  fgbootstrap_fixture::provider={};
+}
+
+// Each prepared stereo route must stop at a hard runtime error. A positive
+// pending-loss result still permits exactly one empty end of the real slot.
+template<class Check,class Seed> void runFgStereoFailureCases(Check check,ID3D11Device* device,
+    ID3D11DeviceContext* context,Seed seed) {
+  enum class Scene {Imported, Fallback, Camera, Coverage};
+  for(const auto scene:{Scene::Imported,Scene::Fallback,Scene::Camera,Scene::Coverage})
+    for(const auto failure:{XR_ERROR_SESSION_LOST,XR_SESSION_LOSS_PENDING}) {
+      fgprojection_fixture::Runtime runtime;runtime.device=device;runtime.context=context;
+      fgprojection_fixture::active=&runtime;
+      {
+        launch_fixture::Fixture fixture;auto& h=fixture.host;
+        auto dispatch=fgprojection_fixture::dispatch();dispatch.releaseSwapchainImage=fgowner_fixture::release;
+        const fgbootstrap::Epoch epoch{h.runtimeGeneration,7,h.poses.read().originGeneration,3};
+        fgowner_fixture::enable(h,epoch);
+        fixture.fake.shouldRender=true;
+        auto& images=h.frameGeneration.images();
+        const bool imported=scene==Scene::Imported||scene==Scene::Coverage;
+        const bool initialized=fixture.initialized&&
+          h.stereo.initialize(dispatch,h.session,device,h.sizes,nullptr,nullptr,true)==XR_SUCCESS&&
+          h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK&&
+          seed(imported?images.phases[0]:h.fgFallback);
+        check(initialized,"FG stereo failure: fake swapchains and stereo source initialized");
+        if(initialized) {
+          if(imported) {
+            const auto& batch=fgowner_fixture::endpoint(h,epoch,scene==Scene::Coverage);
+            if(scene==Scene::Coverage) {
+              h.fgBootstrap.displayGenerated(batch);
+              h.fgCommittedSpace=h.seated.frame().space;
+            }
+          } else {
+            h.fgFallbackValid=true;h.fgFallbackSequence=70;h.fgFallbackTime=180;
+            h.fgFallbackReference=epoch.reference;h.fgFallbackSpace=h.seated.frame().space;
+            h.fgOrdinaryFallback={epoch,70,h.fgFallbackTime,h.fgFallbackSpace};
+            for(unsigned eye=0;eye<2;++eye) {
+              auto& view=h.fgFallbackViews[eye];view=h.frameGeometry.views[eye];view.type=XR_TYPE_VIEW;
+            }
+          }
+          h.pumpEvents(); // leave a real begun XR slot open
+          check(h.state.frameOpen()&&fixture.fake.beginCalls==1,"FG stereo failure: owner opened one real slot");
+          if(scene==Scene::Coverage)fgowner_fixture::withdraw(EDVR_FG_NATIVE_COVERAGE);
+          if(scene==Scene::Camera)fgowner_fixture::withdraw(EDVR_FG_CAMERA_REFUSAL);
+          fgowner_fixture::releaseFailure=failure;fgowner_fixture::failedReleases=0;
+          h.gameFrameCallMs=GetTickCount64();
+          h.pumpEvents();
+          const unsigned expectedEnds=failure==XR_SESSION_LOSS_PENDING?1u:0u;
+          check(fgowner_fixture::failedReleases==1&&h.serviceFailed&&!h.fgEnabled&&h.boundary.failed()&&
+            h.boundary.lastResult()==failure&&fixture.fake.endCalls==expectedEnds&&!fixture.fake.lastLayers&&
+            !h.fgNativePresented&&!h.fgGeneratedPresented,
+            "FG stereo failure: loss stops drawing and only pending loss closes the slot empty");
+          check(h.boundary.drain()==failure&&fixture.fake.endCalls==expectedEnds,
+            "FG stereo failure: the shutdown drain cannot issue another end");
+          fgowner_fixture::releaseFailure=XR_SUCCESS;
+        }
+        check(h.stereo.drain()==XR_SUCCESS&&h.stereo.shutdown()==XR_SUCCESS,
+          "FG stereo failure: fake swapchains drain");
+      }
+      fgprojection_fixture::active=nullptr;
+      fgbootstrap_fixture::provider={};
+    }
+}
+
+// Inject the qualified success code at wait and at begin in each FG route
+// that can open a slot. The credit must be cancelled on that same owner tick.
+template<class Check,class Seed> void runFgPendingLossCases(Check check,ID3D11Device* device,Seed seed) {
+  enum class Route {Owner, Coverage, Handoff};
+  for(const auto route:{Route::Owner,Route::Coverage,Route::Handoff})
+    for(const bool fromWait:{true,false}) {
+      launch_fixture::Fixture fixture;auto& h=fixture.host;
+      const fgbootstrap::Epoch epoch{h.runtimeGeneration,7,h.poses.read().originGeneration,3};
+      fgowner_fixture::enable(h,epoch);
+      fixture.fake.shouldRender=true;
+      const bool initialized=fixture.initialized&&
+        h.frameGeneration.acquire(GetModuleHandleW(nullptr),device,h.runtimeGeneration)==S_OK;
+      check(initialized,"FG pending loss: fake runtime and provider initialized");
+      if(initialized) {
+        if(route==Route::Coverage) {
+          const bool seeded=seed(h.frameGeneration.images().phases[0]);
+          check(seeded,"FG pending loss: committed B owns both endpoint images");
+          if(!seeded)continue;
+          h.fgBootstrap.displayGenerated(fgowner_fixture::endpoint(h,epoch,true));
+          h.fgCommittedSpace=h.seated.frame().space;
+          fgowner_fixture::withdraw(EDVR_FG_NATIVE_COVERAGE);
+        }
+        if(route==Route::Handoff) {
+          auto pose=h.poses.read();pose.sequence=h.activeFrameSequence=72;pose.posesAvailable=true;
+          check(h.poses.publish(pose),"FG pending loss: native handoff has a live source credit");
+          h.fgNativeOutstanding=true;h.fgAcceptedEyes=1;h.frameSpace=h.seated.frame().space;
+          fgowner_fixture::withdraw(EDVR_FG_CAMERA_REFUSAL);
+        }
+        auto credit=std::make_shared<NativeFgCreditRequest>();h.fgCredit=credit;
+        struct EndObservation { const NativeRuntimeHost& host; bool beforeFatal=false; } observation{h};
+        h.state.setEndFrameObserver([](const XrFrameEndInfo&,void* context) noexcept {
+          auto& observed=*static_cast<EndObservation*>(context);
+          observed.beforeFatal=!observed.host.serviceFailed&&observed.host.fgCredit&&!observed.host.fgCredit->done;
+        },&observation);
+        if(fromWait)fixture.fake.waitResult=XR_SESSION_LOSS_PENDING;
+        else fixture.fake.beginResult=XR_SESSION_LOSS_PENDING;
+        h.gameFrameCallMs=GetTickCount64();
+        h.pumpEvents();
+        check(fixture.fake.waitCalls==1&&fixture.fake.beginCalls==1&&fixture.fake.endCalls==1&&
+          !fixture.fake.lastLayers&&!h.state.frameOpen()&&h.state.lifecycle()==Lifecycle::LossPending&&
+          h.boundary.lastResult()==XR_SESSION_LOSS_PENDING&&h.serviceFailed&&!h.fgEnabled&&!h.fgResumedNative&&
+          observation.beforeFatal&&!h.fgCredit&&credit->done&&!credit->success,
+          "FG pending loss: matching empty end precedes fatal publication and credit cancellation");
+        h.pumpEvents();
+        check(fixture.fake.waitCalls==1&&fixture.fake.beginCalls==1&&fixture.fake.endCalls==1,
+          "FG pending loss: later owner pump issues no further frame calls");
+        h.state.setEndFrameObserver(nullptr,nullptr);
+      }
+      fgbootstrap_fixture::provider={};
+    }
 }
 
 template<class Check,class Seed> void runFgSeedActivationCase(Check check,ID3D11Device* device,Seed seed,bool resubmit) {
@@ -744,15 +960,22 @@ template<class Check> void runFgBootstrapCases(Check check) {
   ComPtr<ID3D11Texture2D> sources[2];
   check(SUCCEEDED(producer->CreateTexture2D(&td,nullptr,&sources[0]))&&SUCCEEDED(producer->CreateTexture2D(&td,nullptr,&sources[1])),"FG bootstrap: distinct native eyes");
   if(!sources[0]||!sources[1])return;
-  const auto seedNative=[&](EyeCapture& capture,bool right=true) {
+  const auto seedNative=[&](EyeCapture& capture,bool right=true,const uint32_t* colors=nullptr) {
     if(FAILED(capture.initialize(producer.Get())))return false;
     for(unsigned eye=0;eye<(right?2u:1u);++eye) {
+      if(colors) {
+        uint32_t pixels[16];std::fill_n(pixels,16,colors[eye]);
+        producerContext->UpdateSubresource(sources[eye].Get(),0,nullptr,pixels,16,0);
+      }
       const vr::Texture_t texture{sources[eye].Get(),vr::API_DirectX,vr::ColorSpace_Gamma};
       if(capture.capture(vr::EVREye(eye),&texture)!=vr::VRCompositorError_None)return false;
     }
     return true;
   };
   runFgOwnerEpochCases(check,producer.Get(),producerContext.Get(),seedNative);
+  runFgCommittedCoverageCase(check,producer.Get(),producerContext.Get(),seedNative);
+  runFgStereoFailureCases(check,producer.Get(),producerContext.Get(),seedNative);
+  runFgPendingLossCases(check,producer.Get(),seedNative);
   for(bool resubmit:{false,true})runFgSeedActivationCase(check,producer.Get(),seedNative,resubmit);
   runFgCoverageEndpointCases(check,seedNative);
   runFgCameraWithdrawalCases(check,seedNative);

@@ -44,6 +44,8 @@ const edvr::UiLayerNativeHudDrawArguments fixtureArguments{'D',6,1,&fixtureOffse
 unsigned geometryProviderCalls=0;
 unsigned panelProbeCaptureCalls=0,panelProbeCaptureFaults=0;
 bool panelProbeGameplay=true;
+edvr::JournalRawStatus panelProbeStatus;
+uint64_t panelProbeClock=0;
 std::array<char,2> panelProbeCaptureStages{};
 std::array<uint64_t,2> panelProbeCaptureHashes{};
 struct ArgumentObservation {
@@ -324,6 +326,123 @@ struct RangedProof {
         r.ctx->VSSetShader(oldVs.Get(),nullptr,0);r.ctx->PSSetShader(oldPs.Get(),nullptr,0);r.ctx->IASetInputLayout(oldLayout.Get());r.ctx->IASetPrimitiveTopology(topology);
     }
 };
+// After the synthetic native tone draw, a live OM UAV requires both tone
+// paths to decline. WARP checks the actual binding after the phase refusal.
+int runToneUavRefusal() {
+    using namespace edvr;
+    Rig rig;
+    if (!setup(rig, false)) return 2;
+    auto* ctx = rig.ctx.Get();
+    RangedProof ranges;
+    ranges.setup(rig);
+    auto& cfg = Config::get();
+    cfg.set("fix.ui_quality", "100");
+    cfg.set("fix.temporal_aa", "dlss");
+    cfg.set("fix.hud_antialiasing", "off");
+    uiLayerConfigure(cfg);
+    g_screenHeld = 0;
+    g_stubs.ownerValid = true;
+    g_stubs.ownerDevice = rig.dev.Get();
+    g_stubs.ownerContext = ctx;
+    g_stubs.jitterOk = true;
+
+    constexpr unsigned eye = 0;
+    constexpr uint64_t sequence = 420;
+    sourcePair(2, sequence);
+    g_stubs.seq = sequence;
+    native_hud_phase::sourceProvider.store(&phaseProvider);
+    native_hud_phase::enabled.store(true);
+    native_hud_phase::Source pair;
+    if (!nativeHudFrame(eye, sequence, pair)) return 2;
+
+    auto& phase = g_nativeHudPhases[eye].eyes[0];
+    std::swap(g_eye[eye], phase);
+    g_eye[eye].door.fullW = kDoorW;
+    g_eye[eye].door.fullH = kDoorH;
+    const bool phaseReady = ensureLayerFor(ctx, eye) && ensureHdrLayerFor(ctx, eye);
+    g_eye[eye].hdrSeq = sequence;
+    g_eye[eye].hdrDraws = 1;
+    std::swap(g_eye[eye], phase);
+    auto& native = g_eye[eye];
+    native.door.fullW = kDoorW;
+    native.door.fullH = kDoorH;
+    if (!phaseReady || !ensureLayerFor(ctx, eye) || !ensureHdrLayerFor(ctx, eye) ||
+        !ensureSharpStates(ctx) || !ranges.tone) return 2;
+    native.hdrSeq = sequence;
+    native.hdrDraws = 1;
+    const auto hdrSource = makeTex(rig, kEyeW, kEyeH, DXGI_FORMAT_R11G11B10_FLOAT,
+        D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_R11G11B10_FLOAT, 0);
+    if (!hdrSource.srv) return 2;
+    native.hdrTarget = hdrSource.tex.Get();
+
+    D3D11_BUFFER_DESC bufferDesc{};
+    bufferDesc.ByteWidth = 16;
+    bufferDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC viewDesc{};
+    viewDesc.Format = DXGI_FORMAT_R32_UINT;
+    viewDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    viewDesc.Buffer.NumElements = 4;
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    if (FAILED(rig.dev->CreateBuffer(&bufferDesc, nullptr, &buffer)) ||
+        FAILED(rig.dev->CreateUnorderedAccessView(buffer.Get(), &viewDesc, &uav))) return 2;
+
+    bindGame(rig, eye);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ranges.bindTone();
+    auto* hdr = hdrSource.srv.Get();
+    ctx->PSSetShaderResources(0, 1, &hdr);
+    auto& inputSlot = detail::g_bindingSlots[static_cast<size_t>(BindSlot::PsSrv0)];
+    inputSlot.ptr = hdr;
+    ++inputSlot.gen;
+    auto* rtv = rig.eye[eye].rtv.Get();
+    auto* view = uav.Get();
+    constexpr UINT uavSlot = 1; // RTV0 occupies slot zero.
+    ctx->OMSetRenderTargetsAndUnorderedAccessViews(1, &rtv, nullptr, uavSlot, 1, &view, nullptr);
+    const auto uavStillBound = [&] {
+        ComPtr<ID3D11UnorderedAccessView> bound;
+        ctx->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, uavSlot, 1, &bound);
+        return bound.Get() == uav.Get();
+    };
+    const auto admit = [&] { return uiLayerCrispNoteEyeDrawBody(ctx, 'D', 3, 1, 0); };
+    if (!uavStillBound() || !admit()) {
+        std::puts("FAIL: tone UAV fixture could not bind u1 and admit the synthetic tone");
+        return 2;
+    }
+    ctx->Draw(3, 0);
+    // Confirm the ordinary UAV decline with this exact state before testing
+    // the outer phase bracket. The original tone is armed again below.
+    const auto uavReason = static_cast<size_t>(CrispToneDecline::kUav);
+    const auto declinesBefore = g_win.hdrDeclined[uavReason];
+    if (!uavStillBound() || uiLayerCrispToneBegin(ctx) ||
+        g_win.hdrDeclined[uavReason] != declinesBefore + 1 || !admit()) {
+        std::puts("FAIL: tone UAV fixture did not reach the ordinary UAV refusal");
+        return 2;
+    }
+
+    const auto before = take(ctx);
+    unsigned draws = 0;
+    uiLayerNativeHudTonePhases(ctx, +[](void* cookie) { ++*static_cast<unsigned*>(cookie); }, &draws);
+    const bool preserved = uavStillBound();
+    phaseCheck(preserved, "refused phase tone preserves game OM UAV slot u1");
+    phaseCheck(g_nativeHudPhases[eye].failure == 12 && draws == 0 &&
+        !phase.hdrToneSeq && !detail::g_uiLayerIssueBlocked, "UAV refuses the phase without issuing or publishing tone");
+    phaseCheck(same(before, take(ctx)), "UAV refusal preserves native RTVs, shaders, SRVs and raster state");
+    ranges.query(false, 2, ranges.tone.Get());
+    phaseCheck(g_crispPending.pending && detail::g_uiLayerCrispPending &&
+        g_crispPending.seq == sequence && !native.hdrToneSeq, "phase refusal leaves the native tone pending");
+    if (preserved) {
+        const auto declines = g_win.hdrDeclined[uavReason];
+        phaseCheck(!uiLayerCrispToneBegin(ctx) && g_win.hdrDeclined[uavReason] == declines + 1 &&
+            uavStillBound(), "the following native tone also declines and leaves u1 bound");
+    }
+    native_hud_phase::enabled.store(false);
+    native_hud_phase::sourceProvider.store(nullptr);
+    uiLayerShutdown();
+    std::printf("native HUD tone UAV refusal WARP: checks=%u failures=%u hardware=0\n", g_checks, g_fails);
+    return g_fails ? 1 : 0;
+}
+
 void testEmptyPhases(Rig& r){
     using namespace edvr;
     const auto before=g_checks,issues=replayIssues,calls=geometryProviderCalls;
@@ -356,7 +475,7 @@ void testEmptyPhases(Rig& r){
 namespace edvr {
 bool journalGameplay(){return panelProbeGameplay;}
 JournalRawStatus journalRawStatus(){
-    JournalRawStatus status;
+    auto status=panelProbeStatus;
     status.gameplay=panelProbeGameplay;
     return status;
 }
@@ -510,6 +629,29 @@ void nativeHudPanelProbeCases(Rig& rig){
     uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
     phaseCheck(g_nativeHudProjectionReader.gpuReads()==faultReads+1 && g_nativeHudPhases[0].failure==16,
         "panel probe refused source does not retry GPU reads in the same frame");
+    const auto savedStatus=panelProbeStatus;
+    const bool savedKnown=g_stubs.journalKnown,savedOnFoot=g_stubs.journalOnFoot;
+    const auto savedClock=g_clockForTest;
+    panelProbeClock=nowMs()+3000;
+    g_clockForTest=+[]{return panelProbeClock;};
+    panelProbeGameplay=false;g_stubs.journalKnown=true;g_stubs.journalOnFoot=true;
+    panelProbeStatus.active=true;panelProbeStatus.statusContentRevision=1;
+    panelProbeStatus.statusContentMs=panelProbeClock-1;
+    const auto statusReads=g_nativeHudProjectionReader.gpuReads();
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==statusReads,
+        "panel probe ignores an occupied startup status without LoadGame");
+    panelProbeStatus.statusContentRevision=2;panelProbeStatus.statusContentMs=panelProbeClock-5001;
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==statusReads,
+        "panel probe ignores stale occupied status without spending its sample");
+    panelProbeStatus.statusContentMs=panelProbeClock-1;
+    uiLayerNativeHudPhases(rig.ctx.Get(),issue,rig.ctx.Get(),fixtureArguments);
+    phaseCheck(g_nativeHudProjectionReader.gpuReads()==statusReads+1 &&
+        g_nativeHudPhases[0].sequence==980 && g_nativeHudPhases[0].failure==16 && replayIssues==issues,
+        "fresh occupied status admits exactly one panel read on a refused source without LoadGame");
+    g_clockForTest=savedClock;panelProbeStatus=savedStatus;
+    g_stubs.journalKnown=savedKnown;g_stubs.journalOnFoot=savedOnFoot;
     g_flatComputeInternal=savedInternal;g_draw=savedDraw;vsSlot=savedVs;psSlot=savedPs;
     pairSource=savedPair;sourceAvailable=savedAvailable;
     native_hud_phase::enabled.store(savedEnabled);native_hud_phase::sourceProvider.store(savedSourceProvider);
@@ -848,9 +990,13 @@ int main(int argc,char** argv) {
             edvr::native_hud_phase::enabled.store(false);edvr::uiLayerShutdown();return g_fails?1:0;
         } catch(const std::exception& e){std::printf("FAIL: stencil fixture exception: %s\n",e.what());return 2;}
     }
+    if(argc==2 && std::strcmp(argv[1],"--tone-uav")==0){
+        try {return runToneUavRefusal();}
+        catch(const std::exception& e){std::printf("FAIL: tone UAV fixture exception: %s\n",e.what());return 2;}
+    }
     const bool red=argc==2 && std::strcmp(argv[1],"--red-post-writeback")==0;
     if(argc!=2 || (!red && std::strcmp(argv[1],"--self-test")!=0)){
-        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --dry-run");
+        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --tone-uav | --dry-run");
         return 2;
     }
     try {return runPhaseProof(red);}

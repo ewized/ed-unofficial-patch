@@ -21,6 +21,11 @@ inline const char* reasonName(Reason reason) noexcept {
 inline double panelPeriodMs(double hz) noexcept {
     return std::isfinite(hz)&&hz>=20.&&hz<=250.?1000./hz:0.;
 }
+// GPU queries can already be old when their results reach the snapshot.
+inline bool freshObservation(uint64_t now,uint64_t published,uint64_t queryAge=0) noexcept {
+    constexpr uint64_t limit=500;
+    return published&&published<=now&&now-published<=limit&&queryAge<=limit-(now-published);
+}
 struct Sample {
     uint64_t nowMs=0,session=0,cpuSequence=0,gpuSequence=0;
     double cpuMs=0,gpuMs=0,periodMs=0;
@@ -40,6 +45,7 @@ class Policy {
     // recover above 80 FPS. Scale both rates with physical panel refresh;
     // generated FPS and pose-credit waits never determine this load estimate.
     static constexpr double enableWorkPeriods=90./55.,disableWorkPeriods=90./80.;
+    static constexpr uint64_t maximumObservationGapMs=1500;
     Status out_{};
     uint64_t session_=0,lastCpu_=0,lastGpu_=0,lastValid_=0,changed_=0,cooldown_=0;
     unsigned pressured_=0,recovered_=0;
@@ -58,8 +64,10 @@ class Policy {
         const bool valid=s.valid&&s.nowMs&&s.session&&s.cpuSequence&&s.gpuSequence&&
             std::isfinite(s.cpuMs)&&std::isfinite(s.gpuMs)&&std::isfinite(s.periodMs)&&
             s.cpuMs>=0&&s.gpuMs>=0&&s.cpuMs<=1000&&s.gpuMs<=1000&&s.periodMs>=4&&s.periodMs<=50;
+        const bool continuous=lastValid_&&s.nowMs>=lastValid_&&s.nowMs-lastValid_<=maximumObservationGapMs;
+        if(!valid||!continuous)pressured_=recovered_=0;
         if(!valid){
-            if(!lastValid_||s.nowMs<lastValid_||s.nowMs-lastValid_>1500)choose(0,Reason::Unavailable,s.nowMs);
+            if(!continuous)choose(0,Reason::Unavailable,s.nowMs);
             return out_.multiplier;
         }
         if(session_!=s.session||s.nowMs<lastValid_||(out_.periodMs&&std::fabs(s.periodMs-out_.periodMs)>.1)){

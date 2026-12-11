@@ -18,9 +18,9 @@ camera. The original depth coefficient rejects image-equivalent clip scaling
 while permitting model scaling.
 
 Build `11298b526` retargeted the native path to 337337 and passed 221
-Windows rigs. The cockpit run requested 2x and presented zero generated
-frames. The renderer rejected a world candidate's projection and later
-could not join a world-camera pair for the normal-space dust draw.
+scheduled Windows test jobs. The cockpit run requested 2x and presented
+zero generated frames. The renderer rejected a world candidate's projection
+and later could not join a world-camera pair for the normal-space dust draw.
 The December 10 review adds bounded diagnostics for this refusal. These
 diagnostics and the tested recovery fixes preserve the camera, attachment,
 depth, and pose checks. Headset validation remains pending.
@@ -58,6 +58,19 @@ explicit higher config multipliers are retained; the new native HUD route is
 limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
+
+- Desktop regressions from the December 10 follow-up cover a coverage-only cut
+  during native second-eye completion, hard and pending OpenXR loss, and
+  D3D12 NGX capability queries overlapping frame evaluation. Failed publication
+  and enqueue retire the producer's unpublished work, and refusing a phase
+  tonemap preserves the game's bound output-merger UAV. A concurrent settings
+  change rejects an incomplete provider status snapshot. Auto keeps its
+  saved selection on ordinary session restart, includes GPU query delay in
+  sample age, and starts a new streak after invalid timing or an observation
+  gap longer than 1.5 seconds.
+  The panel diagnostic now accepts fresh occupied status without `LoadGame`
+  and preserves the panel's replay refusal. Effective world origin, stereo
+  camera matching, and the additional material paths still need game evidence.
 
 - December 10, 337337, `11298b526`: SteamVR/OpenXR on Bigscreen Beyond at
   90 Hz, with 3560 × 3560 output per eye, DLSS, HUD Panels at 150%, and 2x

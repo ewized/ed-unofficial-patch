@@ -1925,7 +1925,6 @@ void updateNativeFrameGeneration(ID3D11Device* device, ID3D11DeviceContext* cont
         firstFrame = nextFrame;
     }
     const uint64_t now = GetTickCount64();
-    const auto recent = [now](uint64_t capture) { return capture && now >= capture && now - capture <= 500; };
     float alpha = 0.f;
     uint32_t menuStamp = 0;
     fg_auto::Sample sample{};
@@ -1938,8 +1937,9 @@ void updateNativeFrameGeneration(ID3D11Device* device, ID3D11DeviceContext* cont
     sample.periodMs = fg_auto::panelPeriodMs(cpu.cpu.baseDisplayHz);
     sample.valid = !(menuVisible(&alpha, &menuStamp) && alpha > 0.f) &&
         cpu.active && cpu.haveCpu && !cpu.invalid && cpu.applicationValid && cpu.firstSequence &&
-        recent(cpu.capturedAtMs) && gpu.enabled && gpu.haveResult && gpu.result.reason == GpuSpanReason::Valid &&
-        gpu.result.source == GpuSpanSource::ApplicationRender && gpu.result.sourceFrame >= firstFrame && recent(gpu.capturedAtMs);
+        fg_auto::freshObservation(now,cpu.capturedAtMs) && gpu.enabled && gpu.haveResult && gpu.result.reason == GpuSpanReason::Valid &&
+        gpu.result.source == GpuSpanSource::ApplicationRender && gpu.result.sourceFrame >= firstFrame &&
+        fg_auto::freshObservation(now,gpu.capturedAtMs,gpu.result.ageMs);
     nativeFgAutoObserve(sample);
 }
 

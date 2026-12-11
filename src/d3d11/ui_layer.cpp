@@ -3896,20 +3896,22 @@ void nativeHudProbeRows(const char* probe,unsigned sample,const char* field,cons
 // domain before this route can be enabled. Collect original bound values only;
 // no camera interpretation or rendering decision follows from this probe.
 void nativeHudPanelProbe(ID3D11DeviceContext* ctx,unsigned eye,uint64_t sequence,
-                         uint64_t vs,uint64_t ps,uint64_t now=GetTickCount64()) {
+                         uint64_t vs,uint64_t ps,uint64_t now=nowMs()) {
     static unsigned samples=0;
     static uint64_t lastMs=0;
     static uint64_t savedPs[sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0])]{};
-    if(!ctx || samples>=12 || !journalGameplay() || vs!=kUiVsPanel ||
+    if(!ctx || samples>=12 || vs!=kUiVsPanel ||
        !uiKnownPs(kUiPanelPs,sizeof(kUiPanelPs)/sizeof(kUiPanelPs[0]),ps))return;
     if(samples && now-lastMs<2000)return;
+    const char* session=native_hud_camera::probeSession(now);
+    if(!session)return;
     lastMs=now;const unsigned sample=++samples;
     native_hud_projection::Reader::Snapshot snapshot;
     const bool read=g_nativeHudProjectionReader.read(ctx,0,4,snapshot,true);
-    Log::get().note("native HUD panel probe: sample=%u sequence=%llu eye=%u vs=%016llX ps=%016llX read=%u cpu_mirror=%u scene_first=%u scene_count=%u draw_first=%u draw_count=%u camera_domain=unproved",
+    Log::get().note("native HUD panel probe: sample=%u sequence=%llu eye=%u vs=%016llX ps=%016llX read=%u cpu_mirror=%u scene_first=%u scene_count=%u draw_first=%u draw_count=%u session=%s camera_domain=unproved",
         sample,static_cast<unsigned long long>(sequence),eye,static_cast<unsigned long long>(vs),
         static_cast<unsigned long long>(ps),unsigned(read),unsigned(snapshot.cpuMirror),
-        snapshot.sceneFirst,snapshot.sceneCount,snapshot.drawFirst,snapshot.drawCount);
+        snapshot.sceneFirst,snapshot.sceneCount,snapshot.drawFirst,snapshot.drawCount,session);
     if(read){
         nativeHudProbeRows("panel",sample,"cb1_232_view",snapshot.scene.view,12);
         nativeHudProbeRows("panel",sample,"cb1_240_position",snapshot.scenePosition,4);
@@ -8208,6 +8210,26 @@ void crispMapToneRestoreB2(ID3D11DeviceContext* ctx) {
     g_crispSave.gameB2.Reset();
 }
 
+// The tone brackets restore RTVs and the DSV with OMSetRenderTargets.
+// Refuse any live OM UAV before opening a bracket that cannot preserve it.
+static bool crispToneOmUavBound(ID3D11DeviceContext* ctx) {
+    Ptr<ID3D11Device> device;
+    ctx->GetDevice(&device);
+    if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+    const UINT count = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1
+        ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+    ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT]{};
+    ctx->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, count, uavs);
+    bool bound = false;
+    for (UINT i = 0; i < count; ++i) {
+        if (uavs[i]) {
+            bound = true;
+            uavs[i]->Release();
+        }
+    }
+    return bound;
+}
+
 // After the admitted draw's own issue (vscreen's forwardWithVerdict, around
 // its pureDrawReissue): re-issue it once, tonemapping the HDR layer into the
 // 8-bit layer's colour. False -- state untouched, the draw long since run
@@ -8284,30 +8306,17 @@ bool uiLayerCrispToneBegin(ID3D11DeviceContext* ctx) {
             crispToneDecline(CrispToneDecline::kLayerFailed, p.vs, p.ps);
             return;
         }
-        // Save. A PS UAV bound at the re-issue would be written twice (the
-        // game's draw already wrote it): decline instead.
+        // A re-issue would repeat the game's UAV writes.
+        if (crispToneOmUavBound(ctx)) {
+            crispToneDecline(CrispToneDecline::kUav, p.vs, p.ps);
+            return;
+        }
         ID3D11RenderTargetView* rawRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
         ID3D11DepthStencilView* rawDsv = nullptr;
-        ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-        ctx->OMGetRenderTargetsAndUnorderedAccessViews(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
-                                                       rawRtvs, &rawDsv, 0,
-                                                       D3D11_PS_CS_UAV_REGISTER_COUNT, uavs);
-        bool anyUav = false;
-        for (auto* u : uavs) {
-            if (u) {
-                anyUav = true;
-                u->Release();
-            }
-        }
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRtvs, &rawDsv);
         for (uint32_t i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
             g_crispSave.rtvs[i].Attach(rawRtvs[i]);
         g_crispSave.dsv.Attach(rawDsv);
-        if (anyUav) {
-            crispToneDecline(CrispToneDecline::kUav, p.vs, p.ps);
-            for (auto& r : g_crispSave.rtvs) r.Reset();
-            g_crispSave.dsv.Reset();
-            return;
-        }
         ctx->OMGetBlendState(&g_crispSave.blend, g_crispSave.factor, &g_crispSave.sampleMask);
         g_crispSave.vpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
         ctx->RSGetViewports(&g_crispSave.vpCount, g_crispSave.vp);
@@ -8662,6 +8671,10 @@ void uiLayerNativeHudTonePhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw dr
     unsigned selectedPhase=0;
     bool ran=false;
     try { ran=guarded("uiLayer.nativeHudTonePhases",[&]{
+        if (crispToneOmUavBound(ctx)) {
+            nativeHudRefuse(eye, pending.seq, 12, "OM UAV bound at phase tonemap");
+            return;
+        }
         if(!g_nativeHudPipeline.save(ctx,true)){nativeHudRefuse(eye,pending.seq,12,"original tone state unavailable");return;}
         for(unsigned phase=1;phase<pair.multiplier;++phase){
             std::swap(g_eye[eye],g_nativeHudPhases[eye].eyes[phase-1]);selectedPhase=phase;

@@ -4600,6 +4600,7 @@ if not exist "%OBJ%\nativehudphase" mkdir "%OBJ%\nativehudphase"
 if errorlevel 1 ( echo [edup] ERROR: native HUD phase module test build failed & exit /b 1 )
 "%OBJ%\nativehudphase\native_hud_phase_test.exe" --dry-run || exit /b 1
 "%OBJ%\nativehudphase\native_hud_phase_test.exe" --self-test || exit /b 1
+"%OBJ%\nativehudphase\native_hud_phase_test.exe" --tone-uav || exit /b 1
 REM The red control must fail its numeric oracle, not fail to initialize.
 "%OBJ%\nativehudphase\native_hud_phase_test.exe" --red-post-writeback
 if not "%errorlevel%"=="1" ( echo [edup] ERROR: native HUD writeback red control did not fail numerically & exit /b 1 )

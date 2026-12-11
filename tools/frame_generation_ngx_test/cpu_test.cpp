@@ -4,6 +4,9 @@
 #include "../../src/common/native_frame_generation.h"
 #ifdef EDVR_HAVE_NGX
 #include "nvsdk_ngx_defs_dlssg.h"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #endif
 #include <cstdio>
 #include <atomic>
@@ -30,6 +33,23 @@ bool capabilityFixture=false,returnCapabilityParameters=true;
 NVSDK_NGX_Parameter* capabilityParameters=nullptr;
 NVSDK_NGX_Result capabilityResult=NVSDK_NGX_Result_Success;
 unsigned capabilityCalls=0,capabilityDestroys=0;
+
+struct SdkSerializationFixture {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool capabilityEntered = false, capabilityFinished = false, releaseCapability = false;
+    bool evaluationContended = false, evaluationEntered = false, evaluationFinished = false;
+    bool capabilityRetired = false, overlapped = false;
+
+    void observeEvaluation() {
+        std::lock_guard<std::mutex> lock(mutex);
+        evaluationEntered = true;
+        overlapped |= !capabilityRetired;
+        wake.notify_all();
+    }
+};
+SdkSerializationFixture* sdkSerializationFixture = nullptr;
+
 struct Parameters:NVSDK_NGX_Parameter {
     std::map<std::string,unsigned long long> ui;std::map<std::string,float> floats;std::map<std::string,void*> pointers;
     void Set(const char* n,unsigned long long v)override{ui[n]=v;}
@@ -242,6 +262,68 @@ void capabilityProbe() {
     // The sentinel device would fault if the probe touched queues or textures.
     capabilityFixture=false;capabilityParameters=nullptr;returnCapabilityParameters=true;pathFixture=false;
 }
+
+void sdkCallSerialization() {
+    using namespace edvr;
+    SdkSerializationFixture fixture;
+    DeviceIdentity identity;
+    FrameGenerationNgxInit init;
+    init.device = identity.device();
+    init.featureDirectory = init.dataDirectory = L"probe";
+    init.ngxAlreadyInitialized = true;
+    Parameters caps, params;
+    caps.Set(NVSDK_NGX_Parameter_FrameGeneration_Available, 1u);
+    caps.Set(NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver, 0u);
+    caps.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, 2u);
+    NVSDK_NGX_DLSSG_Opt_Eval_Params options{};
+    FrameGenerationNgxCapability result;
+    bool evaluated = false;
+
+    capabilityFixture = true;
+    capabilityParameters = &caps;
+    sdkSerializationFixture = &fixture;
+    std::thread capability([&] {
+        result = frameGenerationNgxQueryCapability(init);
+        std::lock_guard<std::mutex> lock(fixture.mutex);
+        fixture.capabilityFinished = true;
+        fixture.wake.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(fixture.mutex);
+        fixture.wake.wait(lock, [&] { return fixture.capabilityEntered || fixture.capabilityFinished; });
+    }
+    const unsigned priorEvaluations = evaluations;
+    std::thread evaluation([&] {
+        evaluated = frameGenerationNgxTestEvaluation(3, 2, &params, &options);
+        std::lock_guard<std::mutex> lock(fixture.mutex);
+        fixture.evaluationFinished = true;
+        fixture.wake.notify_all();
+    });
+
+    bool observedContention = false;
+    {
+        std::unique_lock<std::mutex> lock(fixture.mutex);
+        // Wait for either a contended lock or an actual SDK entry. Removing
+        // the evaluation guard takes the latter path without a timing guess.
+        fixture.wake.wait(lock, [&] {
+            return fixture.evaluationContended || fixture.evaluationEntered || fixture.evaluationFinished;
+        });
+        observedContention = fixture.capabilityEntered && fixture.evaluationContended && !fixture.evaluationEntered;
+        fixture.releaseCapability = true;
+        fixture.wake.notify_all();
+    }
+    capability.join();
+    evaluation.join();
+    sdkSerializationFixture = nullptr;
+    capabilityParameters = nullptr;
+    capabilityFixture = false;
+
+    check(observedContention && !fixture.overlapped,
+        "D3D12 SDK lock blocks evaluation and resource tags during capability access");
+    check(result.knownMaximumMultiplier == 3 && fixture.capabilityRetired &&
+        evaluated && evaluations == priorEvaluations + 1,
+        "capability query retires and the blocked evaluation reaches the SDK");
+}
 void lateObservation() {
     using namespace edvr;
     ObservedFence fence;
@@ -411,6 +493,16 @@ FlagTrace recordFlags(bool shared,bool reused,int leftWrite,int rightWrite,bool 
 #endif
 }
 #ifdef EDVR_HAVE_NGX
+void edvr::frameGenerationNgxTestSdkLockContended() noexcept {
+    if (auto* fixture = sdkSerializationFixture) {
+        std::lock_guard<std::mutex> lock(fixture->mutex);
+        if (fixture->capabilityEntered && !fixture->releaseCapability) {
+            fixture->evaluationContended = true;
+            fixture->wake.notify_all();
+        }
+    }
+}
+
 // Link-time CPU substitutes. Bootstrap/resource allocation functions abort if
 // any fixture accidentally attempts real NGX setup. No NGX library is linked.
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Init_with_ProjectID(const char*,NVSDK_NGX_EngineType,const char*,const wchar_t* data,ID3D12Device*,const NVSDK_NGX_FeatureCommonInfo*,NVSDK_NGX_Version){
@@ -418,6 +510,12 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Init_with_ProjectID(const char*,NVSD
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetCapabilityParameters(NVSDK_NGX_Parameter** out){
     if(!capabilityFixture)std::abort();++capabilityCalls;
+    if (auto* fixture = sdkSerializationFixture) {
+        std::unique_lock<std::mutex> lock(fixture->mutex);
+        fixture->capabilityEntered = true;
+        fixture->wake.notify_all();
+        fixture->wake.wait(lock, [&] { return fixture->releaseCapability; });
+    }
     *out=returnCapabilityParameters?capabilityParameters:nullptr;return capabilityResult;
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_AllocateParameters(NVSDK_NGX_Parameter** out){
@@ -425,6 +523,10 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_AllocateParameters(NVSDK_NGX_Paramet
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_DestroyParameters(NVSDK_NGX_Parameter* params){
     if(!capabilityFixture||params!=capabilityParameters)std::abort();
+    if (auto* fixture = sdkSerializationFixture) {
+        std::lock_guard<std::mutex> lock(fixture->mutex);
+        fixture->capabilityRetired = true;
+    }
     ++capabilityDestroys;return NVSDK_NGX_Result_Success;
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetScratchBufferSize(NVSDK_NGX_Feature feature,const NVSDK_NGX_Parameter* p,size_t* out){
@@ -436,11 +538,18 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandL
     ++createCalls;*out=NVSDK_NGX_SUCCEED(createResult)?reinterpret_cast<NVSDK_NGX_Handle*>(1):nullptr;return createResult;
 }
 NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle*){std::abort();}
-NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature_C(ID3D12GraphicsCommandList*,const NVSDK_NGX_Handle*,const NVSDK_NGX_Parameter*,PFN_NVSDK_NGX_ProgressCallback_C){++evaluations;return evaluationResult;}
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature_C(ID3D12GraphicsCommandList*,const NVSDK_NGX_Handle*,const NVSDK_NGX_Parameter*,PFN_NVSDK_NGX_ProgressCallback_C){
+    if (auto* fixture = sdkSerializationFixture) fixture->observeEvaluation();
+    ++evaluations;
+    return evaluationResult;
+}
 void NVSDK_CONV NVSDK_NGX_Parameter_SetUI(NVSDK_NGX_Parameter* p,const char* n,unsigned v){p->Set(n,v);}
 void NVSDK_CONV NVSDK_NGX_Parameter_SetF(NVSDK_NGX_Parameter* p,const char* n,float v){p->Set(n,v);}
 void NVSDK_CONV NVSDK_NGX_Parameter_SetVoidPointer(NVSDK_NGX_Parameter* p,const char* n,void* v){p->Set(n,v);}
-void NVSDK_CONV NVSDK_NGX_Parameter_SetD3d12Resource(NVSDK_NGX_Parameter* p,const char* n,ID3D12Resource* v){p->Set(n,v);}
+void NVSDK_CONV NVSDK_NGX_Parameter_SetD3d12Resource(NVSDK_NGX_Parameter* p,const char* n,ID3D12Resource* v){
+    if (auto* fixture = sdkSerializationFixture) fixture->observeEvaluation();
+    p->Set(n,v);
+}
 #endif
 
 int main(){
@@ -451,7 +560,7 @@ int main(){
     check(!coldProbe.contextInitialized&&!coldProbe.knownMaximumMultiplier,
         "capability probe without a device or context ownership stays unknown");
 #ifdef EDVR_HAVE_NGX
-    contextPathLifetime();capabilityProbe();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();recompositionGuides();
+    contextPathLifetime();capabilityProbe();sdkCallSerialization();lateObservation();coupledInputRing();terminalInputRetirement();qualificationRetirement();recompositionGuides();
     DeviceIdentity initDevice;
     capabilityFixture=true;capabilityResult=fail;returnCapabilityParameters=false;
     for (const auto mode : {FrameGenerationNgxCreationMode::GenericScratchQuery,

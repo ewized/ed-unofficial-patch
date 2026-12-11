@@ -390,6 +390,7 @@ void refuseInterop(Coordinator& c,const FrameGenerationInteropStatus& status,uin
     } else refuse(c,Interop);
 }
 void discardCapture(Coordinator& c) noexcept {
+    if (c.capture.input) c.capture.input->cancel();
     if (c.transaction && c.capture.producer)
         c.capture.producer->interop.abort(c.capture.producer->context.Get(), c.captureSequence, c.captureHistory);
     c.transaction = false; c.rejected = true; c.activeEye = 2; c.capture = {};
@@ -1162,6 +1163,13 @@ HRESULT WINAPI status(void* pointer, EdvrFgStatus* out) {
     out->latestSourceSequence = c->latestSource.load();
     // The XR handoff's wire watermark advances when poll transfers the batch.
     out->latestReadySequence = c->latestExported.load();
+    // A configuration change can revoke READY before its history cut runs.
+    if (out->configGeneration != configuration.load()) {
+        *out = {}; out->size = sizeof(*out); out->version = 1;
+        out->requestedMultiplier = requested.load();
+        out->state = EDVR_FG_ARMING;
+        return S_FALSE;
+    }
     return S_OK;
 }
 bool validSource(const EdvrFgSource& value, const Coordinator& c) noexcept {
@@ -1325,8 +1333,11 @@ void nativeFgAutoObserve(const fg_auto::Sample& sample) noexcept {
         // XR owner keeps announcing sources until a supported pair recovers;
         // toggling Auto Off here would fight that recovery on every warmup.
         const bool terminal=terminalFor(*c,configuration.load())||c->state.load()==EDVR_FG_FAILED;
-        qualified.fault=qualified.fault||(requested.load()!=0&&terminal);
-        qualified.fatal=qualified.fatal||c->closed.load()||terminal;
+        // An ordinary close can be visible before the replacement provider
+        // is acquired. Return to native pacing without latching a fault.
+        const bool closing=c->closed.load(std::memory_order_acquire);
+        qualified.fault=qualified.fault||(requested.load()!=0&&(closing||terminal));
+        qualified.fatal=qualified.fatal||terminal;
     }
     const auto before=requested.load();const auto selected=autoPolicy.observe(qualified);
     if(selected!=before){
@@ -1831,8 +1842,13 @@ void nativeFgCaptureWorld(uint64_t sequence, unsigned eye, ID3D11Texture2D* sour
         const unsigned planes = c->capture.source.nativeHudComposite
             ? frameGenerationNativeHudPlanes(c->capture.source.multiplier) : frameGenerationBaseUiPlanes;
         c->capture.input = c->producer->interop.publish(context, sequence, c->captureHistory, planes);
+        if (!c->capture.input) {
+            // An incomplete publication leaves the producer transaction open for rollback.
+            c->transaction = c->producer->interop.status().failure == FrameGenerationInteropFailure::Incomplete;
+            abortCapture(*c, Interop);
+            return;
+        }
         c->transaction = false;
-        if (!c->capture.input) {abortCapture(*c, Interop); return;}
         {
             std::lock_guard<std::mutex> lock(c->queueMutex);
             if (!currentWork(*c, c->capture)) {c->capture.input->cancel(); c->capture = {}; return;}
@@ -2600,9 +2616,19 @@ unsigned nativeFgTestProtocol(unsigned* checksOut) noexcept {
         report.state==EDVR_FG_OFF && report.requestedMultiplier==0);
     check(table.close(table.context)==S_OK);
     check(nativeFgMaximumMultiplier()==0);
+    nativeFgSetAutoMode();
+    load.valid=false;
+    nativeFgAutoObserve(load); // an owned Present before the replacement is acquired
+    check(nativeFgAutoStatus().reason!=fg_auto::Reason::Fault);
     ++request.generation;
     retry={sizeof(retry),1};
-    check(nativeFgAcquire(&request,&retry)==S_OK&&retry.close(retry.context)==S_OK);
+    check(nativeFgAcquire(&request,&retry)==S_OK);
+    load.valid=true;load.session=request.generation;load.cpuMs=20;load.gpuMs=19;
+    for(unsigned i=0;i<250;++i){load.nowMs+=11;++load.cpuSequence;++load.gpuSequence;nativeFgAutoObserve(load);}
+    check(retry.getStatus(retry.context,&report)==S_OK&&nativeFgAutoRequested()&&
+        report.requestedMultiplier==2&&nativeFgAutoStatus().reason==fg_auto::Reason::SustainedLoad);
+    nativeFgSetRequestedMultiplier(0);
+    check(retry.close(retry.context)==S_OK);
     testUiRecompositionSelection(request, check);
     ++request.generation;
     request.version=EDVR_NATIVE_FRAME_GENERATION_VERSION_2;

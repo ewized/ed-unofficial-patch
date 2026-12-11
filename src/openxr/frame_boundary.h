@@ -213,6 +213,20 @@ class FrameBoundary final {
     return lastResult_;
   }
 
+  // Handle a failed stereo composition before any layer can be sent. A
+  // negative result may have invalidated the session, so block later drain
+  // calls. A positive result still permits an empty end of the begun frame.
+  XrResult failComposition(XrResult result) {
+    if (!ownerThread() || result == XR_SUCCESS) return XR_ERROR_CALL_ORDER_INVALID;
+    if (failed_) return lastResult_;
+    if (!XR_FAILED(result)) {
+      const auto closed = clear();
+      if (closed != XR_SUCCESS) return closed;
+    }
+    failed_ = true;
+    return lastResult_ = result;
+  }
+
  private:
   static bool validFpsOverlay(const XrCompositionLayerQuad& layer) {
     return layer.type==XR_TYPE_COMPOSITION_LAYER_QUAD&&!layer.next&&layer.space&&
@@ -312,13 +326,7 @@ class FrameBoundary final {
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     if (pixels) {
       const auto composed = background ? sink_.composeBackground(layer) : sink_.compose(layer);
-      if (composed != XR_SUCCESS) {
-        // A hard external XR failure may have invalidated the session. The
-        // owner must destroy it; do not dispatch endFrame through lost handles.
-        if (!XR_FAILED(composed)) clear();
-        failed_ = true; lastResult_ = composed;
-        return lastResult_;
-      }
+      if (composed != XR_SUCCESS) return failComposition(composed);
       if (layer.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION || layer.next ||
           !layer.space || layer.viewCount != 2 || !layer.views) {
         clear(); failed_ = true; lastResult_ = XR_ERROR_VALIDATION_FAILURE;

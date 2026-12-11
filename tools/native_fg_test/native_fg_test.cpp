@@ -69,6 +69,10 @@ void automaticPolicy() {
   check(stable&&policy.status().transitions==1,"panel90 budget stays fixed when native credits change from90 to45");
   check(panelPeriodMs(0)==0&&panelPeriodMs(-1)==0&&panelPeriodMs(10000)==0,
     "unknown or invalid physical refresh cannot authorize Auto");
+  check(freshObservation(1000,900,400)&&!freshObservation(1000,900,401)&&!freshObservation(1000,999,700),
+    "Auto freshness counts query age as well as time since publication");
+  check(!freshObservation(1000,0)&&!freshObservation(1000,1001)&&!freshObservation(1000,999,UINT64_MAX),
+    "Auto freshness rejects missing, future and overflowing sample clocks");
 
   // These are native-work rates at 90 Hz, scaled with the physical panel.
   // They exclude generated FPS and the runtime's half-rate credit wait.
@@ -96,16 +100,45 @@ void automaticPolicy() {
   policy.reset();s={};s.valid=true;s.session=1;s.periodMs=panelPeriodMs(90);s.cpuMs=20;s.gpuMs=4;
   for(unsigned i=0;i<17;++i){s.nowMs+=100;++s.cpuSequence;++s.gpuSequence;policy.observe(s);}
   check(policy.status().multiplier==0,"elapsed dwell alone cannot replace18 fresh pressure updates");
-  for(unsigned i=0;i<20;++i){s.nowMs+=100;policy.observe(s);}
+  for(unsigned i=0;i<20;++i){s.nowMs+=20;policy.observe(s);}
   check(policy.status().multiplier==0,"duplicate pressure updates cannot enable2x after dwell");
   s.nowMs+=100;++s.cpuSequence;++s.gpuSequence;policy.observe(s);
   check(policy.status().multiplier==2,"CPU work alone can enable2x after18 pressure updates");
   const auto enabledAt=s.nowMs;
   s.cpuMs=s.gpuMs=4;
-  for(unsigned i=0;i<150;++i){s.nowMs+=20;++s.cpuSequence;++s.gpuSequence;policy.observe(s);}
+  for(unsigned i=0;i<249;++i){s.nowMs+=20;++s.cpuSequence;++s.gpuSequence;policy.observe(s);}
   check(policy.status().multiplier==2,"recovery updates cannot bypass the five-second active dwell");
   s.nowMs=enabledAt+5001;++s.cpuSequence;++s.gpuSequence;policy.observe(s);
   check(policy.status().multiplier==0,"sustained recovery disables2x after the active dwell");
+
+  policy.reset();s={};s.valid=true;s.session=1;s.periodMs=panelPeriodMs(90);s.cpuMs=20;s.gpuMs=20;
+  const auto step=[&](uint64_t elapsed=100){s.nowMs+=elapsed;++s.cpuSequence;++s.gpuSequence;policy.observe(s);};
+  const auto stageRecovery=[&]{
+    s.cpuMs=s.gpuMs=4;
+    for(unsigned i=0,headroom=0;i<180&&headroom<119;++i){
+      step();
+      if((std::max)(policy.status().cpuMs,policy.status().gpuMs)<1000./80)++headroom;
+    }
+    check(policy.status().multiplier==2,"119 headroom updates keep Auto active");
+  };
+  for(unsigned i=0;i<17;++i)step();
+  s.valid=false;step();s.valid=true;step();
+  check(policy.status().multiplier==0,"an invalid observation breaks the consecutive Auto enable streak");
+  for(unsigned i=0;i<18;++i)step();
+  check(policy.status().multiplier==2,"Auto can enable after a new uninterrupted streak");
+  stageRecovery();
+  s.valid=false;step();s.valid=true;step();
+  check(policy.status().multiplier==2,"an invalid observation breaks the consecutive Auto recovery streak");
+
+  policy.reset();s={};s.valid=true;s.session=1;s.periodMs=panelPeriodMs(90);s.cpuMs=20;s.gpuMs=20;
+  for(unsigned i=0;i<17;++i)step();
+  step(1501);
+  check(policy.status().multiplier==0,"an expired observation gap breaks the consecutive Auto enable streak");
+  for(unsigned i=0;i<18;++i)step();
+  check(policy.status().multiplier==2,"continuous pressure after the gap can enable Auto");
+  stageRecovery();
+  step(1501);
+  check(policy.status().multiplier==2,"an expired observation gap breaks the consecutive Auto recovery streak");
 }
 void lifecycle() {
   fglifecycle::Reporter report;fglifecycle::Key key;

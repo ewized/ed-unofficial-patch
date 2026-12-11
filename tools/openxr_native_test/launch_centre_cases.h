@@ -23,8 +23,8 @@ struct Fake {
   // wait that actually admits pixels.
   bool shouldRender=false;
   XrTime frameTime=200;
-  XrResult endResult=XR_SUCCESS;
-  unsigned endCalls=0;
+  XrResult waitResult=XR_SUCCESS,beginResult=XR_SUCCESS,endResult=XR_SUCCESS;
+  unsigned waitCalls=0,beginCalls=0,endCalls=0,lastLayers=0;
   XrReferenceSpaceType naturalType=XR_REFERENCE_SPACE_TYPE_LOCAL;
   XrSpace naturalSpace=reinterpret_cast<XrSpace>(3); // the default LOCAL fixture handle
   XrPosef localOriginInStage{{0,0,0,1},{0,0,0}};
@@ -54,10 +54,16 @@ inline XrResult XRAPI_PTR poll(XrInstance,XrEventDataBuffer* out) {
 inline XrResult XRAPI_PTR beginSession(XrSession,const XrSessionBeginInfo*){return XR_SUCCESS;}
 inline XrResult XRAPI_PTR endSession(XrSession){return XR_SUCCESS;}
 inline XrResult XRAPI_PTR wait(XrSession,const XrFrameWaitInfo*,XrFrameState* out) {
-  out->predictedDisplayTime=active->frameTime;out->predictedDisplayPeriod=10;out->shouldRender=active->shouldRender?XR_TRUE:XR_FALSE;return XR_SUCCESS;
+  ++active->waitCalls;
+  out->predictedDisplayTime=active->frameTime;out->predictedDisplayPeriod=10;out->shouldRender=active->shouldRender?XR_TRUE:XR_FALSE;
+  return active->waitResult;
 }
-inline XrResult XRAPI_PTR beginFrame(XrSession,const XrFrameBeginInfo*){return XR_SUCCESS;}
-inline XrResult XRAPI_PTR endFrame(XrSession,const XrFrameEndInfo*){++active->endCalls;return active->endResult;}
+inline XrResult XRAPI_PTR beginFrame(XrSession,const XrFrameBeginInfo*) {
+  ++active->beginCalls;return active->beginResult;
+}
+inline XrResult XRAPI_PTR endFrame(XrSession,const XrFrameEndInfo* info) {
+  ++active->endCalls;active->lastLayers=info->layerCount;return active->endResult;
+}
 inline XrResult XRAPI_PTR convert(XrInstance,const LARGE_INTEGER* qpc,XrTime* time) {
   ++active->converts;*time=qpc->QuadPart;return XR_SUCCESS;
 }

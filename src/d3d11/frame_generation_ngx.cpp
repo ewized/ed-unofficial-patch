@@ -46,6 +46,19 @@ const char* frameGenerationNgxInitStageName(FrameGenerationNgxInitStage stage)no
 }
 #ifdef EDVR_HAVE_NGX
 namespace {
+// The NGX SDK requires caller-side serialization. This lock covers every
+// D3D12 SDK call, including parameter access, across FG instances and probes.
+std::mutex ngxSdkMutex;
+std::unique_lock<std::mutex> lockNgxSdk() {
+    std::unique_lock<std::mutex> lock(ngxSdkMutex, std::defer_lock);
+#ifdef EDVR_FRAME_GENERATION_NGX_TEST
+    if (lock.try_lock()) return lock;
+    frameGenerationNgxTestSdkLockContended();
+#endif
+    lock.lock();
+    return lock;
+}
+
 bool ok(NVSDK_NGX_Result value)noexcept{return NVSDK_NGX_SUCCEED(value);}
 D3D12_RESOURCE_STATES flagState(fg_ngx::SuppressionState state)noexcept {
     switch(state){
@@ -86,11 +99,17 @@ bool cameraValid(const FrameGenerationCamera& c){
 }
 NVSDK_NGX_Result recordEvaluation(ID3D12GraphicsCommandList* list,NVSDK_NGX_Handle* handle,NVSDK_NGX_Parameter* params,
     NVSDK_NGX_D3D12_DLSSG_Eval_Params& resources,NVSDK_NGX_DLSSG_Opt_Eval_Params& persistent,
-    bool uiRecomposition){
+    bool uiRecomposition, ID3D12Resource* scratch = nullptr){
     // This integration supplies RGBA UI, never a separate UIAlpha texture.
     // Match the feature's create-time contract even for diagnostic callers.
     if (resources.pUIAlpha || bool(resources.pHudless) != uiRecomposition || bool(resources.pUI) != uiRecomposition)
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    const auto scratchBytes = scratch ? scratch->GetDesc().Width : 0;
+    const auto sdkLock = lockNgxSdk();
+    if (scratch) {
+        params->Set(NVSDK_NGX_Parameter_Scratch, scratch);
+        params->Set(NVSDK_NGX_Parameter_Scratch_SizeInBytes, static_cast<unsigned long long>(scratchBytes));
+    }
     // NGX 3749594, nvsdk_ngx_defs_dlssg.h: BackbufferFrameID counts every fully rendered
     // backbuffer, including frames rendered with FG off. We have an XR source sequence
     // here, so leave the optional render-frame counter unset.
@@ -139,8 +158,8 @@ struct Paths {
 };
 // A successful private initialization can retain its path list for the NGX
 // context lifetime. Module pinning keeps this list alive through process exit.
-std::mutex contextPathsMutex;
 std::unique_ptr<Paths> contextPaths;
+// The caller holds ngxSdkMutex through initialization and path retention.
 NVSDK_NGX_Result initializeDeviceContext(const FrameGenerationNgxInit& in) {
     if(!in.privateNgxDevice)return NVSDK_NGX_Result_Success;
     auto paths=std::make_unique<Paths>();
@@ -149,7 +168,6 @@ NVSDK_NGX_Result initializeDeviceContext(const FrameGenerationNgxInit& in) {
     const auto result=NVSDK_NGX_D3D12_Init_with_ProjectID("c5f699da-4b32-4dd3-a623-764006836b5b",NVSDK_NGX_ENGINE_TYPE_CUSTOM,
         "EDUP-FG-0.1",paths->data.c_str(),in.device,&paths->common,NVSDK_NGX_Version_API);
     if(ok(result)) {
-        std::lock_guard<std::mutex> retain(contextPathsMutex);
         paths->next=std::move(contextPaths);contextPaths=std::move(paths);
     }
     return result;
@@ -170,6 +188,7 @@ CapabilityQuery queryDeviceCapability(const FrameGenerationNgxInit& in) {
     if(!in.device||!in.featureDirectory||!in.dataDirectory||in.privateNgxDevice==in.ngxAlreadyInitialized){
         out.failure=FrameGenerationNgxFailure::InvalidConfiguration;return out;
     }
+    const auto sdkLock = lockNgxSdk();
     auto result=initializeDeviceContext(in);
     out.value.lastNgxResult=uint32_t(result);
     if(!ok(result)){out.failure=FrameGenerationNgxFailure::NgxInitialize;return out;}
@@ -287,6 +306,7 @@ struct FrameGenerationNgx::Impl {
     }
     bool prepareFeature(unsigned eye){
         stage(FrameGenerationNgxInitStage::AllocateParameters,eye);
+        auto sdkLock = lockNgxSdk();
         auto result=NVSDK_NGX_D3D12_AllocateParameters(&createParams[eye]);
         if(!ok(result)||!createParams[eye])return fail(FrameGenerationNgxFailure::NgxParameters,result);
         auto* params=createParams[eye];auto& call=status.creation[eye];
@@ -303,8 +323,10 @@ struct FrameGenerationNgx::Impl {
             call.scratchResult=uint32_t(result);call.scratchBytes=uint64_t(scratchBytes);
             if(!ok(result))return fail(FrameGenerationNgxFailure::NgxCreate,result);
             if(scratchBytes){
+                sdkLock.unlock();
                 stage(FrameGenerationNgxInitStage::ScratchAllocate,eye);
                 if(!device||!buffer(device.Get(),scratchBytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,scratch[eye]))return fail(FrameGenerationNgxFailure::Device);
+                sdkLock.lock();
                 params->Set(NVSDK_NGX_Parameter_Scratch,scratch[eye].Get());params->Set(NVSDK_NGX_Parameter_Scratch_SizeInBytes,static_cast<unsigned long long>(scratchBytes));
             }
         }
@@ -414,16 +436,24 @@ struct FrameGenerationNgx::Impl {
             const D3D12_RANGE read{0,4};void* mapped=nullptr;
             if(FAILED(lease.readback[e][i]->Map(0,&read,&mapped))||!mapped)return fail(FrameGenerationNgxFailure::Device);
             lease.mapped[e][i]=static_cast<uint8_t*>(mapped);
-            if(!s.params[e][i]){const auto r=NVSDK_NGX_D3D12_AllocateParameters(&s.params[e][i]);if(!ok(r)||!s.params[e][i])return fail(FrameGenerationNgxFailure::NgxParameters,r);}
+            if(!s.params[e][i]){
+                const auto sdkLock = lockNgxSdk();
+                const auto result = NVSDK_NGX_D3D12_AllocateParameters(&s.params[e][i]);
+                if(!ok(result)||!s.params[e][i])return fail(FrameGenerationNgxFailure::NgxParameters,result);
+            }
         }
         return true;
     }
     void cleanup(){
         if(cleaned)return;
-        for(auto& feature:features)if(feature){NVSDK_NGX_D3D12_ReleaseFeature(feature);feature=nullptr;}
-        for(auto& p:createParams)if(p){NVSDK_NGX_D3D12_DestroyParameters(p);p=nullptr;}
+        {
+            const auto sdkLock = lockNgxSdk();
+            for(auto& feature:features)if(feature){NVSDK_NGX_D3D12_ReleaseFeature(feature);feature=nullptr;}
+            for(auto& p:createParams)if(p){NVSDK_NGX_D3D12_DestroyParameters(p);p=nullptr;}
+            for(auto& slot:slots)for(auto& eye:slot.params)for(auto& p:eye)
+                if(p){NVSDK_NGX_D3D12_DestroyParameters(p);p=nullptr;}
+        }
         for(auto& slot:slots){
-            for(auto& eye:slot.params)for(auto& p:eye)if(p){NVSDK_NGX_D3D12_DestroyParameters(p);p=nullptr;}
             slot.lease.reset();slot.list.Reset();slot.allocator.Reset();
         }
         for(auto& s:scratch)s.Reset();sentinel.Reset();createList.Reset();createAllocator.Reset();queue.Reset();fence.Reset();device.Reset();
@@ -511,13 +541,14 @@ FrameGenerationNgxTicket FrameGenerationNgx::submit(const FrameGenerationNgxInpu
             fg_ngx::prepareSuppressionFlag(lease.layout==FrameGenerationNgxSuppressionLayout::SharedNativePair,i,slot.value!=0,
                 [&](fg_ngx::SuppressionState a,fg_ngx::SuppressionState b){transition(slot.list.Get(),lease.disable[e][i].Get(),flagState(a),flagState(b));},
                 [&]{slot.list->CopyBufferRegion(lease.disable[e][i].Get(),0,s.sentinel.Get(),0,4);});
-            if(s.scratch[e]){slot.params[e][i]->Set(NVSDK_NGX_Parameter_Scratch,s.scratch[e].Get());slot.params[e][i]->Set(NVSDK_NGX_Parameter_Scratch_SizeInBytes,static_cast<unsigned long long>(s.scratch[e]->GetDesc().Width));}
             NVSDK_NGX_D3D12_DLSSG_Eval_Params resources{};resources.pBackbuffer=eye.color;resources.pDepth=eye.depth;resources.pMVecs=eye.motion;
             sdkRecompositionInputs(s.config.uiRecomposition?&eye:nullptr, s.config.width, s.config.height,
                 s.config.guideWidth, s.config.guideHeight, resources, o);
             resources.pOutputInterpFrame=lease.outputs[e][i].Get();resources.pOutputDisableInterpolation=lease.disable[e][i].Get();
             if(s.scratch[e])uavBarrier(slot.list.Get(),s.scratch[e].Get());
-            const auto r=recordEvaluation(slot.list.Get(),s.features[e],slot.params[e][i],resources,o,s.config.uiRecomposition);++s.status.evaluations;
+            const auto r=recordEvaluation(slot.list.Get(),s.features[e],slot.params[e][i],resources,o,
+                s.config.uiRecomposition,s.scratch[e].Get());
+            ++s.status.evaluations;
             lease.evaluationResult[e][i]=uint32_t(r);
             if(s.scratch[e])uavBarrier(slot.list.Get(),s.scratch[e].Get());
             uavBarrier(slot.list.Get(),lease.outputs[e][i].Get());uavBarrier(slot.list.Get(),lease.disable[e][i].Get());
@@ -740,9 +771,9 @@ bool FrameGenerationNgx::testGuides(const FrameGenerationNgxInit& config,const F
     return local.guidesValid(input);
 }
 unsigned frameGenerationNgxTestContextPaths(const FrameGenerationNgxInit& init,NVSDK_NGX_Result& result) {
+    const auto sdkLock = lockNgxSdk();
     result=initializeDeviceContext(init);
     unsigned count=0;
-    std::lock_guard<std::mutex> retain(contextPathsMutex);
     for(auto* p=contextPaths.get();p;p=p->next.get())++count;
     return count;
 }

@@ -82,6 +82,12 @@
     if(!fgCreditLoan.run(gate,operation,runtimeGeneration,service.isOwner()&&GetCurrentThreadId()==ownerThread,
        [&]{request->run();}))request->finish(false);
   }
+  // Pending loss still admits a real begin. Close it empty while the
+  // boundary owns the token, and preserve the loss result for the caller.
+  XrResult fgWaitAndBegin() {
+    const auto waited=boundary.waitAndBegin(FramePacing::Runtime);
+    return waited==XR_SESSION_LOSS_PENDING?boundary.clear():waited;
+  }
   void fgDisable(uint32_t reason,const RuntimeGate::Lease& operation,bool resumeCredit=false,bool discardDrawn=false,
       const EdvrFgStatus* cameraWithdrawal=nullptr) {
     fgResumedNative=false;
@@ -91,29 +97,26 @@
     // A prepared draw already ran its plugin pass. Close that slot before
     // acquiring the one in which an outstanding native credit can finish.
     if(state.frameOpen()&&(!retain||discardDrawn)) {
-      XrResult ended=XR_SUCCESS;
       if(cameraWithdrawal) {
         const auto confirm=[&] {
           EdvrFgStatus live{};
           return frameGeneration.status(live)==S_OK&&fgCameraWithdrawal(live);
         };
-        ended=fgFillCameraWithdrawal(*cameraWithdrawal,confirm,[&](const XrView (&views)[2],XrTime time,
+        const auto ended=fgFillCameraWithdrawal(*cameraWithdrawal,confirm,[&](const XrView (&views)[2],XrTime time,
             const EyeCapture& native,XrCompositionLayerProjection& layer) {
           return fgRenderCaptured(views,time,native,layer,comfortFade(),!discardDrawn);
         });
+        if(ended!=XR_SUCCESS){publishFatalFailure(ended,"native_fg_disable");return;}
       }
-      // A failed replacement draw still owns this slot. An attempted
-      // xrEndFrame, including a failed one, has already closed it.
       if(state.frameOpen()) {
-        const auto closed=fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);
-        if(ended==XR_SUCCESS)ended=closed;
+        const auto ended=fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);
+        if(ended!=XR_SUCCESS){publishFatalFailure(ended,"native_fg_disable");return;}
       }
-      if(ended!=XR_SUCCESS){publishFatalFailure(ended,"native_fg_disable");return;}
     }
     if(retain) {
       if(!state.frameOpen()) {
-        const auto waited=boundary.waitAndBegin(FramePacing::Runtime);
-        if(waited!=XR_SUCCESS&&waited!=XR_FRAME_DISCARDED&&waited!=XR_SESSION_LOSS_PENDING) {
+        const auto waited=fgWaitAndBegin();
+        if(waited!=XR_SUCCESS&&waited!=XR_FRAME_DISCARDED) {
           publishFatalFailure(waited,"native_fg_native_handoff");return;
         }
       }
@@ -525,7 +528,7 @@
     }
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const auto drawn=render(*views,source.time,*capture,layer);
-    if(drawn!=XR_SUCCESS)return drawn;
+    if(drawn!=XR_SUCCESS)return boundary.failComposition(drawn);
     const auto* fps=fgPrepareFps(&layer);
     const auto current=boundary.frame();
     if(!state.frameOpen()||!current.shouldRender||!state.frameShouldRender()||
@@ -572,8 +575,8 @@
        !images.phases[0].texture(vr::Eye_Left)||!images.phases[0].texture(vr::Eye_Right))return XR_SUCCESS;
     for(const auto& size:sizes)if(b.width!=size.recommendedImageRectWidth||b.height!=size.recommendedImageRectHeight)return XR_SUCCESS;
     if(!state.frameOpen()) {
-      const auto waited=boundary.waitAndBegin(FramePacing::Runtime);
-      if(waited!=XR_SUCCESS&&waited!=XR_FRAME_DISCARDED&&waited!=XR_SESSION_LOSS_PENDING)return waited;
+      const auto waited=fgWaitAndBegin();
+      if(waited!=XR_SUCCESS&&waited!=XR_FRAME_DISCARDED)return waited;
       ++fgTick;
     }
     const auto slot=boundary.frame();
@@ -584,7 +587,7 @@
     for(unsigned eye=0;eye<2;++eye)views[eye]=fgschedule::view(b.currentViews[eye],b.currentViews[eye],1.f);
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const XrResult drawn=render(views,b.currentPoseDisplayTime,images.phases[0],layer);
-    if(drawn!=XR_SUCCESS)return drawn;
+    if(drawn!=XR_SUCCESS)return boundary.failComposition(drawn);
     const auto* fps=fgPrepareFps(&layer);
     // The queue or proof can change while the stereo draw is running. Close
     // this slot empty if its authorization was lost before xrEndFrame.
@@ -661,9 +664,9 @@
     fgBootstrap.syncDisplayPeriod(panelPeriod);
     if(!state.frameOpen()) {
       if(!poseSeatReady()){fgCancelCredit();return true;}
-      const XrResult waited=boundary.waitAndBegin(FramePacing::Runtime);
-      if(waited!=XR_SUCCESS&&waited!=XR_FRAME_DISCARDED&&waited!=XR_SESSION_LOSS_PENDING) {
-        publishFatalFailure(waited,"native_fg_wait");fgCancelCredit();return true;
+      const XrResult waited=fgWaitAndBegin();
+      if(waited!=XR_SUCCESS&&waited!=XR_FRAME_DISCARDED) {
+        publishFatalFailure(waited,"native_fg_wait");return true;
       }
       ++fgTick;
       const auto waitedFrame=boundary.frame();
@@ -752,12 +755,17 @@
       if(pixels) {
         renderedBatch=&b;
         if(phase)images.next=fgschedule::nextPhase(phase,b.generatedCount);
-      } else {images.ready=false;++fgRefused;publishFatalFailure(drawn,"native_fg_stereo");return true;}
+      } else {
+        images.ready=false;++fgRefused;
+        publishFatalFailure(boundary.failComposition(drawn),"native_fg_stereo");return true;
+      }
     }
     if(tick.shouldRender&&!pixels&&fgFallbackUsable(tick.predictedDisplayTime)) {
       renderedFallbackEpoch=fgImportedFallbackEpoch;
       const auto drawn=fgRenderFallback(layer);
-      if(drawn!=XR_SUCCESS){publishFatalFailure(drawn,"native_fg_fallback");return true;}
+      if(drawn!=XR_SUCCESS){
+        publishFatalFailure(boundary.failComposition(drawn),"native_fg_fallback");return true;
+      }
       pixels=true;
       fgLastPhase=0;fgLastSourceTime=fgFallbackTime;fgLastAge=tick.predictedDisplayTime-fgFallbackTime;
       generated=false;newNative=fgDisplayedSequence!=fgFallbackSequence;
@@ -814,8 +822,10 @@
       publishFatalFailure(lastCompositorResult,"native_fg_eye_transfer");
       return vr::VRCompositorError_InvalidTexture;
     }
+    // Spanning the coverage cut would reset the bootstrap before the owner
+    // can settle the native endpoint of an already-submitted intermediate.
     EdvrFgStatus fallbackStatus{};
-    if(frameGeneration.status(fallbackStatus)==S_OK)
+    if(frameGeneration.status(fallbackStatus)==S_OK&&!fgCoverageWithdrawal(fallbackStatus))
       fgStageNativeFallback(fgBootstrapEpoch(fallbackStatus));
     return vr::VRCompositorError_None;
   }

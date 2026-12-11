@@ -213,6 +213,8 @@ class FrameGenerationNgx {
 };
 
 #if defined(EDVR_FRAME_GENERATION_NGX_TEST) && defined(EDVR_HAVE_NGX)
+// CPU rig hook called after the shared SDK lock reports contention.
+void frameGenerationNgxTestSdkLockContended() noexcept;
 // Uses the same official helper and persistent option storage as production;
 // the test binary supplies CPU-only public NGX entry-point stubs.
 unsigned frameGenerationNgxTestContextPaths(const FrameGenerationNgxInit&,NVSDK_NGX_Result&);
