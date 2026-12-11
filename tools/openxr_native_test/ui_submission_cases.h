@@ -2,18 +2,20 @@
 
 namespace edvr::openxr::test::uisubmission_fixture {
 inline unsigned observations=0;
-inline XrTime observedTime=0;
-inline unsigned observedLayers=0;
+inline XrTime observedTime=0,dispatchedTime=0;
+inline unsigned observedLayers=0,dispatchedLayers=0;
 inline bool dispatchMatched=false;
 inline uisubmission::Probe observerProbe;
 inline uisubmission::Probe::Snapshot observedSnapshot;
 inline void observe(const XrFrameEndInfo& info,void*) noexcept {
   ++observations;observedTime=info.displayTime;observedLayers=info.layerCount;
+  dispatchMatched=dispatchedTime==info.displayTime&&dispatchedLayers==info.layerCount;
   observerProbe.observe(observations*1000,info,observedSnapshot);
 }
 inline XrResult XRAPI_PTR end(XrSession session,const XrFrameEndInfo* info) {
-  dispatchMatched=observations&&observedTime==info->displayTime&&observedLayers==info->layerCount;
-  return launch_fixture::endFrame(session,info);
+  const auto result=launch_fixture::endFrame(session,info);
+  dispatchedTime=info->displayTime;dispatchedLayers=info->layerCount;
+  return result;
 }
 }
 
@@ -21,6 +23,7 @@ namespace edvr::openxr::test {
 template<class Check> void runUiSubmissionCases(Check check) {
   using namespace uisubmission_fixture;
   observations=0;observedTime=0;observedLayers=0;dispatchMatched=false;
+  dispatchedTime=0;dispatchedLayers=0;
   observerProbe={};observedSnapshot={};
   const Dispatch api{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
     launch_fixture::wait,launch_fixture::beginFrame,uisubmission_fixture::end};
@@ -63,12 +66,20 @@ template<class Check> void runUiSubmissionCases(Check check) {
     "UI submission probe: reports unexpected counts without dereferencing an unbounded array");
 
   // A caller can carry an old source time. The observer must see the
-  // session's final time and original world/quad metadata at dispatch.
+  // exact sanitized time and world/quad metadata after dispatch.
   h.state.setEndFrameObserver(observe,nullptr);++fixture.fake.frameTime;
   Frame frame;
   check(h.state.waitAndBegin(frame)==XR_SUCCESS,"UI submission probe: direct scene frame begins");
   info.displayTime=-999;info.layerCount=2;info.layers=layers;
   const auto sceneTime=h.state.predictedDisplayTime();dispatchMatched=false;
+  const auto ends=fixture.fake.endCalls;
+  double runtimeEndMs=0.;
+  bool checked=false;
+  const auto refuse=[&] {checked=true;return false;};
+  EndFrameCheck lateCheck(refuse);
+  check(h.state.end(frame,info,{},&lateCheck,&runtimeEndMs)==XR_SUCCESS&&checked&&lateCheck.rejected()&&
+      h.state.frameOpen()&&fixture.fake.endCalls==ends&&observations==1&&runtimeEndMs==0.,
+    "UI submission probe: late refusal leaves one open slot without dispatching or observing the proposed layers");
   check(h.state.end(frame,info)==XR_SUCCESS&&observations==2&&dispatchMatched&&observedTime==sceneTime&&
       observedSnapshot.projections==1&&observedSnapshot.quads==1&&
       observedSnapshot.views[0][0].pose.position.x==3&&observedSnapshot.fps.pose.position.x==4,

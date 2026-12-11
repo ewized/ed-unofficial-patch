@@ -342,6 +342,43 @@ void nativeHudInputCases(ID3D11Device* device,ID3D11DeviceContext* context,Check
     check(!wReader.unitPositionW(context,args),"missing W index buffer refuses");
     context->IASetInputLayout(rgb.Get());
     check(!wReader.unitPositionW(context,args),"implicit W still requires an indexed draw's IB binding");
+
+    // The draw window starts after both the binding offset and StartIndexLocation.
+    // The cut separates two strips of four vertices each.
+    const uint16_t strip16[]={0,0,4,5,6,7,UINT16_MAX,8,9,10,11};
+    const uint32_t strip32[]={0,0,4,5,6,7,UINT32_MAX,8,9,10,11};
+    context->IASetInputLayout(rgba.Get());
+    auto stripCases=[&](const auto& indices,DXGI_FORMAT format,char kind,UINT instances,
+                        const char* stripCase,const char* listCase) {
+        const UINT width=sizeof(indices[0]);
+        auto ib=buffer(indices,sizeof(indices),D3D11_BIND_INDEX_BUFFER);
+        context->IASetIndexBuffer(ib.Get(),format,width);
+        offsets={1,-2,3};
+        args={kind,9,instances,&offsets};
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        check(wReader.unitPositionW(context,args),stripCase);
+        wVertices[9].p[3]=2.f;
+        context->UpdateSubresource(wBuffer.Get(),0,nullptr,wVertices.data(),0,0);
+        check(!wReader.unitPositionW(context,args),"strip cut still checks W in the following strip");
+        wVertices[9].p[3]=1.f;
+        context->UpdateSubresource(wBuffer.Get(),0,nullptr,wVertices.data(),0,0);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        check(!wReader.unitPositionW(context,args),listCase);
+    };
+    stripCases(strip16,DXGI_FORMAT_R16_UINT,'I',1,
+        "R16 indexed triangle strip skips its cut for W proof",
+        "R16 triangle list treats 0xffff as an index");
+    stripCases(strip32,DXGI_FORMAT_R32_UINT,'X',2,
+        "R32 indexed-instanced triangle strip skips its cut for W proof",
+        "R32 triangle list treats 0xffffffff as an index");
+    const uint32_t stripR32WithR16Cut[]={4,5,6,UINT16_MAX,7,8,9};
+    auto r32WithR16Cut=buffer(stripR32WithR16Cut,sizeof(stripR32WithR16Cut),D3D11_BIND_INDEX_BUFFER);
+    context->IASetIndexBuffer(r32WithR16Cut.Get(),DXGI_FORMAT_R32_UINT,0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    offsets={0,-2,0};
+    args={'I',7,1,&offsets};
+    check(!wReader.unitPositionW(context,args),"R32 triangle strip treats 0xffff as an index");
+
     context->IASetInputLayout(rgba.Get());args.kind='D';offsets={0,2,0};
     args.count=input::kMaxUnitPositionVertices+1;
     check(!wReader.unitPositionW(context,args),"explicit W keeps its dedicated 1024-vertex bound");args.count=882;

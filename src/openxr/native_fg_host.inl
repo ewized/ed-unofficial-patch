@@ -60,10 +60,11 @@
     return fgEndPrepared(layer,kind,generatedReceipt,fgPrepareFps(layer));
   }
   XrResult fgEndPrepared(const XrCompositionLayerProjection* layer,edvr::NativePresentationKind kind,
-      const EdvrFgBatch* generatedReceipt,const XrCompositionLayerQuad* fps) {
+      const EdvrFgBatch* generatedReceipt,const XrCompositionLayerQuad* fps,EndFrameCheck* check=nullptr) {
     uiSubmissionKind=unsigned(kind)+1;
-    const XrResult result=boundary.prepared(layer,nullptr,fps);
+    const XrResult result=boundary.prepared(layer,nullptr,fps,check);
     uiSubmissionKind=0;
+    if(check&&check->rejected())return result;
     const bool submitted=result==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended;
     notePresentation(result!=XR_SUCCESS?edvr::NativePresentationKind::Failed:
         submitted?kind:edvr::NativePresentationKind::Empty);
@@ -395,13 +396,13 @@
     return {batch.generation,batch.configGeneration,batch.referenceGeneration,batch.historyGeneration};
   }
   bool fgCanSubmitEpoch(const fgbootstrap::Epoch& epoch,unsigned multiplier,EdvrFgStatus* observed) {
+    const bool sameReference=epoch.reference==poses.read().originGeneration;
     EdvrFgStatus latest{};
     const bool known=frameGeneration.status(latest)==S_OK;
     if(observed)*observed=known?latest:EdvrFgStatus{};
-    return known&&fgadmission::providerReady(latest,runtimeGeneration)&&
+    return sameReference&&known&&fgadmission::providerReady(latest,runtimeGeneration)&&
       latest.generation==epoch.generation&&latest.configGeneration==epoch.config&&
-      latest.historyGeneration==epoch.history&&latest.activeMultiplier==multiplier&&
-      epoch.reference==poses.read().originGeneration;
+      latest.historyGeneration==epoch.history&&latest.activeMultiplier==multiplier;
   }
   bool fgCanSubmitBatch(const EdvrFgBatch& batch,EdvrFgStatus* observed=nullptr) {
     return fgCanSubmitEpoch(fgBatchEpoch(batch),batch.multiplier,observed);
@@ -533,10 +534,11 @@
     const auto current=boundary.frame();
     if(!state.frameOpen()||!current.shouldRender||!state.frameShouldRender()||
        current.sequence!=slot.sequence||current.generation!=slot.generation||current.owner!=slot.owner||
-       !fgCameraRecoverySceneReady()||!valid(source)||!confirm())return XR_SUCCESS;
+       !fgCameraRecoverySceneReady()||!valid(source))return XR_SUCCESS;
     const bool repeated=source.sequence==fgDisplayedSequence;
+    EndFrameCheck check(confirm);
     const auto ended=fgEndPrepared(&layer,repeated?edvr::NativePresentationKind::Repeated:edvr::NativePresentationKind::Native,
-      nullptr,fps);
+      nullptr,fps,&check);
     if(ended==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended) {
       fgLastPhase=0;fgLastSourceTime=source.time;fgLastAge=slot.predictedDisplayTime-source.time;
       if(repeated)++fgRepeated;
@@ -589,11 +591,13 @@
     const XrResult drawn=render(views,b.currentPoseDisplayTime,images.phases[0],layer);
     if(drawn!=XR_SUCCESS)return boundary.failComposition(drawn);
     const auto* fps=fgPrepareFps(&layer);
-    // The queue or proof can change while the stereo draw is running. Close
-    // this slot empty if its authorization was lost before xrEndFrame.
-    if(!confirm()||fgCommittedSpace!=seated.frame().space||b.referenceGeneration!=poses.read().originGeneration||
-       changes.crosses(b.currentPoseDisplayTime,slot.predictedDisplayTime))return fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);
-    const XrResult ended=fgEndPrepared(&layer,edvr::NativePresentationKind::Native,nullptr,fps);
+    const auto canSettle=[&] {
+      return fgCommittedSpace==seated.frame().space&&b.referenceGeneration==poses.read().originGeneration&&
+        !changes.crosses(b.currentPoseDisplayTime,slot.predictedDisplayTime)&&confirm();
+    };
+    EndFrameCheck check(canSettle);
+    const XrResult ended=fgEndPrepared(&layer,edvr::NativePresentationKind::Native,nullptr,fps,&check);
+    if(check.rejected())return fgEndPrepared(nullptr,edvr::NativePresentationKind::Empty);
     if(ended==XR_SUCCESS&&boundary.frame().status==FrameStatus::Ended) {
       fgDisplayedSequence=b.currentSequence;
       fgSubmittedNative={source,b.currentSequence,b.currentPoseDisplayTime,fgCommittedSpace};
@@ -775,10 +779,16 @@
       newNative?edvr::NativePresentationKind::Native:edvr::NativePresentationKind::Repeated;
     const auto* selectedLayer=pixels?&layer:nullptr;
     const auto* fps=fgPrepareFps(selectedLayer);
-    // Credit, stereo and overlay work can span a producer proof change.
-    // Revalidate imported pixels after that work, including retained phase 0.
-    if((renderedBatch&&!fgCanSubmitBatch(*renderedBatch,&status))||
-       (renderedFallbackEpoch.valid()&&!fgCanSubmitEpoch(renderedFallbackEpoch,fgMultiplier,&status))) {
+    // Use one last check at dispatch for both first-presented and retained
+    // imported images. A rejected check leaves the slot for native recovery.
+    const auto canSubmit=[&] {
+      return renderedBatch?fgCanSubmitBatch(*renderedBatch,&status):
+        fgCanSubmitEpoch(renderedFallbackEpoch,fgMultiplier,&status);
+    };
+    EndFrameCheck check(canSubmit);
+    const bool importedPixels=renderedBatch||renderedFallbackEpoch.valid();
+    const XrResult ended=fgEndPrepared(selectedLayer,kind,generated?renderedBatch:nullptr,fps,importedPixels?&check:nullptr);
+    if(check.rejected()) {
       ++fgRefused;
       if(!fgYieldCoverageSlot(status)) {
         const auto* camera=callerFresh&&fgCameraWithdrawal(status)?&status:nullptr;
@@ -786,7 +796,6 @@
       }
       return true;
     }
-    const XrResult ended=fgEndPrepared(selectedLayer,kind,generated?renderedBatch:nullptr,fps);
     if(ended!=XR_SUCCESS){publishFatalFailure(ended,"native_fg_end");fgCancelCredit();return true;}
     pixels=pixels&&boundary.frame().status==FrameStatus::Ended;
     if(pixels&&newNative) {

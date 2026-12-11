@@ -311,7 +311,7 @@ class Reader {
             }
         } else {
             if(args.count>kMaxUnitPositionVertices)return false;
-            if(args.kind=='I' || args.kind=='X') {
+            if(indexed) {
                 ComPtr<ID3D11Buffer> ib;DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;UINT offset=0;
                 context_->IAGetIndexBuffer(&ib,&format,&offset);
                 const uint32_t width=format==DXGI_FORMAT_R16_UINT?2:format==DXGI_FORMAT_R32_UINT?4:0;
@@ -319,8 +319,15 @@ class Reader {
                 std::vector<uint8_t> raw;
                 if(!bytes(ib.Get(),uint64_t(offset)+uint64_t(args.offsets->start)*width,
                           uint64_t(args.count)*width,D3D11_BIND_INDEX_BUFFER,input,raw))return false;
+                D3D11_PRIMITIVE_TOPOLOGY topology{};
+                context_->IAGetPrimitiveTopology(&topology);
+                const uint32_t cut=format==DXGI_FORMAT_R16_UINT?D3D11_16BIT_INDEX_STRIP_CUT_VALUE:
+                                                               D3D11_32BIT_INDEX_STRIP_CUT_VALUE;
                 for(uint32_t i=0;i<args.count;++i) {
                     uint32_t value=0;std::memcpy(&value,raw.data()+size_t(i)*width,width);
+                    // The IA cuts on the raw index before adding BaseVertexLocation.
+                    // Skip it only in the W proof; the re-issue uses the original IB.
+                    if(topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && value==cut)continue;
                     const int64_t index=int64_t(value)+args.offsets->base;
                     if(index<0 || index>UINT32_MAX)return false;
                     indices.push_back(static_cast<uint32_t>(index));

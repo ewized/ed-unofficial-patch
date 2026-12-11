@@ -1136,17 +1136,24 @@ HRESULT WINAPI status(void* pointer, EdvrFgStatus* out) {
     if (!c || !out || out->size != sizeof(*out) || out->version != 1) return E_INVALIDARG;
     *out = {}; out->size = sizeof(*out); out->version = 1;
     out->configGeneration = configuration.load();
+    const bool refreshed = selected(c) && syncReflexProof(*c);
+    // Report approximate counters first. The final admission snapshot is
+    // ordered with clearWorkLocked and the coverage reason it publishes.
+    out->sourcePairs = c->sourcePairs.load(); out->generatedPairs = c->generatedPairs.load();
+    out->suppressedPairs = c->suppressedPairs.load(); out->refusedPairs = c->refusedPairs.load(); out->busyPairs = c->busyPairs.load();
+    out->latestSourceSequence = c->latestSource.load();
+    std::lock_guard<std::mutex> lock(c->queueMutex);
+    // Recheck the first unclaimed batch after obtaining its queue. It can
+    // expire during contention, before an owner has entered FG pacing.
+    if (refreshed && c->temporalSupport.load() == TemporalSupport::Supported &&
+        c->latestReady.load() && !c->latestExported.load())
+        promoteReadyLocked(*c);
     const bool fault=terminalFor(*c,out->configGeneration);
     out->requestedMultiplier = requested.load();
     const bool isClosed = c->closed.load();
-    const bool qualified = out->requestedMultiplier && !isClosed && !fault && syncReflexProof(*c);
+    const auto proof = refreshed && out->requestedMultiplier && !isClosed && !fault ? liveReflexProof(*c) : 0;
+    const bool qualified = proof && proof == c->reflexProof.load();
     const auto temporal = c->temporalSupport.load();
-    if (qualified && temporal == TemporalSupport::Supported && c->latestReady.load() && !c->latestExported.load()) {
-        // The first unclaimed batch may have expired while the host was
-        // blocked. Recheck it before using READY to enable independent pacing.
-        std::unique_lock<std::mutex> lock(c->queueMutex, std::try_to_lock);
-        if (lock.owns_lock()) promoteReadyLocked(*c);
-    }
     out->activeMultiplier = qualified && temporal == TemporalSupport::Supported ? c->active.load() : 0;
     out->state = !out->requestedMultiplier ? (automatic.load() ? EDVR_FG_ARMING : EDVR_FG_OFF) : isClosed ? EDVR_FG_CLOSING : fault ? EDVR_FG_FAILED :
         (!qualified || temporal == TemporalSupport::Unsupported) ? EDVR_FG_UNAVAILABLE : c->state.load();
@@ -1155,16 +1162,12 @@ HRESULT WINAPI status(void* pointer, EdvrFgStatus* out) {
     out->generation = c->generation; out->historyGeneration = c->history.load();
     if (out->state == EDVR_FG_UNAVAILABLE && qualified && temporal == TemporalSupport::Supported &&
         !out->activeMultiplier && out->historyGeneration == c->coverageCutHistory.load() &&
-        out->configGeneration == c->coverageCutConfig.load() && c->coverageCutProof.load() == liveReflexProof(*c) &&
-        out->historyGeneration == c->history.load())
+        out->configGeneration == c->coverageCutConfig.load() && c->coverageCutProof.load() == proof)
         out->lastFailure = EDVR_FG_NATIVE_COVERAGE;
-    out->sourcePairs = c->sourcePairs.load(); out->generatedPairs = c->generatedPairs.load();
-    out->suppressedPairs = c->suppressedPairs.load(); out->refusedPairs = c->refusedPairs.load(); out->busyPairs = c->busyPairs.load();
-    out->latestSourceSequence = c->latestSource.load();
     // The XR handoff's wire watermark advances when poll transfers the batch.
     out->latestReadySequence = c->latestExported.load();
     // A configuration change can revoke READY before its history cut runs.
-    if (out->configGeneration != configuration.load()) {
+    if (out->configGeneration != configuration.load() || out->requestedMultiplier != requested.load()) {
         *out = {}; out->size = sizeof(*out); out->version = 1;
         out->requestedMultiplier = requested.load();
         out->state = EDVR_FG_ARMING;

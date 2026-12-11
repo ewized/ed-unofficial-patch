@@ -192,7 +192,7 @@ class FrameBoundary final {
   // sample is manufactured by this route. The caller retains layer backing
   // storage through the synchronous end and uses this frame's displayTime.
   XrResult prepared(const XrCompositionLayerProjection* layer,const XrCompositionLayerProjection* nativeUi=nullptr,
-                    const XrCompositionLayerQuad* fpsOverlay=nullptr) {
+                    const XrCompositionLayerQuad* fpsOverlay=nullptr,EndFrameCheck* check=nullptr) {
     if(!ownerThread()||failed_||!session_.frameOpen()||deferred_||accepted_[0]||accepted_[1])
       return XR_ERROR_CALL_ORDER_INVALID;
     if(layer&&(layer->type!=XR_TYPE_COMPOSITION_LAYER_PROJECTION||layer->next||
@@ -208,7 +208,7 @@ class FrameBoundary final {
     if(fpsOverlay)headers[layerCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(fpsOverlay);
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.layerCount=pixels?layerCount:0u;end.layers=pixels?headers:nullptr;
-    {SubmissionWallScope measured(&endFrameMs_);lastResult_=session_.end(frame_,end,{pixels,pixels});}
+    lastResult_=session_.end(frame_,end,{pixels,pixels},check,&endFrameMs_);
     if(lastResult_!=XR_SUCCESS)failed_=true;
     return lastResult_;
   }

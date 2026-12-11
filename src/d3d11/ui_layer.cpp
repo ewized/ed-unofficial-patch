@@ -3824,6 +3824,22 @@ bool nativeHudFrame(unsigned eye,uint64_t sequence,native_hud_phase::Source& pai
     return true;
 }
 
+// A phase draw callback can return even when D3D11 suppresses the draw.
+// Leave the game's predicate bound and withhold this eye's generated HUD.
+bool nativeHudRequireUnpredicated(ID3D11DeviceContext* ctx, unsigned eye, uint64_t sequence) {
+    Ptr<ID3D11Predicate> predicate;
+    BOOL predicateValue = FALSE;
+    const bool known = guarded("uiLayer.nativeHudPredication", [&] {
+        ctx->GetPredication(&predicate, &predicateValue);
+    });
+    if (!known || predicate) {
+        nativeHudRefuse(eye, sequence, 18,
+            known ? "game predicate bound at phase replay" : "phase predication state unavailable");
+        return false;
+    }
+    return true;
+}
+
 // These exact bytecode pairs select supported clip recipes. The read-only
 // geometry provider must separately prove units, attachment and the current
 // bound projection; a family label cannot establish those draw-time facts.
@@ -6540,6 +6556,7 @@ void uiLayerNativeHudPhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw draw,v
        g_draw.reissue || g_draw.family==UiLayerFamily::kAfterUi || mapui::vrOpen()){
         nativeHudRefuse(eye,sequence,3,"geometry attachment, units or dependent draw route unproved",&refusalDraw);return;
     }
+    if (!nativeHudRequireUnpredicated(ctx, eye, sequence)) return;
     bool complete=false;
     unsigned selectedPhase=0;
     NativeHudBookkeeping preserve;
@@ -8665,6 +8682,7 @@ void uiLayerNativeHudTonePhases(ID3D11DeviceContext* ctx,UiLayerNativeHudDraw dr
     const unsigned eye=static_cast<unsigned>(pending.eye);
     native_hud_phase::Source pair;
     if(!nativeHudFrame(eye,pending.seq,pair))return;
+    if (!nativeHudRequireUnpredicated(ctx, eye, pending.seq)) return;
     auto nativeSave=std::move(g_crispSave);
     const bool wasPending=detail::g_uiLayerCrispPending;
     NativeHudBookkeeping preserve;

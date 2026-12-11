@@ -252,9 +252,14 @@ template<class Check> void runFgSubmittedEndpointCases(Check check) {
 // Drive the real XR owner and WARP renderer, cutting provider proof at a
 // selected swapchain release before the fake runtime receives xrEndFrame.
 namespace fgowner_fixture {
-enum class Cut { None, History, Overlay, Coverage, Camera };
+enum class Cut { None, History, Overlay, Coverage, Camera, Observer };
 inline Cut cutAfterDraw=Cut::None;
 inline unsigned releasesBeforeCut=0;
+inline uint64_t historyAtEnd=0;
+inline XrResult XRAPI_PTR endWithHistory(XrSession session,const XrFrameEndInfo* info) {
+  historyAtEnd=fgbootstrap_fixture::provider.status.historyGeneration;
+  return fgprojection_fixture::end(session,info);
+}
 inline XrResult releaseFailure=XR_SUCCESS;
 inline unsigned failedReleases=0;
 inline XrResult XRAPI_PTR release(XrSwapchain chain,const XrSwapchainImageReleaseInfo* info) {
@@ -328,14 +333,17 @@ template<class Check,class Seed> void runFgOwnerEpochCases(Check check,ID3D11Dev
                         Trial{Cut::Coverage},Trial{Cut::Coverage,Present::Committed},Trial{Cut::Camera},
                         Trial{Cut::None,Present::ImportedRepeat},Trial{Cut::History,Present::ImportedRepeat},
                         Trial{Cut::Overlay,Present::ImportedRepeat},Trial{Cut::Coverage,Present::ImportedRepeat},
-                        Trial{Cut::Camera,Present::ImportedRepeat},Trial{Cut::Camera,Present::OrdinaryRepeat}}) {
+                        Trial{Cut::Camera,Present::ImportedRepeat},Trial{Cut::Camera,Present::OrdinaryRepeat},
+                        Trial{Cut::Observer},Trial{Cut::Observer,Present::ImportedRepeat}}) {
     const bool committed=trial.present==Present::Committed,failEnd=trial.present==Present::FailedEnd;
     const bool ordinaryRepeat=trial.present==Present::OrdinaryRepeat;
     const bool repeat=ordinaryRepeat||trial.present==Present::ImportedRepeat;
+    const bool observerCut=trial.cut==Cut::Observer;
+    const bool noDrawCut=trial.cut==Cut::None||observerCut;
     fgprojection_fixture::Runtime runtime;runtime.device=device;runtime.context=context;
     fgprojection_fixture::active=&runtime;
     const Dispatch frames{launch_fixture::poll,launch_fixture::beginSession,launch_fixture::endSession,
-      launch_fixture::wait,launch_fixture::beginFrame,fgprojection_fixture::end};
+      launch_fixture::wait,launch_fixture::beginFrame,fgowner_fixture::endWithHistory};
     {
       launch_fixture::Fixture fixture(false,&frames);auto& h=fixture.host;
       fixture.fake.shouldRender=true;
@@ -410,12 +418,21 @@ template<class Check,class Seed> void runFgOwnerEpochCases(Check check,ID3D11Dev
         const auto endsBefore=runtime.ends;
         fgowner_fixture::cutAfterDraw=trial.cut;
         // Two stereo releases precede the optional FPS overlay release.
-        fgowner_fixture::releasesBeforeCut=trial.cut==Cut::None?0u:trial.cut==Cut::Overlay?3u:2u;
+        fgowner_fixture::releasesBeforeCut=noDrawCut?0u:trial.cut==Cut::Overlay?3u:2u;
+        if(observerCut)h.state.setEndFrameObserver([](const XrFrameEndInfo&,void*) noexcept {
+          ++fgbootstrap_fixture::provider.status.historyGeneration;
+        },nullptr);
         if(failEnd)fixture.fake.endResult=XR_ERROR_RUNTIME_FAILURE;
         check(ownerSlot()&&runtime.ends==endsBefore+1&&!h.state.frameOpen()&&!fgowner_fixture::releasesBeforeCut,
           "FG epoch edge: owner renders both eyes and closes the selected slot exactly once");
+        if(observerCut) {
+          check(runtime.lastLayers==1&&fgowner_fixture::historyAtEnd==epoch.history&&
+            fgbootstrap_fixture::provider.status.historyGeneration==epoch.history+1,
+            "FG epoch edge: the runtime receives imported pixels before the end observer can change history");
+          h.state.setEndFrameObserver(nullptr,nullptr);
+        }
         if(repeat) {
-          const bool admitted=ordinaryRepeat||trial.cut==Cut::None;
+          const bool admitted=ordinaryRepeat||noDrawCut;
           check(runtime.lastLayers==unsigned(admitted)&&h.fgRepeated==unsigned(admitted)&&
             h.fgSubmittedNative.sequence==(ordinaryRepeat?72u:71u),
             "FG repeat edge: only current imported pixels or genuine native fallback may repeat");
@@ -428,10 +445,10 @@ template<class Check,class Seed> void runFgOwnerEpochCases(Check check,ID3D11Dev
             h.gameFrameCallMs=GetTickCount64();
             check(h.fgTickOwner(operation)&&!h.fgEnabled&&runtime.ends==endsBefore+1,
               "FG repeat edge: coverage withdrawal has no unsubmitted endpoint to settle");
-          } else if(trial.cut!=Cut::None) {
+          } else if(!noDrawCut) {
             check(!h.fgEnabled,"FG repeat edge: history or camera withdrawal returns to native pacing");
           }
-        } else if(trial.cut==Cut::None&&!failEnd) {
+        } else if(noDrawCut&&!failEnd) {
           check(runtime.lastLayers==1&&h.fgSubmittedNative.sequence==71&&h.fgDisplayedSequence==71&&
             !images.ready&&h.fgFallback.texture(vr::Eye_Left)==importedLeft,
             "FG epoch edge: successful native endpoint promotes the imported pixels and receipt");

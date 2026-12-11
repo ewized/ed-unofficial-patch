@@ -7,6 +7,7 @@
 // frame can be handed to the game before the runtime's own xrWaitFrame has
 // returned (turbo mode), with the real begin completed later, just before
 // the frame ends.
+#include "submission_measurement.h"
 #include <openxr/openxr.h>
 #include <atomic>
 #include <cstdint>
@@ -41,9 +42,25 @@ using UnhandledEventSink = void (*)(const XrEventDataBuffer&, void*) noexcept;
 // is not told whether the policy then acts on it. The buffer is borrowed for this call only; the observer must not
 // re-enter us.
 using EventObserver = void (*)(const XrEventDataBuffer&, void*) noexcept;
-// Final, sanitized arguments immediately before the runtime call. Borrowed
+// Final, sanitized arguments after the runtime call returns. Borrowed
 // for this synchronous observation only; the observer must not re-enter us.
 using EndFrameObserver = void (*)(const XrFrameEndInfo&, void*) noexcept;
+
+// A prepared layer may need fresh authorization after all rendering work.
+// A refusal leaves the frame open for the owner to finish empty or replace.
+class EndFrameCheck {
+ public:
+  template<class Confirm> explicit EndFrameCheck(Confirm& confirm) noexcept
+      : context_(&confirm), confirm_([](const void* context) {
+          return (*static_cast<const Confirm*>(context))();
+        }) {}
+  bool rejected() const noexcept { return rejected_; }
+  bool accept() { rejected_ = !confirm_(context_); return !rejected_; }
+ private:
+  const void* context_;
+  bool (*confirm_)(const void*);
+  bool rejected_ = false;
+};
 
 class SessionState {
  public:
@@ -229,7 +246,8 @@ class SessionState {
 
  public:
 
-  XrResult end(Frame& frame, const XrFrameEndInfo& supplied, const RenderReady& ready = {}) {
+  XrResult end(Frame& frame, const XrFrameEndInfo& supplied, const RenderReady& ready = {},
+               EndFrameCheck* check = nullptr, double* runtimeEndMs = nullptr) {
     if (hardFailure_) return lastResult_;
     if (!frameOpen_ || frame.sequence != sequence_ || frame.generation != generation_ || frame.owner != owner_)
       return XR_ERROR_CALL_ORDER_INVALID;
@@ -242,7 +260,8 @@ class SessionState {
     const bool layers = frameShouldRender_ && !terminal_ && state_ != XR_SESSION_STATE_STOPPING &&
                         ready.poseValid && ready.renderReady;
     if (layers && supplied.layerCount && !supplied.layers) return XR_ERROR_VALIDATION_FAILURE;
-    const XrResult r = finish(supplied, layers);
+    if (layers && supplied.layerCount && check && !check->accept()) return XR_SUCCESS;
+    const XrResult r = finish(supplied, layers, runtimeEndMs);
     frame.shouldRender = false;
     frame.status = XR_FAILED(r) ? FrameStatus::Failed : terminal_ ? FrameStatus::SessionLossPending :
                    layers && supplied.layerCount ? FrameStatus::Ended : FrameStatus::NoRender;
@@ -310,12 +329,13 @@ class SessionState {
                  r == XR_ERROR_SESSION_LOST ? Lifecycle::SessionLost : Lifecycle::Failed;
     return r;
   }
-  XrResult finish(const XrFrameEndInfo& supplied, bool layers) {
+  XrResult finish(const XrFrameEndInfo& supplied, bool layers, double* runtimeEndMs = nullptr) {
     XrFrameEndInfo info = supplied;
     info.type = XR_TYPE_FRAME_END_INFO; info.displayTime = frameTime_; info.environmentBlendMode = blend_;
     if (!layers) { info.next = nullptr; info.layerCount = 0; info.layers = nullptr; }
+    XrResult r;
+    { SubmissionWallScope measured(runtimeEndMs); r = dispatch_.endFrame(session_, &info); }
     if (endObserver_) endObserver_(info, endObserverContext_);
-    const XrResult r = dispatch_.endFrame(session_, &info);
     clearFrame(); // An attempted end is never retried with different layers.
     if (XR_FAILED(r)) return fail(r);
     if (r != XR_SUCCESS && r != XR_SESSION_LOSS_PENDING) return fail(XR_ERROR_RUNTIME_FAILURE);

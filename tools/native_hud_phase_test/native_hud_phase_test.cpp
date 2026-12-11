@@ -663,6 +663,8 @@ void nativeHudPanelProbeCases(Rig& rig){
         static_cast<unsigned long long>(g_nativeHudProjectionReader.gpuReads()-reads),panelProbeCaptureCalls-captures,replayIssues-issues);
 }
 }
+#include "native_hud_predication_cases.h"
+
 int runPhaseProof(bool redWriteback){
     expectedRed=redWriteback;
     using namespace edvr;
@@ -963,7 +965,7 @@ int runPhaseProof(bool redWriteback){
     std::printf("native HUD draw-argument provenance: checks=%u prior_checks=%u prior_replay_issues=%u\n",g_checks-baselineChecks,baselineChecks,baselineIssues);
     testPairSemanticIdentity();
     testEmptyPhases(rig);
-    if(!redWriteback){nativeHudLiveCases(rig);nativeHudStencilCases(rig);}
+    if(!redWriteback){nativeHudLiveCases(rig);nativeHudStencilCases(rig);nativeHudPredicationCases(rig);}
     native_hud_phase::enabled.store(false);native_hud_phase::sourceProvider.store(nullptr);uiLayerSetNativeHudGeometryProvider(nullptr);uiLayerShutdown();
     std::printf("native_hud_phase_test WARP: checks=%u failures=%u replay_issues=%u hardware=0\n",g_checks,g_fails,replayIssues);
     return g_fails?1:0;
@@ -994,9 +996,30 @@ int main(int argc,char** argv) {
         try {return runToneUavRefusal();}
         catch(const std::exception& e){std::printf("FAIL: tone UAV fixture exception: %s\n",e.what());return 2;}
     }
+    if (argc == 2 && std::strcmp(argv[1], "--predication") == 0) {
+        try {
+            Rig rig;
+            if (!setup(rig, false)) return 2;
+            auto& cfg = edvr::Config::get();
+            cfg.set("fix.ui_quality", "100");
+            cfg.set("fix.temporal_aa", "dlss");
+            cfg.set("fix.hud_antialiasing", "off");
+            edvr::uiLayerConfigure(cfg);
+            edvr::g_screenHeld = 0;
+            g_stubs.ownerValid = true;
+            g_stubs.ownerDevice = rig.dev.Get();
+            g_stubs.ownerContext = rig.ctx.Get();
+            nativeHudPredicationCases(rig);
+            edvr::uiLayerShutdown();
+            return g_fails ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::printf("FAIL: predication fixture exception: %s\n", e.what());
+            return 2;
+        }
+    }
     const bool red=argc==2 && std::strcmp(argv[1],"--red-post-writeback")==0;
     if(argc!=2 || (!red && std::strcmp(argv[1],"--self-test")!=0)){
-        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --tone-uav | --dry-run");
+        std::puts("usage: native_hud_phase_test --self-test | --red-post-writeback | --panel-probe | --tone-uav | --predication | --dry-run");
         return 2;
     }
     try {return runPhaseProof(red);}

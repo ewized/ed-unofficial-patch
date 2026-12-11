@@ -59,6 +59,28 @@ limited to 2x/3x. No screenshot is used as proof.
 
 ## Evidence and ruled-out causes
 
+- Desktop submit checks covered two ways provider history could change while
+  an imported image was being submitted. A cut inside the status getter could
+  mix the old READY state with a new history. A cut from synchronous end-frame
+  tracing could also follow the last check and precede the runtime call. The
+  getter now snapshots admission fields under the same lock as the history cut.
+  It rechecks the first batch's expiry after acquiring the queue.
+  The owner checks that snapshot at dispatch, then traces the sanitized call
+  after it returns. Refusal leaves the slot available for the existing native
+  recovery. The provider lock is released before the runtime call. Prepared
+  frame timing measures dispatch itself.
+- WARP reproduced a game predicate suppressing geometry and tonemap draws
+  while both generated HUD paths counted those draws. The generated paths now
+  decline before issuing the draw and preserve the game's pending native tone
+  and pipeline bindings. Indexed triangle-strip validation now skips the
+  restart marker before applying the base vertex. The re-issued draw keeps
+  the original index buffer and draw arguments.
+- Both checked-in target-hologram pixel shaders refuse the phase compiler at
+  their immediate constant buffer declaration. In the desktop relief fixture,
+  the stock shaders lose half their mean Sobel alpha at 2x raster density.
+  The existing native layer remap restores it. Target-hologram phase replay
+  still needs a proof of the radius correction and shading after reprojection.
+
 - Desktop regressions from the December 10 follow-up cover a coverage-only cut
   during native second-eye completion, hard and pending OpenXR loss, and
   D3D12 NGX capability queries overlapping frame evaluation. Failed publication
